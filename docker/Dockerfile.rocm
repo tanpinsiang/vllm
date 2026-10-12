@@ -354,9 +354,11 @@ ENV KINETO_CONFIG="/app/libkineto.conf"
 # See: https://github.com/pytorch/pytorch/issues/169857
 ENV MIOPEN_DEBUG_CONV_DIRECT=0
 ENV MIOPEN_DEBUG_CONV_GEMM=0
-# Use legacy IPC mode for HSA to avoid GPU memory pinning issues with UCX rocm_ipc.
-# See: https://github.com/ROCm/rocm-libraries/issues/6266
-ENV HSA_ENABLE_IPC_MODE_LEGACY=1
+# Do not set HSA_ENABLE_IPC_MODE_LEGACY=1 here. Legacy IPC export only works with the
+# DKMS driver; on in-tree amdgpu, hipIpcGetMemHandle fails and RCCL P2P breaks.
+# test-deps sets it for CI (UCX rocm_ipc pin leak on Instinct + DKMS):
+# https://github.com/ROCm/rocm-libraries/issues/6266
+# https://github.com/vllm-project/vllm/issues/61055
 ENV UCX_ROCM_COPY_SIGPOOL_MAX_ELEMS=inf
 ENV UCX_ROCM_IPC_SIGPOOL_MAX_ELEMS=inf
 ENV TOKENIZERS_PARALLELISM=false
