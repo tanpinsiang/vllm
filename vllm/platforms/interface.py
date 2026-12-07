@@ -424,7 +424,7 @@ class Platform:
     ) -> str:
         """Get the attention backend class of a device.
 
-        ``layout_constraint`` names the KV cache layouts already-built attention
+        `layout_constraint` names the KV cache layouts already-built attention
         layers share; backends supporting none of them cannot be selected.
         """
         return ""

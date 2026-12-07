@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A speculative draft must keep a KV cache layout it can share with the target.
 
-``get_kv_cache_spec()`` intersects layouts across every built backend, so a draft
-that autoselects a backend with a disjoint layout set makes that intersection
-empty and startup fails.
+`get_supported_kv_cache_layouts()` intersects layouts across every built backend,
+so a draft that autoselects a backend with a disjoint layout set makes that
+intersection empty and startup fails.
 """
 
 import pytest
@@ -38,7 +38,7 @@ class _TargetLayer(AttentionLayerBase):
     def get_attn_backend(self):
         return self._backend
 
-    def get_kv_cache_spec(self, vllm_config):  # pragma: no cover - unused
+    def get_kv_cache_config(self, vllm_config):  # pragma: no cover - unused
         raise NotImplementedError
 
 

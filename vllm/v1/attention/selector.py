@@ -129,15 +129,16 @@ _SPEC_DECODE_MODEL_TAGS = frozenset(
 def _resolve_layout_constraint(vllm_config) -> tuple[str, ...] | None:
     """Layouts already-built attention layers share, or None when unconstrained.
 
-    Read straight off ``static_forward_context`` rather than through
-    ``get_current_attn_backends``, whose empty-context fallback calls back into
-    ``get_attn_backend``.
+    Read straight off `static_forward_context` rather than through
+    `get_current_attn_backends`, whose empty-context fallback calls back into
+    `get_attn_backend`.
     """
     from vllm.config import get_layers_from_vllm_config
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 
-    layers: dict[str, AttentionLayerBase] = get_layers_from_vllm_config(
-        vllm_config, cast(type, AttentionLayerBase)
+    layers = get_layers_from_vllm_config(
+        vllm_config,
+        AttentionLayerBase,  # type: ignore[type-abstract]
     )
     if not layers:
         return None
@@ -266,7 +267,7 @@ def get_attn_backend(
 
 @cache
 def _accepts_layout_constraint(fn: Callable) -> bool:
-    """Whether a platform's ``get_attn_backend_cls`` takes ``layout_constraint``.
+    """Whether a platform's `get_attn_backend_cls` takes `layout_constraint`.
 
     Out-of-tree platforms may still override the older signature; passing the
     argument to those raises TypeError, so drop it and leave them unconstrained.

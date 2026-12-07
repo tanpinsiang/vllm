@@ -322,7 +322,7 @@ def backend_supports_layouts(
     backend: type["AttentionBackend"],
     layout_constraint: tuple[str, ...] | None,
 ) -> bool:
-    """Whether ``backend`` can share a KV cache layout with the constraint.
+    """Whether `backend` can share a KV cache layout with the constraint.
 
     A backend that declares no layouts works with any, so it always fits.
     """
@@ -335,7 +335,7 @@ def backend_supports_layouts(
 
 
 def drop_layout_incompatible_backends(candidates, layout_constraint, get_backend_class):
-    """Drop candidates whose layouts are disjoint from ``layout_constraint``.
+    """Drop candidates whose layouts are disjoint from `layout_constraint`.
 
     Keeps the unfiltered list when nothing survives, so the caller still reports
     its own selection error rather than an empty-candidate one.
