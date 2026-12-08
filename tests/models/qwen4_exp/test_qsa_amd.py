@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import inspect
+import itertools
 import math
 from types import SimpleNamespace
 from typing import Any
@@ -910,3 +911,291 @@ def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:
         kv_cache_dtype=kv_cache_dtype,
     )
     assert impl.kv_cache_dtype == kv_cache_dtype
+
+
+@requires_qsa_kernels
+def test_qsa_selection_within_budget_keeps_every_causal_key() -> None:
+    # Guards the premise of skipping scoring (it holds on main too): a row that
+    # sees at most 2048 // 4 complete groups gets them all from top-k, so its
+    # expanded selection is every key at or before it. Sequences of 2051 tokens
+    # sit on the bound; the 2052nd token is past it.
+    set_random_seed(0)
+    page_size, seq_lens, query_lens = 1088, [600, 2051, 2052], [4, 2051, 2052]
+    width = -(-max(seq_lens) // page_size)
+    table = torch.arange(1, 1 + 3 * width, device="cuda", dtype=torch.int32)
+    token_to_req = torch.repeat_interleave(
+        torch.arange(3, device="cuda", dtype=torch.int32),
+        torch.tensor(query_lens, device="cuda"),
+    )
+    positions = torch.cat(
+        [torch.arange(s - q, s, device="cuda") for q, s in zip(query_lens, seq_lens)]
+    )
+    selection = qsa_ops.qsa_select_paged_tokens(
+        _indexer_tensor((sum(query_lens), 4, 128), "bf16"),
+        _indexer_tensor((3 * width + 1, page_size // 4, 1, 128), "bf16"),
+        table.view(3, width),
+        token_to_req,
+        positions,
+        torch.tensor(seq_lens, device="cuda", dtype=torch.int32),
+        2048,
+        4,
+        max_seq_len=max(seq_lens),
+        has_prefill=True,
+    )
+    pad = torch.iinfo(torch.int32).max
+    columns = torch.arange(selection.shape[1], device="cuda", dtype=torch.int32)
+    causal = torch.where(columns <= positions[:, None], columns, pad)
+    sorted_selection = torch.where(selection >= 0, selection, pad).sort(dim=1).values
+    within_budget = (positions + 1) // 4 <= 2048 // 4
+    assert int(within_budget.sum()) == selection.shape[0] - 1
+    assert torch.equal(sorted_selection[within_budget], causal[within_budget])
+    # The last row of the 2052-token prompt drops one complete group.
+    assert int((selection[-1] >= 0).sum()) == 2048
+
+
+def _assert_matches_up_to_order(
+    actual: torch.Tensor, expected: torch.Tensor, ulps: int = 2
+) -> None:
+    """Same keys summed in another order: within `ulps` BF16 ulps of each head's
+    largest output (absolute ulps blow up where outputs cancel to zero)."""
+    scale = expected.float().abs().amax(dim=-1, keepdim=True).clamp_min(2**-100)
+    ulp = torch.exp2(torch.floor(torch.log2(scale)) - 7)
+    error = (actual.float() - expected.float()).abs()
+    assert bool((error <= ulps * ulp).all()), float((error / ulp).max())
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize(
+    "dtype,prompt_len,mtp",
+    [
+        pytest.param(torch.bfloat16, 1500, False, id="bf16_1500"),
+        pytest.param(torch.bfloat16, 2051, False, id="bf16_2051"),
+        pytest.param(torch.bfloat16, 2052, False, id="bf16_2052"),
+        # An MTP layer keeps writing its indices for later draft steps.
+        pytest.param(torch.bfloat16, 2051, True, id="bf16_2051_mtp"),
+        # FP16 models keep the sparse path on RDNA4.
+        pytest.param(torch.float16, 2051, False, id="fp16_2051"),
+    ],
+)
+def test_qsa_rdna4_owner_matches_portable_owner(
+    tmp_path,
+    dist_init,
+    workspace_init,
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+    prompt_len: int,
+    mtp: bool,
+) -> None:
+    """The RDNA4 owner, which runs causal attention for prefill steps whose
+    sequences fit the top-k budget, against the owner every other GPU runs:
+    same attention over a prefill, a decode step, a step mixing a decode with
+    another request's prefill, and that request's next chunk, with graph
+    padding rows."""
+    from dataclasses import replace
+
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import set_current_vllm_config
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.forward_context import set_forward_context
+    from vllm.models.qwen4_exp.amd import qsa
+    from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadataBuilder
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    # Qwen4-35B-A3B's attention at TP2 under a small hidden size.
+    config = Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        hidden_size=256,
+        num_attention_heads=8,
+        num_key_value_heads=1,
+        head_dim=256,
+        partial_rotary_factor=0.25,
+        num_experts=4,
+        num_experts_per_tok=2,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+        indexer_budget=2048,
+        num_hidden_layers=2,
+        layer_types=["full_attention"] * 2,
+        intermediate_size=512,
+        ple_layer_ids=[],
+    )
+    config.save_pretrained(tmp_path)
+    block_size, max_len = 64, 2560
+    vllm_config = EngineArgs(
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype=str(dtype).removeprefix("torch."),
+        block_size=block_size,
+        max_model_len=max_len,
+        max_num_batched_tokens=max_len,
+        max_num_seqs=2,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+    ).create_engine_config()
+    pages = max_len // block_size
+    num_blocks = 2 * pages + 1
+    # Page 0 stays unused, like vLLM's null block. Two requests.
+    table = torch.arange(1, num_blocks, device="cuda", dtype=torch.int32).view(2, -1)
+    ring_table = torch.tensor([[1], [2]], device="cuda", dtype=torch.int32)
+
+    owners = []
+    for layer_id, rdna4 in enumerate((False, True)):
+        monkeypatch.setattr(qsa, "_on_rdna4", lambda rdna4=rdna4: rdna4)
+        with (
+            set_current_vllm_config(vllm_config),
+            set_default_torch_dtype(dtype),
+            torch.device("cuda"),
+        ):
+            owner = qsa.Qwen4ExpQSAAttention(
+                vllm_config=vllm_config,
+                config=config,
+                layer_id=layer_id,
+                prefix=f"model.layers.{layer_id}.self_attn",
+            )
+        owner.bind_kv_cache(
+            torch.zeros(
+                num_blocks, block_size, 1, 512, device="cuda", dtype=dtype
+            ).transpose(1, 2)
+        )
+        for cache in (owner.indexer.raw_key_cache, owner.indexer.compressed_key_cache):
+            spec = cache.get_kv_cache_config(vllm_config).spec
+            cache.bind_kv_cache(
+                torch.zeros(
+                    num_blocks,
+                    1,
+                    spec.num_states,
+                    cache.head_size,
+                    device="cuda",
+                    dtype=spec.dtype,
+                )
+            )
+        owner.reuses_topk_indices = mtp
+        owners.append(owner)
+    portable, rdna4_owner = owners
+    fast = dtype == torch.bfloat16
+    assert rdna4_owner.impl.rdna4_bf16 == fast
+    assert not portable.impl.rdna4_bf16
+    set_random_seed(0)
+    with torch.no_grad():
+        for parameter in portable.parameters():
+            parameter.normal_(std=0.05)
+    rdna4_owner.load_state_dict(portable.state_dict())
+    for owner in owners:
+        owner.process_weights_after_loading()
+
+    calls = {"unified_attention": 0}
+    real_unified_attention = qsa.unified_attention
+
+    def counted_unified_attention(**kwargs):
+        calls["unified_attention"] += 1
+        return real_unified_attention(**kwargs)
+
+    monkeypatch.setattr(qsa, "unified_attention", counted_unified_attention)
+    expand = _KernelSpy(qsa_ops._expand_qsa_indices_kernel)
+    monkeypatch.setattr(qsa_ops, "_expand_qsa_indices_kernel", expand)
+    hidden = torch.randn(2, prompt_len + 2, 256, device="cuda", dtype=dtype)
+
+    def step(owner, spans: list[tuple[int, int, int]], pad: int) -> dict[str, Any]:
+        """Run (request, start, end) spans, decodes first, plus `pad` graph
+        padding rows."""
+        requests = [request for request, _, _ in spans]
+        positions = [torch.arange(s, e, device="cuda") for _, s, e in spans]
+        lengths = [e - s for _, s, e in spans]
+        starts = torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32)
+        seq_lens = torch.tensor([e for _, _, e in spans], dtype=torch.int32)
+        tables = table[requests]
+        slots = [
+            tables[i, p // block_size].long() * block_size + p % block_size
+            for i, p in enumerate(positions)
+        ]
+        n = sum(lengths)
+        common = CommonAttentionMetadata(
+            num_actual_tokens=n,
+            num_reqs=len(spans),
+            max_query_len=max(lengths),
+            query_start_loc=starts.cuda(),
+            query_start_loc_cpu=starts,
+            max_seq_len=int(seq_lens.max()),
+            seq_lens=seq_lens.cuda(),
+            seq_lens_cpu_upper_bound=seq_lens,
+            block_table_tensor=tables,
+            slot_mapping=torch.cat(slots),
+        )
+        builder = owner.get_attn_backend().get_builder_cls()(
+            owner.get_kv_cache_config(vllm_config).spec,
+            [owner.layer_name],
+            vllm_config,
+            torch.device("cuda"),
+        )
+        metadata = {owner.layer_name: builder.build(0, common)}
+        for cache, cache_table in (
+            (owner.indexer.raw_key_cache, ring_table[requests]),
+            (owner.indexer.compressed_key_cache, tables),
+        ):
+            metadata[cache.prefix] = QSAIndexerMetadataBuilder(
+                cache.get_kv_cache_config(vllm_config).spec,
+                [cache.prefix],
+                vllm_config,
+                torch.device("cuda"),
+            ).build(0, replace(common, block_table_tensor=cache_table))
+        x = torch.cat([hidden[r, s:e] for r, s, e in spans] + [hidden[0, :pad]])
+        pos = torch.cat([*positions, torch.zeros(pad, device="cuda", dtype=torch.long)])
+        calls["unified_attention"] = expand.launches = 0
+        with (
+            torch.inference_mode(),
+            set_current_vllm_config(vllm_config),
+            set_forward_context(metadata, vllm_config, num_tokens=n + pad),
+        ):
+            output = owner(pos, x)
+            launches = (calls["unified_attention"], expand.launches)
+            attention, gate = owner.attend_gated(pos, x)
+        return dict(
+            output=output,
+            launches=launches,
+            gated=(attention * torch.sigmoid(gate)).view(n + pad, 8, 256),
+            indices=owner.topk_indices_buffer[:n].clone(),
+            positions=pos,
+        )
+
+    def check(spans, pad=0):
+        expected = step(portable, spans, pad)
+        actual = step(rdna4_owner, spans, pad)
+        has_prefill = any(end - start > 1 for _, start, end in spans)
+        max_seq_len = max(end for _, _, end in spans)
+        dense = fast and has_prefill and max_seq_len <= 2051
+        assert expected["launches"] == (0, 1)
+        assert actual["launches"] == (int(dense), int(not dense or mtp))
+        # Values are compared on rows that see at most 512 groups, which
+        # select all of them. Past that, random weights give many scores of
+        # exactly 0, and when the cut falls among them top-k may keep other
+        # groups on each run (on main too).
+        rows = (expected["positions"] + 1) // 4 <= 2048 // 4
+        # unified_attention sums the keys in other tiles than the sparse kernel:
+        # 2 ulps measured on gfx1201, 3 allowed for other GPUs' tile orders.
+        _assert_matches_up_to_order(
+            actual["gated"][rows], expected["gated"][rows], ulps=3
+        )
+        torch.testing.assert_close(
+            actual["output"][rows], expected["output"][rows], rtol=2e-2, atol=2e-2
+        )
+        if pad:
+            assert actual["gated"][-pad:].eq(0).all()
+        if mtp:
+            n = actual["indices"].shape[0]
+            assert torch.equal(
+                actual["indices"][rows[:n]].sort(dim=1).values,
+                expected["indices"][rows[:n]].sort(dim=1).values,
+            )
+
+    # Prefill of request 0, one decode token, then the next decode token
+    # beside request 1's 300-token prefill, with three graph padding rows, then
+    # request 1's next 900 tokens, a prefill chunk after cached context.
+    check([(0, 0, prompt_len)])
+    check([(0, prompt_len, prompt_len + 1)], 3)
+    check([(0, prompt_len + 1, prompt_len + 2), (1, 0, 300)], 3)
+    check([(1, 300, 1200)])

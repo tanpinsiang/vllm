@@ -19,6 +19,26 @@ logger = init_logger(__name__)
 def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     """Warm every reachable QSA specialization: indexer decode-query-length
     profiles plus the sparse attention split-K/merge configs."""
+    runner = worker.model_runner
+
+    def block_table_for(prefix: str) -> torch.Tensor:
+        group_id = next(
+            i
+            for i, group in enumerate(runner.kv_cache_config.kv_cache_groups)
+            if prefix in group.layer_names
+        )
+        return runner.block_tables.input_block_tables[group_id]
+
+    amd_qsa = sys.modules.get("vllm.models.qwen4_exp.amd.qsa")
+    if amd_qsa is not None:
+        for layer in worker.get_model().modules():
+            if (
+                isinstance(layer, amd_qsa.Qwen4ExpQSAAttention)
+                and layer.impl.rdna4_bf16
+            ):
+                layer.impl.warmup_dense(layer, block_table_for(layer.layer_name))
+                logger.info("Warmed up Qwen4Exp QSA causal prefill attention.")
+                break
     qsa_module = sys.modules.get("vllm.models.qwen4_exp.nvidia.qsa_indexer")
     attn_module = sys.modules.get("vllm.models.qwen4_exp.nvidia.qsa")
     if qsa_module is None or attn_module is None:
@@ -33,16 +53,6 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             owners.setdefault(layer.impl.is_nvfp4, layer)
     if indexer is None:
         return
-
-    runner = worker.model_runner
-
-    def block_table_for(prefix: str) -> torch.Tensor:
-        group_id = next(
-            i
-            for i, group in enumerate(runner.kv_cache_config.kv_cache_groups)
-            if prefix in group.layer_names
-        )
-        return runner.block_tables.input_block_tables[group_id]
 
     from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
         qsa_prefill_logits_width,
