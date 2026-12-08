@@ -36,12 +36,14 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.attention.backends.rocm_octave_attn import _on_rdna4
 
 from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
 from .ops.hc import (
+    _grouped_gemma_rmsnorm,
     _hc_combine_norm,
     _hc_gate_mix,
     _hc_silu,
@@ -51,6 +53,7 @@ from .ops.hc import (
     hc_gate_mix,
     hc_silu,
 )
+from .ops.hc_rdna4 import HC_RDNA4_MAX_TOKENS, HC_RDNA4_SHAPE, hc_rdna4_mix
 
 logger = init_logger(__name__)
 
@@ -121,6 +124,76 @@ direct_register_custom_op(
     op_name="qwen4_exp_hc_two_stage_combine_and_mix",
     op_func=_hc_two_stage_combine_and_mix,
     fake_impl=_hc_two_stage_combine_and_mix_fake,
+)
+
+
+def _hc_rdna4_combine_and_mix(
+    residual: torch.Tensor,
+    block_output: torch.Tensor | None,
+    injection: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    eps: float,
+    hc_count: int,
+    hc_lowrank: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # The graph is compiled for a symbolic token count, so the choice between
+    # the fused kernels and the GEMM chain has to be made here.
+    if 1 <= residual.shape[0] <= HC_RDNA4_MAX_TOKENS:
+        return hc_rdna4_mix(
+            residual,
+            block_output,
+            injection,
+            norm_weight,
+            w_down,
+            w_up,
+            eps,
+            hc_count,
+            hc_lowrank,
+        )
+
+    if block_output is None:
+        out = residual.new_empty(0)
+        xn = _grouped_gemma_rmsnorm(residual, norm_weight, eps, hc_count)
+    else:
+        assert injection is not None
+        out, xn = _hc_combine_norm(
+            residual, block_output, injection, norm_weight, eps, hc_count
+        )
+    down = rocm_unquantized_gemm_impl(xn, w_down)
+    lowrank = _hc_silu(down[:, :hc_lowrank], hc_count)
+    gate = rocm_unquantized_gemm_impl(lowrank, w_up)
+    block_input = _hc_gate_mix(xn, gate, hc_count)
+    num_inject = hc_count if w_down.shape[0] > hc_lowrank else 0
+    return out, block_input, down[:, hc_lowrank : hc_lowrank + num_inject]
+
+
+def _hc_rdna4_combine_and_mix_fake(
+    residual: torch.Tensor,
+    block_output: torch.Tensor | None,
+    injection: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    eps: float,
+    hc_count: int,
+    hc_lowrank: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    n, dim = residual.shape
+    down_rows = w_down.shape[0]
+    num_inject = hc_count if down_rows > hc_lowrank else 0
+    return (
+        residual.new_empty(residual.shape if block_output is not None else 0),
+        residual.new_empty((n, dim // hc_count)),
+        residual.new_empty((n, down_rows))[:, hc_lowrank : hc_lowrank + num_inject],
+    )
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_hc_rdna4_combine_and_mix",
+    op_func=_hc_rdna4_combine_and_mix,
+    fake_impl=_hc_rdna4_combine_and_mix_fake,
 )
 
 
@@ -246,6 +319,21 @@ class GatedResidual(nn.Module):
                     self.hc_lowrank,
                 )
 
+        # The RDNA4 op reads the projection weights directly, so it is off with
+        # LoRA, which would wrap them.
+        self.use_hc_rdna4 = (
+            _on_rdna4()
+            and not self.hc_two_stage_max_tokens
+            and not envs.VLLM_BATCH_INVARIANT
+            and get_current_vllm_config().lora_config is None
+            and config.params_dtype == act_dtype == torch.bfloat16
+            and (self.hidden_size, self.hc_count, self.hc_lowrank) == HC_RDNA4_SHAPE
+        )
+        if self.use_hc_rdna4:
+            logger.info_once(
+                "Using fused RDNA4 HC kernels for <= %d tokens.", HC_RDNA4_MAX_TOKENS
+            )
+
     # hc_norm.weight requires grad, so outside no_grad the fold would keep its
     # fp32 intermediates alive through the buffer's autograd graph.
     @torch.no_grad()
@@ -259,9 +347,38 @@ class GatedResidual(nn.Module):
                 )
             )
 
+    def _hc_rdna4(
+        self,
+        hidden_states: torch.Tensor,
+        prev_block_output: torch.Tensor | None,
+        prev_injection: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        down = (
+            self.input_mix_weight_down_block_inject
+            if self.use_combine
+            else self.input_mix_weight_down
+        )
+        out, block_input, injection = torch.ops.vllm.qwen4_exp_hc_rdna4_combine_and_mix(
+            hidden_states,
+            prev_block_output,
+            prev_injection,
+            self.hc_norm.weight,
+            down.weight,
+            self.input_mix_weight_up.weight,
+            self.config.rms_norm_eps,
+            self.hc_count,
+            self.hc_lowrank,
+        )
+        if prev_block_output is None:
+            out = hidden_states
+        return out, block_input, injection if self.use_combine else None
+
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if self.use_hc_rdna4:
+            return self._hc_rdna4(hidden_states, None, None)
+
         xn = grouped_gemma_rmsnorm(
             hidden_states,
             self.hc_norm.weight,
@@ -318,6 +435,8 @@ class GatedResidual(nn.Module):
                 self.hc_lowrank,
                 self.hc_two_stage_max_tokens,
             )
+        if self.use_hc_rdna4:
+            return self._hc_rdna4(hidden_states, prev_block_output, prev_injection)
 
         hidden_states, xn = hc_combine_norm(
             hidden_states,
