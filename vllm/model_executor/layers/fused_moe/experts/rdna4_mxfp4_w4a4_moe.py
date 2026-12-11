@@ -28,6 +28,26 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
     OCP_MXQuantizationEmulationTritonExperts,
 )
+from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_w4a4_moe_config import (
+    CHECKPOINT_TP2_MERGED_GATE_SHAPE,
+    DEFAULT_PREFILL_CONFIG,
+    K_CHUNK,
+    MIN_WHOLE_K_NORM_LIMIT,
+    MIXED_BF8_GATE_SHAPE,
+    SILU_LOOKUP_SHAPES,
+    TWO_WAVE_NARROW_DOWN_PREFILL_CONFIG,
+    TWO_WAVE_PREFILL_CONFIG,
+    WHOLE_K_EXPANDED_GATE_SHAPES,
+    WHOLE_K_GATE_SHAPES,
+    PrefillConfig,
+    can_pack_gate_scales,
+    prefill_slot_token_limit,
+    recommended_prefill_config,
+    supports_guarded_down,
+    supports_guarded_short_gate,
+    supports_shared_decoded_gate,
+    supports_wide_merged_gate,
+)
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
     OCP_MX_Scheme,
 )
@@ -43,7 +63,14 @@ RDNA4_MXFP4_DECODE_MAX_TOKENS = 64
 class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
     """OCP MX emulation experts with W4A4 MXFP4 kernels (RDNA4)."""
 
-    kept_constants = ("_w13_fold_ref", "_w2_fold_ref")
+    kept_constants = (
+        "_w13_fold_ref",
+        "_w2_fold_ref",
+        "_w13_chunk_major_scale",
+        "_w13_bf8_chunks",
+        "_w13_bf8_fold_refs",
+        "_gate_silu_table",
+    )
 
     def __init__(self, moe_config: FusedMoEConfig, quant_config: FusedMoEQuantConfig):
         super().__init__(moe_config, quant_config)
@@ -71,15 +98,30 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
             and moe_config.num_local_experts <= 1024
         )
         self.decode_max_tokens = RDNA4_MXFP4_DECODE_MAX_TOKENS if decode else 0
-        # The prefill kernels tile H by 256 and inter by 128 columns, address
-        # weights and the top-k slot rows with 32-bit offsets, and sum each
-        # token's top-k rows, all of which must be on this rank.
+        # Prefill uses 32-bit offsets and reduces all top-k slots on this rank.
         self.prefill_max_tokens = 0
         self._w13_fold_ref = self._w2_fold_ref = None
+        self._w13_chunk_major_scale = None
+        self._w13_bf8_chunks = None
+        self._w13_bf8_fold_refs = None
+        self._gate_silu_table = None
+        self._whole_k_gate_norm_limit = None
+        self._whole_k_down_norm_limit = None
+        self._tune_prefill = False
+        if w4a4 and current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx1201
+
+            self._tune_prefill = on_gfx1201()
+        supports_prefill = DEFAULT_PREFILL_CONFIG.supports_shape(H, inter) or (
+            self._tune_prefill
+            and (
+                TWO_WAVE_PREFILL_CONFIG.supports_shape(H, inter)
+                or TWO_WAVE_NARROW_DOWN_PREFILL_CONFIG.supports_shape(H, inter)
+            )
+        )
         if (
             w4a4
-            and H % 256 == 0
-            and inter % 128 == 0
+            and supports_prefill
             and moe_config.num_local_experts * inter * H < 2**32
             and not moe_config.moe_parallel_config.use_ep
         ):
@@ -94,10 +136,65 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                     rdna4_mxfp4_w4a4_moe_flydsl as flydsl_moe,
                 )
 
+                assert self.w1_scale_val is not None
+                assert self.w2_scale_val is not None
                 self._flydsl_moe = flydsl_moe
                 self._w13_fold_ref = flydsl_moe.w_fold_ref(self.w1_scale_val)
                 self._w2_fold_ref = flydsl_moe.w_fold_ref(self.w2_scale_val)
-                self.prefill_max_tokens = (2**31 - 1) // (top_k * H * 2)
+                shape = (moe_config.num_local_experts, H, inter, top_k)
+                if (
+                    self._tune_prefill
+                    and supports_guarded_down(
+                        shape, folded_gate=self._w13_fold_ref is not None
+                    )
+                    and self._w2_fold_ref is not None
+                ):
+                    bound = flydsl_moe.whole_k_activation_limit(self.w2_scale_val)
+                    if bound >= MIN_WHOLE_K_NORM_LIMIT:
+                        self._whole_k_down_norm_limit = bound
+                if (
+                    self._tune_prefill
+                    and (
+                        shape in WHOLE_K_GATE_SHAPES
+                        or shape in WHOLE_K_EXPANDED_GATE_SHAPES
+                        or shape == CHECKPOINT_TP2_MERGED_GATE_SHAPE
+                        or supports_wide_merged_gate(shape)
+                        or (H % K_CHUNK == 0 and supports_shared_decoded_gate(shape))
+                        or supports_guarded_short_gate(shape)
+                    )
+                    and self._w13_fold_ref is not None
+                    and self._w2_fold_ref is not None
+                ):
+                    bound = flydsl_moe.whole_k_activation_limit(self.w1_scale_val)
+                    if bound >= MIN_WHOLE_K_NORM_LIMIT:
+                        self._whole_k_gate_norm_limit = bound
+                if (
+                    self._tune_prefill
+                    and shape == MIXED_BF8_GATE_SHAPE
+                    and self._w13_fold_ref is None
+                ):
+                    self._w13_bf8_chunks = flydsl_moe.bf8_gate_chunk_flags(
+                        self.w1_scale_val
+                    )
+                    if self._w13_bf8_chunks is not None:
+                        self._w13_bf8_fold_refs = flydsl_moe.bf8_fold_gate_references(
+                            self.w1_scale_val
+                        )
+                if (
+                    self._tune_prefill
+                    and shape in SILU_LOOKUP_SHAPES
+                    and self.w1_scale_val.is_cuda
+                ):
+                    self._gate_silu_table = flydsl_moe.silu_lookup_table(
+                        self.w1_scale_val.device
+                    )
+                if self._tune_prefill and can_pack_gate_scales(
+                    H, inter, moe_config.num_local_experts
+                ):
+                    self._w13_chunk_major_scale = flydsl_moe.chunk_major_weight_scales(
+                        self.w1_scale_val
+                    )
+                self.prefill_max_tokens = prefill_slot_token_limit(H, top_k)
                 logger.info_once(
                     "W4A4 MXFP4 MoE batches of more than %d tokens run FlyDSL "
                     "grouped GEMMs.",
@@ -119,6 +216,25 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
 
     def _runs_prefill(self, M: int) -> bool:
         return RDNA4_MXFP4_DECODE_MAX_TOKENS < M <= self.prefill_max_tokens
+
+    def _prefill_config(self, M: int) -> PrefillConfig:
+        if not self._tune_prefill:
+            return DEFAULT_PREFILL_CONFIG
+        moe = self.moe_config
+        return recommended_prefill_config(
+            rows=M,
+            hidden=moe.hidden_dim,
+            intermediate=moe.intermediate_size_per_partition,
+            experts=moe.num_local_experts,
+            top_k=moe.experts_per_token,
+            folded_weights=self._w13_fold_ref is not None
+            and self._w2_fold_ref is not None,
+            mixed_gate_weights=self._w13_bf8_chunks is not None,
+            silu_lookup_available=self._gate_silu_table is not None,
+            whole_k_gate_available=self._whole_k_gate_norm_limit is not None,
+            whole_k_down_available=self._whole_k_down_norm_limit is not None,
+            normalized_bf8_weights=self._w13_bf8_fold_refs is not None,
+        )
 
     def workspace_shapes(
         self,
@@ -145,7 +261,9 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
             # The prefill kernels keep their scratch in workspace2 (bf16):
             # workspace13 shares its storage with the output they write. Sized
             # for every M above the decode range, so the size grows with M.
-            nbytes = self._flydsl_moe.workspace_bytes(M, topk, K, N // 2)
+            nbytes = self._flydsl_moe.workspace_bytes(
+                M, topk, K, N // 2, config=self._prefill_config(M)
+            )
             workspace2 = (max(prod(workspace2), cdiv(nbytes, 2)),)
         return workspace13, workspace2, output
 
@@ -193,10 +311,16 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                 apply_router_weight_on_input,
             )
         if prefill:
+            config = self._prefill_config(M)
+            gate_scales = (
+                self._w13_chunk_major_scale
+                if config.gate_up_pipeline.chunk_major_scales
+                else self.w1_scale_val
+            )
             self._flydsl_moe.mxfp4_moe(
                 hidden_states,
                 w1,
-                self.w1_scale_val,
+                gate_scales,
                 w2,
                 self.w2_scale_val,
                 topk_weights.float().contiguous(),
@@ -205,6 +329,12 @@ class RDNA4Mxfp4W4A4Experts(OCP_MXQuantizationEmulationTritonExperts):
                 workspace2,
                 self._w13_fold_ref,
                 self._w2_fold_ref,
+                config=config,
+                gate_bf8_chunks=self._w13_bf8_chunks,
+                gate_silu_table=self._gate_silu_table,
+                gate_whole_k_norm_limit=self._whole_k_gate_norm_limit,
+                down_whole_k_norm_limit=self._whole_k_down_norm_limit,
+                gate_bf8_fold_refs=self._w13_bf8_fold_refs,
             )
             return
         # workspace2 holds the fp32 SiLU-and-mul output: at least
