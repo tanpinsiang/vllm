@@ -173,8 +173,10 @@ def test_decode_updates_padded_pool(
     torch.testing.assert_close(backing[0], original[0], atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not gdp.rdna_decode.RDNA4, reason="requires gfx120x")
-def test_rdna4_decode_step():
+@pytest.mark.skipif(
+    not gdp.rdna_decode.USE_FUSED_DECODE, reason="requires gfx1151 or gfx120x"
+)
+def test_rdna_decode_step():
     torch.manual_seed(123)
     h = 24
     columns = [h * 128, h * 384, h * 192]

@@ -271,7 +271,8 @@ def test_rdna_nano_mxfp4_experts(nano_experts, tokens):
     ids = pool[torch.rand(tokens, pool.numel()).topk(10).indices]
     ids[0, -1] = -1
     weights = torch.rand(tokens, 10, device="cuda").softmax(-1)
-    actual = rdna_mxfp4_experts(x, w1, s1, w2, s2, ids.cuda(), weights, 16.0)
+    actual = torch.empty_like(x)
+    rdna_mxfp4_experts(x, w1, s1, w2, s2, ids.cuda(), weights, 16.0, output=actual)
 
     # Dequantize one routed expert at a time to bound reference memory.
     ref = torch.zeros(tokens, 10, 768, device="cuda")
@@ -314,6 +315,17 @@ def test_rdna_routed_activation_rounds_before_square(rdna, tokens):
     actual = rdna_mxfp4_experts(x, w, scale, w, scale, ids, weights, 16.0)
     expected = clamped_relu2(x, 16.0, round_clamp=True)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("tokens", [1, 4, 16])
+def test_rdna_expert_sum_matches_torch(rdna, tokens):
+    from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import _sum_top10
+
+    torch.manual_seed(123)
+    down = torch.randn(tokens, 10, 768, device="cuda")
+    out = torch.empty(tokens, 768, device="cuda", dtype=torch.bfloat16)
+    _sum_top10[(24, tokens)](down, out, 768, 32, num_warps=1)
+    torch.testing.assert_close(out, down.sum(1).bfloat16(), rtol=0, atol=0)
 
 
 def test_rdna_nano_router(rdna):

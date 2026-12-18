@@ -78,12 +78,12 @@ class GateLinear(ReplicatedLinear):
     ):
         is_hopper = current_platform.is_device_capability((9, 0))
         is_blackwell = current_platform.is_device_capability_family(100)
-        rdna4 = False
+        rdna_router = False
         cdna_version = 0
         if current_platform.is_rocm():
-            from vllm.platforms.rocm import get_cdna_version, on_rdna4
+            from vllm.platforms.rocm import get_cdna_version, on_gfx1151, on_rdna4
 
-            rdna4 = on_rdna4()
+            rdna_router = on_rdna4() or on_gfx1151()
             cdna_version = get_cdna_version()
         batch_invariant = envs.VLLM_BATCH_INVARIANT
         can_use_specialized_kernels = (
@@ -133,7 +133,7 @@ class GateLinear(ReplicatedLinear):
                 )
                 # The gfx1250 path needs BF16 weights.
                 or cdna_version == 4
-                or (rdna4 and (input_size, output_size) == (3072, 512))
+                or (rdna_router and (input_size, output_size) == (3072, 512))
             )
         )
         self.allow_bf16x3_router_gemm = (

@@ -363,7 +363,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 out=torch.empty_like(mixed_qkv),
             )
         if (
-            rdna_decode.RDNA4
+            rdna_decode.USE_FUSED_DECODE
             and out is not None
             and 0 < mixed_qkv.shape[0] <= 16
             and slots.shape == (mixed_qkv.shape[0], 1)

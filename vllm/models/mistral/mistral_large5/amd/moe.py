@@ -63,7 +63,7 @@ def sigmoid_bias_routing(
     if is_padding is None:
         is_padding = get_moe_padding_mask(gating_output.shape[0])
     if (
-        rdna_decode.RDNA4
+        rdna_decode.USE_FUSED_DECODE
         and scores.is_cuda
         and bias_space == "score"
         and topk == 10

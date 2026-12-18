@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""RDNA4 small-batch decode for NemoChonk-Nano."""
+"""RDNA small-batch decode for NemoChonk-Nano."""
 
 import torch
 
@@ -9,10 +9,14 @@ from vllm.third_party.flash_linear_attention.ops.op import exp
 from vllm.triton_utils import tl, tldevice, triton
 
 RDNA4 = False
+GFX1151 = False
 if current_platform.is_rocm():
-    from vllm.platforms.rocm import on_rdna4
+    from vllm.platforms.rocm import on_gfx1151, on_rdna4
 
     RDNA4 = on_rdna4()
+    GFX1151 = on_gfx1151()
+
+USE_FUSED_DECODE = RDNA4 or GFX1151
 
 
 @triton.jit
@@ -68,7 +72,9 @@ def _gdp_step(
 
 def gdp_step(qkv, gates, a_log, dt_bias, state, slots, output):
     heads = a_log.numel()
-    _gdp_step[(heads * 8, slots.numel())](
+    # Smaller V tiles expose more independent waves without splitting K.
+    bv = 2 if GFX1151 else 8
+    _gdp_step[(heads * (64 // bv), slots.numel())](
         qkv,
         gates,
         a_log,
@@ -81,8 +87,9 @@ def gdp_step(qkv, gates, a_log, dt_bias, state, slots, output):
         state.stride(0),
         slots.stride(0),
         heads,
-        8,
+        bv,
         num_warps=1,
+        waves_per_eu=2 if GFX1151 else 0,
     )
 
 

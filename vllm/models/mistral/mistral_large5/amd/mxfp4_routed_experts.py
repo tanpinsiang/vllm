@@ -196,12 +196,14 @@ def fused_mxfp4_experts(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     clamp_scale: float,
+    *,
+    output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run one TP shard. Only the caller reduces across TP ranks."""
     tokens, hidden = x.shape
     num_experts, intermediate, _ = w1.shape
     if not tokens:
-        return torch.empty_like(x)
+        return torch.empty_like(x) if output is None else output
     topk = topk_ids.shape[1]
     routes = tokens * topk
     topk_ids = topk_ids.contiguous()
@@ -244,7 +246,8 @@ def fused_mxfp4_experts(
     gate = gemm(x, w1, s1, intermediate, hidden, topk, False, x.dtype)
     act = clamped_relu2(gate, clamp_scale, round_clamp=True)
     down = gemm(act, w2, s2, hidden, intermediate, 1, True, torch.float32)
-    return down.view(tokens, topk, hidden).sum(dim=1).to(x.dtype)
+    result = down.view(tokens, topk, hidden).sum(dim=1).to(x.dtype)
+    return result if output is None else output.copy_(result)
 
 
 class MistralMxfp4TritonExperts(TritonExperts):
@@ -334,17 +337,8 @@ class MistralMxfp4TritonExperts(TritonExperts):
         assert clamp is not None
         s1, s2 = self.w1_scale, self.w2_scale
         assert s1 is not None and s2 is not None
-        output.copy_(
-            self.run_experts(
-                hidden_states,
-                w1,
-                s1,
-                w2,
-                s2,
-                topk_ids,
-                topk_weights,
-                clamp,
-            )
+        self.run_experts(
+            hidden_states, w1, s1, w2, s2, topk_ids, topk_weights, clamp, output=output
         )
 
 

@@ -12,20 +12,13 @@ from vllm.model_executor.layers.fused_moe.experts.ocp_mx_routed_dequant import (
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
-from vllm.models.mistral.mistral_large5.amd.rdna_decode import RDNA4
-from vllm.platforms import current_platform
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, RDNA4
 from vllm.triton_utils import tl, tldevice, triton
-
-_ON_GFX1151 = False
-if current_platform.is_rocm():
-    from vllm.platforms.rocm import on_gfx1151
-
-    _ON_GFX1151 = on_gfx1151()
 
 
 @functools.cache
 def _flydsl_decode():
-    if not _ON_GFX1151:
+    if not GFX1151:
         return None
     try:
         from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4_flydsl import (
@@ -249,6 +242,21 @@ def _expert_matmul(
     )
 
 
+@triton.jit
+def _sum_top10(Down, Out, H: tl.constexpr, BLOCK: tl.constexpr):
+    t = tl.program_id(1)
+    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    src = Down + t * 10 * H + col
+    # Match torch.sum's four FP32 partial sums before the final BF16 store.
+    acc = tl.full((BLOCK,), 0.0, tl.float32)
+    for i in tl.static_range(4):
+        partial = tl.load(src + i * H) + tl.load(src + (i + 4) * H)
+        if i < 2:
+            partial += tl.load(src + (i + 8) * H)
+        acc += partial
+    tl.store(Out + t * H + col, acc)
+
+
 def rdna_mxfp4_experts(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -258,10 +266,12 @@ def rdna_mxfp4_experts(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     clamp_scale: float,
+    *,
+    output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     tokens, hidden = x.shape
     if not tokens:
-        return torch.empty_like(x)
+        return torch.empty_like(x) if output is None else output
     topk = topk_ids.shape[1]
     routes = tokens * topk
     topk_ids = topk_ids.contiguous()
@@ -306,4 +316,11 @@ def rdna_mxfp4_experts(
 
     act = matmul(x.contiguous(), w1, s1, False)
     down = matmul(act, w2, s2, True)
-    return down.view(tokens, topk, hidden).sum(dim=1).to(x.dtype)
+    if GFX1151 and decode and topk == 10 and hidden == 768:
+        if output is None:
+            output = x.new_empty(x.shape)
+        if output.is_contiguous() and output.dtype == x.dtype:
+            _sum_top10[(hidden // 32, tokens)](down, output, hidden, 32, num_warps=1)
+            return output
+    result = down.view(tokens, topk, hidden).sum(dim=1).to(x.dtype)
+    return result if output is None else output.copy_(result)

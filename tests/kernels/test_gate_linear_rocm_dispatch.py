@@ -33,6 +33,7 @@ def _make_gate(
     on_gfx950: bool = False,
     on_gfx1250: bool = False,
     on_rdna4: bool = False,
+    on_gfx1151: bool = False,
     parallel_world_size: int = 1,
 ) -> GateLinear:
     """Build a GateLinear with platform predicates mocked, no GPU needed."""
@@ -60,6 +61,7 @@ def _make_gate(
         monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: on_gfx950)
         monkeypatch.setattr(rocm_platform, "on_gfx1250", lambda: on_gfx1250)
         monkeypatch.setattr(rocm_platform, "on_rdna4", lambda: on_rdna4)
+        monkeypatch.setattr(rocm_platform, "on_gfx1151", lambda: on_gfx1151)
         # get_cdna_version checks gfx90a/gfx942 first, so patch it too, or the
         # host's own arch leaks in on MI250/MI300 boxes.
         monkeypatch.setattr(
@@ -192,17 +194,19 @@ def test_rocm_fp32_router_gemm_rejects_unsupported_configs(
     assert not gate.allow_fp32_router_gemm
 
 
-@pytest.mark.parametrize("rdna4,experts", [(True, 512), (True, 256), (False, 512)])
-def test_rocm_rdna4_fp32_router_gemm(monkeypatch, rdna4, experts):
+@pytest.mark.parametrize("arch", ["gfx1151", "gfx1201", "other"])
+@pytest.mark.parametrize("experts", [256, 512])
+def test_rocm_rdna_fp32_router_gemm(monkeypatch, arch, experts):
     gate = _make_gate(
         monkeypatch,
         is_rocm=True,
-        on_rdna4=rdna4,
+        on_rdna4=arch == "gfx1201",
+        on_gfx1151=arch == "gfx1151",
         params_dtype=torch.float32,
         input_size=3072,
         output_size=experts,
     )
-    assert gate.allow_fp32_router_gemm == (rdna4 and experts == 512)
+    assert gate.allow_fp32_router_gemm == (arch != "other" and experts == 512)
 
 
 def test_rocm_gfx1250_bf16_weight_routes_to_router_gemm(monkeypatch) -> None:

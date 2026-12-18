@@ -3,13 +3,14 @@
 """Router GEMM with FP32 output on ROCm.
 
 gfx950 and gfx120x: low-token native kernel (FP32 or BF16 weights).
+gfx1151: Nano's 512-expert FP32 router.
 gfx1250: aiter tuned GEMM for BF16 weights at any token count.
 """
 
 import torch
 
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import get_cdna_version, on_rdna4
+from vllm.platforms.rocm import get_cdna_version, on_gfx1151, on_rdna4
 from vllm.triton_utils import tl, triton
 
 _MAX_TOKENS = 32
@@ -113,8 +114,16 @@ def _validate_inputs(
     hidden_states: torch.Tensor,
     router_weight: torch.Tensor,
 ) -> None:
-    if not current_platform.is_rocm() or not (get_cdna_version() >= 4 or on_rdna4()):
-        raise RuntimeError("rocm_fp32_router_gemm requires gfx950, gfx120x or gfx1250")
+    if not current_platform.is_rocm() or not (
+        get_cdna_version() >= 4
+        or on_rdna4()
+        or (
+            on_gfx1151()
+            and router_weight.shape == (512, 3072)
+            and router_weight.dtype == torch.float32
+        )
+    ):
+        raise RuntimeError("Unsupported device or shape for rocm_fp32_router_gemm")
     if get_cdna_version() >= 5:
         # gfx1250 runs aiter tgemm, so it needs aiter; without it the caller
         # falls back to torch.mm.
@@ -188,6 +197,9 @@ def rocm_fp32_router_gemm(
     block_m, block_k, num_warps = _launch_config(
         num_experts, num_tokens, router_weight.dtype == torch.bfloat16
     )
+    if on_gfx1151() and num_tokens <= 16:
+        # Reuse each router row across the batch. Preserve the RDNA4 K reduction.
+        block_m = triton.next_power_of_2(num_tokens)
     block_k = min(block_k, triton.next_power_of_2(hidden_size))
     grid = (triton.cdiv(num_tokens, block_m) * num_experts,)
     _rocm_fp32_router_gemm_kernel[grid](
@@ -202,5 +214,6 @@ def rocm_fp32_router_gemm(
         EVEN_K=hidden_size % block_k == 0,
         num_warps=num_warps,
         num_stages=1,
+        waves_per_eu=2 if on_gfx1151() else 0,
     )
     return output
