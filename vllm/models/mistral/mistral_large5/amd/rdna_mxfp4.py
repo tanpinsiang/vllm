@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Packed W4A16 routed experts for Mistral Large 5 on RDNA."""
 
+import functools
+
 import torch
 
 from vllm.model_executor.layers.fused_moe.experts.ocp_mx_routed_dequant import (
@@ -10,7 +12,27 @@ from vllm.model_executor.layers.fused_moe.experts.ocp_mx_routed_dequant import (
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
+
+_ON_GFX1151 = False
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx1151
+
+    _ON_GFX1151 = on_gfx1151()
+
+
+@functools.cache
+def _flydsl_decode():
+    if not _ON_GFX1151:
+        return None
+    try:
+        from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4_flydsl import (
+            flydsl_decode_matmul,
+        )
+    except ImportError:
+        return None
+    return flydsl_decode_matmul
 
 
 @triton.jit
@@ -126,7 +148,15 @@ def _expert_gemv(
     tl.store(dst, result, n < N)
 
 
-def _decode_matmul(a, w, scales, out, ids, weights, clamp, down):
+def _decode_matmul(
+    a, w, scales, out, ids, weights, clamp, down, *, use_flydsl: bool = True
+):
+    if (
+        use_flydsl
+        and (fn := _flydsl_decode()) is not None
+        and fn(a, w, scales, out, ids, weights, clamp, down)
+    ):
+        return
     k, n = a.shape[1], w.shape[1]
     # Read the full 2 KiB Nano down-projection row in one tile.
     if down and k >= 1024:

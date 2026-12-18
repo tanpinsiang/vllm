@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """gfx1151 decode projections with BF16 inputs and FP32 accumulation."""
 
+import functools
+
 import torch
 
 import vllm.envs as envs
@@ -22,6 +24,17 @@ if current_platform.is_rocm():
     from vllm.platforms.rocm import on_gfx1151
 
     _ON_GFX1151 = on_gfx1151()
+
+
+@functools.cache
+def _flydsl_gemv():
+    if not _ON_GFX1151:
+        return None
+    try:
+        from .rdna_flydsl import flydsl_gemv
+    except ImportError:
+        return None
+    return flydsl_gemv
 
 
 @triton.jit
@@ -101,8 +114,16 @@ def rdna_gemv(
     weight: torch.Tensor,
     scales: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
+    *,
+    use_flydsl: bool = True,
 ) -> torch.Tensor:
     """Packed MXFP8 linear or unscaled BF16 projection to FP32 logits."""
+    if (
+        use_flydsl
+        and (fn := _flydsl_gemv()) is not None
+        and (out := fn(x, weight, scales, bias)) is not None
+    ):
+        return out
     n, k = weight.shape
     m = x.numel() // k
     block_k = _BLOCK_K

@@ -79,7 +79,7 @@ def benchmark(shape, m, args):
 
     variants = {
         "BF16-linear": lambda i: F.linear(x, dense[i]),
-        "Triton": lambda i: rdna_gemv(x, w[i], scales[i]),
+        "Triton": lambda i: rdna_gemv(x, w[i], scales[i], use_flydsl=False),
     }
     if head:
         cu = torch.cuda.get_device_properties(0).multi_processor_count
