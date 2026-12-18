@@ -1235,16 +1235,25 @@ def test_ml5_read_tensor_names_hf_repo_cached_snapshot_fallback(
         {"model.layers.0.routed_expert_down_proj.weight": torch.zeros(1)},
         str(tmp_path / "model.safetensors"),
     )
+    list_calls = 0
+
+    def fake_list_repo_files(_repo: str, *, revision: str | None = None) -> list[str]:
+        nonlocal list_calls
+        list_calls += 1
+        return []
+
+    def fake_snapshot_download(repo_id: str, **kwargs: Any):
+        assert kwargs.get("local_files_only") is True
+        if kwargs.get("allow_patterns") == ["consolidated*.safetensors"]:
+            raise FileNotFoundError("no consolidated shards cached")
+        return str(tmp_path)
 
     monkeypatch.setattr(fp8_scales, "get_hf_file_to_dict", lambda *_a, **_kw: None)
+    monkeypatch.setattr(fp8_scales, "list_repo_files", fake_list_repo_files)
     monkeypatch.setattr(
         fp8_scales,
         "hf_api",
-        lambda: SimpleNamespace(
-            snapshot_download=lambda repo_id, **kwargs: (
-                str(tmp_path) if kwargs.get("local_files_only") is True else None
-            )
-        ),
+        lambda: SimpleNamespace(snapshot_download=fake_snapshot_download),
     )
     monkeypatch.setattr(
         fp8_scales,
@@ -1257,6 +1266,234 @@ def test_ml5_read_tensor_names_hf_repo_cached_snapshot_fallback(
     assert fp8_scales._read_tensor_names("org/single-shard-ml5") == frozenset(
         {"model.layers.0.routed_expert_down_proj.weight"}
     )
+    assert list_calls == 1
+
+
+@pytest.mark.parametrize("cached_kind", ["model_index", "aux_safetensors"])
+def test_ml5_read_tensor_names_hf_cache_does_not_leak_before_remote_consolidated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, cached_kind: str
+):
+    """Step 2 local consolidated cache must not leak model.safetensors.index.json
+    or stray auxiliary .safetensors ahead of remote consolidated* headers."""
+    import json
+
+    from safetensors.torch import save_file
+
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    if cached_kind == "model_index":
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"leaked.hf.weight": "model.safetensors"}}),
+            encoding="utf-8",
+        )
+    else:
+        save_file(
+            {"auxiliary_edit": torch.zeros(1)},
+            str(tmp_path / "abliteration_edit.safetensors"),
+        )
+
+    parsed: list[str] = []
+
+    def fake_parse(repo_id: str, filename: str, *, revision: str | None = None):
+        parsed.append(filename)
+        return SimpleNamespace(
+            tensors={
+                "layers.0.attention.wo_gate.weight": object(),
+                "layers.0.attention.wo_gate.qscale_weight": object(),
+            }
+        )
+
+    monkeypatch.setattr(fp8_scales, "get_hf_file_to_dict", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        fp8_scales,
+        "list_repo_files",
+        lambda _repo, *, revision=None: [
+            "consolidated-00001-of-00001.safetensors",
+            "abliteration_edit.safetensors",
+            "model.safetensors.index.json",
+        ],
+    )
+    # Mirror real HfApi.snapshot_download returning the existing snapshot dir
+    # even when no consolidated*.safetensors files are cached in it yet.
+    monkeypatch.setattr(
+        fp8_scales,
+        "hf_api",
+        lambda: SimpleNamespace(
+            snapshot_download=lambda *_a, **_kw: str(tmp_path),
+            parse_safetensors_file_metadata=fake_parse,
+        ),
+    )
+
+    names = fp8_scales._read_tensor_names("org/dual-format-ml5")
+    assert names == frozenset(
+        {
+            "layers.0.attention.wo_gate.weight",
+            "layers.0.attention.wo_gate.qscale_weight",
+        }
+    )
+    assert parsed == ["consolidated-00001-of-00001.safetensors"]
+
+
+def test_ml5_read_tensor_names_hf_index_non_oserror_falls_back_to_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+):
+    """Non-OSError transport failures (e.g. httpx.ConnectError) in Step 1 fall
+    back cleanly to local cached shards instead of crashing."""
+    from safetensors.torch import save_file
+
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    class _FakeConnectError(Exception):
+        pass
+
+    save_file(
+        {"layers.0.attention.wo_gate.weight": torch.zeros(1)},
+        str(tmp_path / "consolidated-00001-of-00001.safetensors"),
+    )
+
+    def raise_connect(*_a: Any, **_kw: Any):
+        raise _FakeConnectError("network unreachable")
+
+    monkeypatch.setattr(fp8_scales, "get_hf_file_to_dict", raise_connect)
+    monkeypatch.setattr(
+        fp8_scales,
+        "hf_api",
+        lambda: SimpleNamespace(snapshot_download=lambda *_a, **_kw: str(tmp_path)),
+    )
+
+    assert fp8_scales._read_tensor_names("org/offline-cached-ml5") == frozenset(
+        {"layers.0.attention.wo_gate.weight"}
+    )
+
+
+def test_ml5_read_tensor_names_deduplicates_list_repo_files(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """list_repo_files is called at most once per _read_hf_tensor_names lookup."""
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    monkeypatch.setattr(fp8_scales, "get_hf_file_to_dict", lambda *_a, **_kw: None)
+
+    # Case 1: unindexed non-consolidated repo reuses repo_files across Step 2b & 3c.
+    list_calls = 0
+    parsed: list[str] = []
+
+    def fake_list_non_consolidated(_repo: str, *, revision: str | None = None):
+        nonlocal list_calls
+        list_calls += 1
+        return ["model-00001.safetensors", "params.json"]
+
+    def fake_parse(_repo: str, filename: str, *, revision: str | None = None):
+        parsed.append(filename)
+        return SimpleNamespace(tensors={"model.layers.0.attention.wo_gate.weight": 1})
+
+    monkeypatch.setattr(fp8_scales, "list_repo_files", fake_list_non_consolidated)
+    monkeypatch.setattr(
+        fp8_scales,
+        "hf_api",
+        lambda: SimpleNamespace(
+            snapshot_download=lambda *_a, **_kw: (_ for _ in ()).throw(
+                FileNotFoundError("cold")
+            ),
+            parse_safetensors_file_metadata=fake_parse,
+        ),
+    )
+
+    names = fp8_scales._read_tensor_names("org/non-consolidated-ml5")
+    assert names == frozenset({"model.layers.0.attention.wo_gate.weight"})
+    assert list_calls == 1
+    assert parsed == ["model-00001.safetensors"]
+
+    # Case 2: failing list_repo_files is not retried in Step 3c.
+    fail_calls = 0
+
+    def fake_list_fail(_repo: str, *, revision: str | None = None):
+        nonlocal fail_calls
+        fail_calls += 1
+        raise RuntimeError("404 repo not found")
+
+    monkeypatch.setattr(fp8_scales, "list_repo_files", fake_list_fail)
+    with pytest.raises(FileNotFoundError):
+        fp8_scales._read_tensor_names("org/nonexistent-ml5")
+    assert fail_calls == 1
+
+
+def test_ml5_read_tensor_names_forwards_download_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+):
+    """--download-dir (load_config.download_dir) is passed as cache_dir to HF
+    index and snapshot lookups."""
+    import json
+
+    from safetensors.torch import save_file
+
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    # 1. Index lookup uses hf_hub_download with cache_dir=download_dir.
+    idx_file = tmp_path / "consolidated.safetensors.index.json"
+    idx_file.write_text(
+        json.dumps({"weight_map": {"layers.0.attention.wo_gate.weight": "c.st"}}),
+        encoding="utf-8",
+    )
+    dl_calls: list[dict[str, Any]] = []
+
+    def fake_hub_download(repo_id: str, filename: str, **kwargs: Any):
+        dl_calls.append({"repo_id": repo_id, "filename": filename, **kwargs})
+        return str(idx_file)
+
+    monkeypatch.setattr(
+        fp8_scales,
+        "hf_api",
+        lambda: SimpleNamespace(hf_hub_download=fake_hub_download),
+    )
+    assert fp8_scales._read_tensor_names(
+        "org/custom-cache-ml5", revision="r2", download_dir="/custom/cache"
+    ) == frozenset({"layers.0.attention.wo_gate.weight"})
+    assert dl_calls == [
+        {
+            "repo_id": "org/custom-cache-ml5",
+            "filename": "consolidated.safetensors.index.json",
+            "revision": "r2",
+            "cache_dir": "/custom/cache",
+            "local_files_only": True,
+        }
+    ]
+
+    # 2. When index is missing, snapshot_download also gets cache_dir=download_dir.
+    snap_dir = tmp_path / "snap"
+    snap_dir.mkdir()
+    save_file(
+        {"layers.0.routed_expert_down_proj.weight": torch.zeros(1)},
+        str(snap_dir / "consolidated-00001.safetensors"),
+    )
+    snap_calls: list[dict[str, Any]] = []
+
+    def fake_snap(repo_id: str, **kwargs: Any):
+        snap_calls.append({"repo_id": repo_id, **kwargs})
+        return str(snap_dir)
+
+    monkeypatch.setattr(
+        fp8_scales,
+        "hf_api",
+        lambda: SimpleNamespace(
+            hf_hub_download=lambda *_a, **_kw: (_ for _ in ()).throw(
+                FileNotFoundError("no index")
+            ),
+            snapshot_download=fake_snap,
+        ),
+    )
+    assert fp8_scales._read_tensor_names(
+        "org/custom-cache-ml5", download_dir="/custom/cache"
+    ) == frozenset({"layers.0.routed_expert_down_proj.weight"})
+    assert snap_calls == [
+        {
+            "repo_id": "org/custom-cache-ml5",
+            "revision": None,
+            "cache_dir": "/custom/cache",
+            "allow_patterns": ["consolidated*.safetensors"],
+            "local_files_only": True,
+        }
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1267,6 +1504,8 @@ def test_ml5_read_tensor_names_hf_repo_cached_snapshot_fallback(
         "/nonexistent/ml5-ckpt",
         "./missing-ckpt",
         ".\\missing",
+        "foo/../bar",
+        "a\\b",
         "missing.safetensors",
         "missing_dir/",
         "a/b/c/missing",
@@ -1285,8 +1524,39 @@ def test_ml5_read_tensor_names_missing_raises_file_not_found(
             AssertionError("list_safetensors must not be called for non-URI paths")
         ),
     )
+    monkeypatch.setattr(
+        fp8_scales,
+        "_read_hf_tensor_names",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("local-looking paths must not hit HF/ModelScope lookup")
+        ),
+    )
     with pytest.raises(FileNotFoundError):
         fp8_scales._read_tensor_names(missing)
+
+
+def test_ml5_read_tensor_names_local_non_safetensors_file_and_modelscope_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+):
+    """Existing local non-.safetensors files and multi-slash paths under
+    VLLM_USE_MODELSCOPE raise FileNotFoundError without hitting remote hubs."""
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    (tmp_path / "params.json").write_text("{}", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        fp8_scales,
+        "_read_hf_tensor_names",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("existing non-safetensors file must not hit HF Hub")
+        ),
+    )
+    with pytest.raises(FileNotFoundError):
+        fp8_scales._read_tensor_names("params.json")
+
+    monkeypatch.setattr(fp8_scales.envs, "VLLM_USE_MODELSCOPE", True)
+    with pytest.raises(FileNotFoundError):
+        fp8_scales._read_tensor_names("a/b/c/missing")
 
 
 def test_ml5_read_tensor_names_local_single_file_and_tilde(
@@ -1415,15 +1685,19 @@ def test_ml5_read_tensor_names_object_uri_uses_runai_and_filters_consolidated(
 def test_ml5_exclude_draft_and_dummy_s3_without_runai(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Draft caller forwards revision, and load_format='dummy' tolerates missing
-    runai_model_streamer on object URIs."""
+    """Draft caller forwards revision/download_dir, and load_format='dummy'
+    tolerates plain ImportError / ModuleNotFoundError from optional extras."""
     from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
     from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
 
-    seen: list[tuple[str, str | None]] = []
+    seen: list[tuple[str, str | None, str | None]] = []
 
-    def fake_read(checkpoint: str, revision: str | None = None) -> frozenset[str]:
-        seen.append((checkpoint, revision))
+    def fake_read(
+        checkpoint: str,
+        revision: str | None = None,
+        download_dir: str | None = None,
+    ) -> frozenset[str]:
+        seen.append((checkpoint, revision, download_dir))
         return frozenset({"mtp_0.routed_expert_down_proj.weight"})
 
     monkeypatch.setattr(fp8_scales, "_read_tensor_names", fake_read)
@@ -1439,54 +1713,83 @@ def test_ml5_exclude_draft_and_dummy_s3_without_runai(
         hf_config=SimpleNamespace(moe_latent_size=512),
     )
     fp8_scales.exclude_ml5_draft_latent_projections_without_fp8_scales(
-        qcfg, draft_cfg, "auto"
+        qcfg, draft_cfg, "auto", download_dir="/draft/cache"
     )
-    assert seen == [("org/ml5-draft", "draft-rev")]
+    assert seen == [("org/ml5-draft", "draft-rev", "/draft/cache")]
     assert "*routed_expert_down_proj" in qcfg.exclude_modules
 
-    # Dummy load_format ignores ModuleNotFoundError from missing runai_model_streamer.
-    def raise_missing_runai(*_a: Any, **_kw: Any) -> frozenset[str]:
-        raise ModuleNotFoundError("No module named 'runai_model_streamer'")
+    # Dummy load_format ignores plain ImportError (PlaceholderModule) as well as
+    # ModuleNotFoundError on both draft and trunk callers; auto re-raises.
+    for exc_cls in (ModuleNotFoundError, ImportError):
 
-    monkeypatch.setattr(fp8_scales, "_read_tensor_names", raise_missing_runai)
-    fp8_scales.exclude_ml5_draft_latent_projections_without_fp8_scales(
-        ModelOptMxFp8Config(
-            is_checkpoint_mxfp8_serialized=True,
-            kv_cache_quant_algo=None,
-            exclude_modules=[],
-        ),
-        draft_cfg,
-        "dummy",
-    )
+        def raise_missing_runai(
+            *_a: Any, _cls: type[Exception] = exc_cls, **_kw: Any
+        ) -> frozenset[str]:
+            raise _cls("missing optional runai_model_streamer")
+
+        monkeypatch.setattr(fp8_scales, "_read_tensor_names", raise_missing_runai)
+        fp8_scales.exclude_ml5_draft_latent_projections_without_fp8_scales(
+            ModelOptMxFp8Config(
+                is_checkpoint_mxfp8_serialized=True,
+                kv_cache_quant_algo=None,
+                exclude_modules=[],
+            ),
+            draft_cfg,
+            "dummy",
+        )
+        with pytest.raises(exc_cls):
+            fp8_scales.exclude_ml5_draft_latent_projections_without_fp8_scales(
+                ModelOptMxFp8Config(
+                    is_checkpoint_mxfp8_serialized=True,
+                    kv_cache_quant_algo=None,
+                    exclude_modules=[],
+                ),
+                draft_cfg,
+                "auto",
+            )
 
 
 def test_ml5_read_tensor_names_modelscope_precedence(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ):
     """VLLM_USE_MODELSCOPE resolves index/shards via modelscope with
-    consolidated-first precedence."""
+    consolidated-first precedence without leaking aux files in Step 1/2."""
     import json
     import sys
     import types
 
+    from safetensors.torch import save_file
+
     from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
 
-    (tmp_path / "consolidated.safetensors.index.json").write_text(
-        json.dumps(
-            {"weight_map": {"layers.0.attention.wo_gate.weight": "c.safetensors"}}
-        ),
+    # Directory holds only model.safetensors.index.json and aux .safetensors;
+    # Steps 1-2 (consolidated_only=True) must not leak them before Step 3.
+    aux_dir = tmp_path / "aux_only"
+    aux_dir.mkdir()
+    save_file(
+        {"auxiliary_edit": torch.zeros(1)},
+        str(aux_dir / "abliteration_edit.safetensors"),
+    )
+    (aux_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"layers.0.attention.wo_gate.weight": "m.st"}}),
         encoding="utf-8",
     )
-    calls: list[tuple[list[str], bool]] = []
+
+    calls: list[tuple[list[str], bool, str | None]] = []
 
     def fake_ms_download(
-        *, model_id: str, revision=None, allow_patterns=None, local_files_only=False
+        *,
+        model_id: str,
+        revision=None,
+        cache_dir=None,
+        allow_patterns=None,
+        local_files_only=False,
     ):
         assert model_id == "ms_org/ml5"
-        calls.append((list(allow_patterns), local_files_only))
-        return str(tmp_path)
+        calls.append((list(allow_patterns), local_files_only, cache_dir))
+        return str(aux_dir)
 
-    fake_hub = types.ModuleType("modelscope.hub.snapshot_download")
+    fake_hub: Any = types.ModuleType("modelscope.hub.snapshot_download")
     fake_hub.snapshot_download = fake_ms_download
     monkeypatch.setitem(sys.modules, "modelscope", types.ModuleType("modelscope"))
     monkeypatch.setitem(
@@ -1495,23 +1798,31 @@ def test_ml5_read_tensor_names_modelscope_precedence(
     monkeypatch.setitem(sys.modules, "modelscope.hub.snapshot_download", fake_hub)
     monkeypatch.setattr(fp8_scales.envs, "VLLM_USE_MODELSCOPE", True)
 
-    assert fp8_scales._read_tensor_names("ms_org/ml5") == frozenset(
-        {"layers.0.attention.wo_gate.weight"}
-    )
-    assert calls == [(["consolidated.safetensors.index.json"], False)]
+    assert fp8_scales._read_tensor_names(
+        "ms_org/ml5", download_dir="/ms/cache"
+    ) == frozenset({"layers.0.attention.wo_gate.weight"})
+    assert calls == [
+        (["consolidated.safetensors.index.json"], False, "/ms/cache"),
+        (["consolidated*.safetensors"], True, "/ms/cache"),
+        (["model.safetensors.index.json"], False, "/ms/cache"),
+    ]
 
 
-def test_ml5_exclude_modules_hf_repo_forwards_revision(
+def test_ml5_exclude_modules_hf_repo_forwards_revision_and_download_dir(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """exclude_ml5_modules_without_fp8_scales works for HF repo IDs and
-    forwards model_config.revision."""
+    """exclude_ml5_modules_without_fp8_scales forwards revision & download_dir
+    and tolerates plain ImportError under load_format='dummy'."""
     from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
 
-    seen: list[tuple[str, str | None]] = []
+    seen: list[tuple[str, str | None, str | None]] = []
 
-    def fake_read(checkpoint: str, revision: str | None = None) -> frozenset[str]:
-        seen.append((checkpoint, revision))
+    def fake_read(
+        checkpoint: str,
+        revision: str | None = None,
+        download_dir: str | None = None,
+    ) -> frozenset[str]:
+        seen.append((checkpoint, revision, download_dir))
         return frozenset({"model.layers.0.attention.wo_gate.weight"})
 
     monkeypatch.setattr(fp8_scales, "_read_tensor_names", fake_read)
@@ -1534,12 +1845,27 @@ def test_ml5_exclude_modules_hf_repo_forwards_revision(
             hf_config=hf_cfg,
         ),
         quant_config=None,
-        load_config=SimpleNamespace(load_format="auto"),
+        load_config=SimpleNamespace(load_format="auto", download_dir="/custom/dl"),
     )
 
     fp8_scales.exclude_ml5_modules_without_fp8_scales(vllm_cfg)
-    assert seen == [("mistralai/NemoChonk-Nano-95B-A7B-Preview", "abc123")]
+    assert seen == [
+        ("mistralai/NemoChonk-Nano-95B-A7B-Preview", "abc123", "/custom/dl")
+    ]
     assert "model.layers.0.self_attn.*" in hf_qcfg["quantization"]["exclude_modules"]
+
+    # Plain ImportError (e.g. PlaceholderModule) tolerated only when dummy.
+    monkeypatch.setattr(
+        fp8_scales,
+        "_read_tensor_names",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ImportError("missing extra")),
+    )
+    vllm_cfg.load_config = SimpleNamespace(load_format="dummy", download_dir=None)
+    fp8_scales.exclude_ml5_modules_without_fp8_scales(vllm_cfg)
+
+    vllm_cfg.load_config = SimpleNamespace(load_format="auto", download_dir=None)
+    with pytest.raises(ImportError):
+        fp8_scales.exclude_ml5_modules_without_fp8_scales(vllm_cfg)
 
 
 def test_ml5_packed_mxfp4_auto_selects_without_user_quantization():
@@ -1766,3 +2092,60 @@ def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch
     assert observed["indexer_buf"] == 1_048_576 * (576 * 2 // 132) * 2
     assert vllm_config.model_config is target_model_config
     assert draft_model_config.max_model_len == 128_000
+
+
+def test_ml5_mtp_forwards_draft_download_dir_to_fp8_scales(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from vllm.models.mistral.mistral_large5.nvidia import mtp as mtp_mod
+
+    draft_hf = SimpleNamespace(
+        vocab_size=131072,
+        hidden_size=256,
+        softmax_tanh_gating=None,
+    )
+    draft_hf.get_text_config = lambda: draft_hf
+    vllm_config: Any = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=8192,
+            get_total_num_hidden_layers=lambda: 40,
+        ),
+        quant_config=None,
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                max_model_len=8192,
+                hf_config=draft_hf,
+                hf_text_config=draft_hf,
+            ),
+            draft_load_config=SimpleNamespace(
+                load_format="auto", download_dir="/draft/dl"
+            ),
+        ),
+        load_config=SimpleNamespace(load_format="auto", download_dir="/target/dl"),
+    )
+
+    forwarded: list[tuple[str, str | None]] = []
+
+    class _DummyMTPModel(torch.nn.Module):
+        def __init__(self, **_kwargs: Any) -> None:
+            super().__init__()
+
+    monkeypatch.setattr(mtp_mod, "MistralLarge5MTPModel", _DummyMTPModel)
+    monkeypatch.setattr(mtp_mod, "get_draft_quant_config", lambda _cfg: object())
+    monkeypatch.setattr(mtp_mod, "configure_quant_config", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        mtp_mod,
+        "exclude_ml5_draft_latent_projections_without_fp8_scales",
+        lambda _qc, _dmc, load_fmt, *, download_dir=None: forwarded.append(
+            (load_fmt, download_dir)
+        ),
+    )
+    monkeypatch.setattr(
+        mtp_mod, "ParallelLMHead", lambda *_a, **_kw: torch.nn.Identity()
+    )
+    monkeypatch.setattr(
+        mtp_mod, "LogitsProcessor", lambda *_a, **_kw: torch.nn.Identity()
+    )
+
+    mtp_mod.MistralLarge5MTP(vllm_config=vllm_config)
+    assert forwarded == [("auto", "/draft/dl")]

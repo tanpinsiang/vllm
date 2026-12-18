@@ -86,9 +86,12 @@ def exclude_ml5_modules_without_fp8_scales(vllm_config: VllmConfig) -> None:
         return
     checkpoint = model_config.model_weights or model_config.model
     revision = getattr(model_config, "revision", None)
+    download_dir = getattr(vllm_config.load_config, "download_dir", None)
     try:
-        tensor_names = _read_tensor_names(checkpoint, revision=revision)
-    except (FileNotFoundError, ModuleNotFoundError):
+        tensor_names = _read_tensor_names(
+            checkpoint, revision=revision, download_dir=download_dir
+        )
+    except (FileNotFoundError, ImportError):
         if load_format == "dummy":
             logger.info(
                 "No consolidated safetensors in %s: keeping params.json's layout",
@@ -131,6 +134,7 @@ def exclude_ml5_draft_latent_projections_without_fp8_scales(
     quant_config: QuantizationConfig | None,
     draft_model_config: ModelConfig,
     load_format: str,
+    download_dir: str | None = None,
 ) -> None:
     """Serve an ML5 draft head's latent-MoE projections in BF16 when unscaled."""
     if not isinstance(quant_config, ModelOptMxFp8Config) or isinstance(
@@ -146,8 +150,10 @@ def exclude_ml5_draft_latent_projections_without_fp8_scales(
     checkpoint = draft_model_config.model_weights or draft_model_config.model
     revision = getattr(draft_model_config, "revision", None)
     try:
-        tensor_names = _read_tensor_names(checkpoint, revision=revision)
-    except (FileNotFoundError, ModuleNotFoundError):
+        tensor_names = _read_tensor_names(
+            checkpoint, revision=revision, download_dir=download_dir
+        )
+    except (FileNotFoundError, ImportError):
         if load_format == "dummy":
             return
         raise
@@ -232,6 +238,7 @@ def _looks_like_local_path(checkpoint: str, checkpoint_path: Path) -> bool:
         or checkpoint.startswith(_LOCAL_PATH_PREFIXES)
         or checkpoint.endswith(("/", "\\", ".safetensors"))
         or "\\" in checkpoint
+        or checkpoint.count("/") > 1
         or ".." in checkpoint_path.parts
     )
 
@@ -269,7 +276,9 @@ def _read_safetensors_headers(paths: list[str]) -> frozenset[str]:
     return frozenset(tensor_names)
 
 
-def _read_local_tensor_names(checkpoint_dir: Path) -> frozenset[str]:
+def _read_local_tensor_names(
+    checkpoint_dir: Path, *, consolidated_only: bool = False
+) -> frozenset[str]:
     """Read tensor names from a local checkpoint directory.
 
     Precedence keeps Mistral consolidated shards ahead of HuggingFace index/files
@@ -293,6 +302,11 @@ def _read_local_tensor_names(checkpoint_dir: Path) -> frozenset[str]:
     if consolidated:
         return _read_safetensors_headers(consolidated)
 
+    if consolidated_only:
+        raise FileNotFoundError(
+            f"No consolidated safetensors files in {checkpoint_dir}"
+        )
+
     names = _read_index_file(checkpoint_dir / _MODEL_INDEX)
     if names is not None:
         return names
@@ -309,37 +323,71 @@ def _read_local_tensor_names(checkpoint_dir: Path) -> frozenset[str]:
 
 
 def _read_hf_index_tensor_names(
-    checkpoint: str, index_name: str, revision: str | None
+    checkpoint: str,
+    index_name: str,
+    revision: str | None,
+    download_dir: str | None = None,
 ) -> frozenset[str] | None:
     from huggingface_hub.errors import HFValidationError
 
     try:
+        if download_dir is not None:
+            api = hf_api()
+            try:
+                index_path = api.hf_hub_download(
+                    checkpoint,
+                    index_name,
+                    revision=revision,
+                    cache_dir=download_dir,
+                    local_files_only=True,
+                )
+            except HFValidationError:
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "Local HF index cache lookup failed for %s/%s: %s",
+                    checkpoint,
+                    index_name,
+                    exc,
+                )
+                index_path = api.hf_hub_download(
+                    checkpoint,
+                    index_name,
+                    revision=revision,
+                    cache_dir=download_dir,
+                )
+            return _read_index_file(Path(index_path))
         data = get_hf_file_to_dict(index_name, checkpoint, revision=revision)
     except HFValidationError:
         raise FileNotFoundError(f"No safetensors files in {checkpoint}") from None
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        logger.debug("Ignoring unreadable HF index %s in %s", index_name, checkpoint)
+    except Exception as exc:
+        logger.debug(
+            "Ignoring unreadable HF index %s in %s: %s", index_name, checkpoint, exc
+        )
         return None
     return _tensor_names_from_index(data)
 
 
-def _read_hf_remote_headers(
-    checkpoint: str,
-    revision: str | None,
-    *,
-    consolidated_only: bool = False,
-) -> frozenset[str] | None:
-    """Read top-level remote safetensors headers via HTTP Range requests."""
+def _list_hf_repo_files(checkpoint: str, revision: str | None) -> list[str] | None:
     from huggingface_hub.errors import HFValidationError
 
     try:
-        repo_files = list_repo_files(checkpoint, revision=revision)
+        return list_repo_files(checkpoint, revision=revision)
     except HFValidationError:
         raise FileNotFoundError(f"No safetensors files in {checkpoint}") from None
     except Exception as exc:
         logger.debug("Could not list HF repo files for %s: %s", checkpoint, exc)
         return None
 
+
+def _read_hf_remote_headers(
+    checkpoint: str,
+    revision: str | None,
+    repo_files: list[str],
+    *,
+    consolidated_only: bool = False,
+) -> frozenset[str] | None:
+    """Read top-level remote safetensors headers via HTTP Range requests."""
     shard_files = _select_safetensors_paths(sorted(repo_files), top_level_only=True)
     if consolidated_only:
         shard_files = [
@@ -365,21 +413,24 @@ def _read_hf_remote_headers(
 
 
 def _read_modelscope_tensor_names(
-    checkpoint: str, revision: str | None = None
+    checkpoint: str,
+    revision: str | None = None,
+    download_dir: str | None = None,
 ) -> frozenset[str]:
     from modelscope.hub.snapshot_download import snapshot_download
 
-    steps: tuple[tuple[list[str], bool], ...] = (
-        ([_CONSOLIDATED_INDEX], False),
-        (["consolidated*.safetensors"], True),
-        ([_MODEL_INDEX], False),
-        (["*.safetensors"], True),
+    steps: tuple[tuple[list[str], bool, bool], ...] = (
+        ([_CONSOLIDATED_INDEX], False, True),
+        (["consolidated*.safetensors"], True, True),
+        ([_MODEL_INDEX], False, False),
+        (["*.safetensors"], True, False),
     )
-    for patterns, local_only in steps:
+    for patterns, local_only, consolidated_only in steps:
         try:
             resolved = snapshot_download(
                 model_id=checkpoint,
                 revision=revision,
+                cache_dir=download_dir,
                 allow_patterns=patterns,
                 local_files_only=local_only,
             )
@@ -393,20 +444,28 @@ def _read_modelscope_tensor_names(
             resolved = None
         if resolved and Path(resolved).is_dir():
             try:
-                return _read_local_tensor_names(Path(resolved))
+                return _read_local_tensor_names(
+                    Path(resolved), consolidated_only=consolidated_only
+                )
             except FileNotFoundError:
                 continue
     raise FileNotFoundError(f"No safetensors files in {checkpoint}")
 
 
 def _read_hf_tensor_names(
-    checkpoint: str, revision: str | None = None
+    checkpoint: str,
+    revision: str | None = None,
+    download_dir: str | None = None,
 ) -> frozenset[str]:
     if envs.VLLM_USE_MODELSCOPE:
-        return _read_modelscope_tensor_names(checkpoint, revision=revision)
+        return _read_modelscope_tensor_names(
+            checkpoint, revision=revision, download_dir=download_dir
+        )
 
     # 1. Consolidated index JSON (instant; works offline from cache or online).
-    names = _read_hf_index_tensor_names(checkpoint, _CONSOLIDATED_INDEX, revision)
+    names = _read_hf_index_tensor_names(
+        checkpoint, _CONSOLIDATED_INDEX, revision, download_dir=download_dir
+    )
     if names is not None:
         return names
 
@@ -415,6 +474,7 @@ def _read_hf_tensor_names(
         resolved = hf_api().snapshot_download(
             checkpoint,
             revision=revision,
+            cache_dir=download_dir,
             allow_patterns=["consolidated*.safetensors"],
             local_files_only=True,
         )
@@ -425,16 +485,22 @@ def _read_hf_tensor_names(
         resolved = None
     if resolved and Path(resolved).is_dir():
         try:
-            return _read_local_tensor_names(Path(resolved))
+            return _read_local_tensor_names(Path(resolved), consolidated_only=True)
         except FileNotFoundError:
             pass
 
-    names = _read_hf_remote_headers(checkpoint, revision, consolidated_only=True)
-    if names is not None:
-        return names
+    repo_files = _list_hf_repo_files(checkpoint, revision)
+    if repo_files:
+        names = _read_hf_remote_headers(
+            checkpoint, revision, repo_files, consolidated_only=True
+        )
+        if names is not None:
+            return names
 
     # 3. HF model.safetensors.index.json, then cached/remote *.safetensors.
-    names = _read_hf_index_tensor_names(checkpoint, _MODEL_INDEX, revision)
+    names = _read_hf_index_tensor_names(
+        checkpoint, _MODEL_INDEX, revision, download_dir=download_dir
+    )
     if names is not None:
         return names
 
@@ -442,6 +508,7 @@ def _read_hf_tensor_names(
         resolved = hf_api().snapshot_download(
             checkpoint,
             revision=revision,
+            cache_dir=download_dir,
             allow_patterns=["*.safetensors"],
             local_files_only=True,
         )
@@ -454,14 +521,21 @@ def _read_hf_tensor_names(
         except FileNotFoundError:
             pass
 
-    names = _read_hf_remote_headers(checkpoint, revision, consolidated_only=False)
-    if names is not None:
-        return names
+    if repo_files:
+        names = _read_hf_remote_headers(
+            checkpoint, revision, repo_files, consolidated_only=False
+        )
+        if names is not None:
+            return names
 
     raise FileNotFoundError(f"No safetensors files in {checkpoint}")
 
 
-def _read_tensor_names(checkpoint: str, revision: str | None = None) -> frozenset[str]:
+def _read_tensor_names(
+    checkpoint: str,
+    revision: str | None = None,
+    download_dir: str | None = None,
+) -> frozenset[str]:
     """Read tensor names from local, HF Hub, or object-storage checkpoints."""
     if not checkpoint or not checkpoint.strip():
         raise FileNotFoundError(f"No safetensors files in {checkpoint!r}")
@@ -486,10 +560,14 @@ def _read_tensor_names(checkpoint: str, revision: str | None = None) -> frozense
     checkpoint_path = Path(checkpoint).expanduser()
     if checkpoint_path.is_dir():
         return _read_local_tensor_names(checkpoint_path)
-    if checkpoint_path.is_file() and checkpoint_path.suffix == ".safetensors":
-        return _read_safetensors_headers([str(checkpoint_path)])
+    if checkpoint_path.is_file():
+        if checkpoint_path.suffix == ".safetensors":
+            return _read_safetensors_headers([str(checkpoint_path)])
+        raise FileNotFoundError(f"No safetensors files in {checkpoint}")
 
     if _looks_like_local_path(checkpoint, checkpoint_path):
         raise FileNotFoundError(f"No safetensors files in {checkpoint}")
 
-    return _read_hf_tensor_names(checkpoint, revision=revision)
+    return _read_hf_tensor_names(
+        checkpoint, revision=revision, download_dir=download_dir
+    )

@@ -345,6 +345,7 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
                 draft_quant_config,
                 draft_model_config,
                 str(draft_load_config.load_format),
+                download_dir=getattr(draft_load_config, "download_dir", None),
             )
 
         self.config = draft_hf_config
