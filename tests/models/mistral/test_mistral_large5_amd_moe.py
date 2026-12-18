@@ -212,3 +212,78 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(tp, tokens):
         tp_actual.append(actual)
         tp_expected.append(expected)
     torch.testing.assert_close(sum(tp_actual), sum(tp_expected), rtol=0.03, atol=0.01)
+
+
+@pytest.fixture(scope="module")
+def gfx1151():
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        pytest.skip("requires ROCm")
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151")
+
+
+@pytest.fixture(scope="module")
+def nano_experts(gfx1151):
+    torch.manual_seed(42)
+
+    def packed(n, k):
+        w = torch.randint(256, (512, n, k // 2), dtype=torch.uint8, device="cuda")
+        s = torch.randint(119, 124, (512, n, k // 32), dtype=torch.uint8, device="cuda")
+        return w, s
+
+    return *packed(4096, 768), *packed(768, 4096)
+
+
+@pytest.mark.parametrize("tokens", [1, 2, 4, 8, 16, 33, 256])
+def test_gfx1151_nano_mxfp4_experts(nano_experts, tokens):
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+        dequantize_mxfp4_e8m0,
+    )
+    from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import rdna_mxfp4_experts
+
+    torch.manual_seed(123)
+    w1, s1, w2, s2 = nano_experts
+    hidden = torch.randn(tokens, 3072, dtype=torch.bfloat16, device="cuda")
+    proj = torch.randn(768, 3072, dtype=torch.bfloat16, device="cuda")
+    # Dyadic inputs keep the first FP32 reduction exact across GEMV and GEMM.
+    x = (hidden @ proj.T).round() / 64
+    # Exercise sparse IDs across the entire table and multiple blocks per expert.
+    pool = torch.linspace(0, 511, 23, dtype=torch.int32)
+    ids = pool[torch.rand(tokens, pool.numel()).topk(10).indices]
+    ids[0, -1] = -1
+    weights = torch.rand(tokens, 10, device="cuda").softmax(-1)
+    actual = rdna_mxfp4_experts(x, w1, s1, w2, s2, ids.cuda(), weights, 16.0)
+
+    # Dequantize one routed expert at a time to bound reference memory.
+    ref = torch.zeros(tokens, 10, 768, device="cuda")
+    for e in pool.tolist():
+        rows, slots = torch.where(ids == e)
+        if not rows.numel():
+            continue
+        up = dequantize_mxfp4_e8m0(w1[e], s1[e], torch.float32)
+        down = dequantize_mxfp4_e8m0(w2[e], s2[e], torch.float32)
+        gate = (x[rows].float() @ up.T).bfloat16()
+        act = clamped_relu2(gate, 16.0, round_clamp=True)
+        ref[rows, slots] = act.float() @ down.T
+    expected = (ref * weights[..., None]).sum(1).bfloat16()
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.001)
+
+
+@pytest.mark.parametrize("tokens", [1, 17])
+def test_gfx1151_routed_activation_rounds_before_square(gfx1151, tokens):
+    from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import rdna_mxfp4_experts
+
+    # Two identity projections isolate the fused activation, including K tails.
+    x = torch.linspace(-48, 48, tokens * 96, device="cuda").view(tokens, 96).bfloat16()
+    eye = torch.eye(96, device="cuda").to(torch.uint8) * 2
+    w = (eye[:, ::2] | (eye[:, 1::2] << 4)).unsqueeze(0)
+    scale = torch.full((1, 96, 3), 127, dtype=torch.uint8, device="cuda")
+    ids = torch.zeros((tokens, 1), dtype=torch.int32, device="cuda")
+    weights = torch.ones_like(ids, dtype=torch.float32)
+    actual = rdna_mxfp4_experts(x, w, scale, w, scale, ids, weights, 16.0)
+    expected = clamped_relu2(x, 16.0, round_clamp=True)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)

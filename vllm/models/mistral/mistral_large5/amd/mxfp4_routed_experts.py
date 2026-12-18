@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Mistral Large 5 W4A8 expert GEMMs using gfx950's native microscaling MFMA."""
+"""Mistral Large 5 packed MXFP4 experts on ROCm."""
 
 from collections.abc import Hashable
 from typing import Any, cast
@@ -16,6 +16,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
     mxfp4_mxfp8_moe_quant_config,
+    mxfp4_w4a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
@@ -49,7 +50,9 @@ from vllm.model_executor.model_loader.reload.layerwise import (
     initialize_online_processing,
 )
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.models.mistral.mistral_large5.amd import is_rdna
 from vllm.models.mistral.mistral_large5.amd.mlp import clamped_relu2
+from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import rdna_mxfp4_experts
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -245,6 +248,8 @@ def fused_mxfp4_experts(
 
 
 class MistralMxfp4TritonExperts(TritonExperts):
+    run_experts = staticmethod(fused_mxfp4_experts)
+
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard
@@ -330,7 +335,7 @@ class MistralMxfp4TritonExperts(TritonExperts):
         s1, s2 = self.w1_scale, self.w2_scale
         assert s1 is not None and s2 is not None
         output.copy_(
-            fused_mxfp4_experts(
+            self.run_experts(
                 hidden_states,
                 w1,
                 s1,
@@ -343,15 +348,32 @@ class MistralMxfp4TritonExperts(TritonExperts):
         )
 
 
+class MistralMxfp4RdnaExperts(MistralMxfp4TritonExperts):
+    run_experts = staticmethod(rdna_mxfp4_experts)
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        return is_rdna()
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None, activation_key: QuantKey | None
+    ) -> bool:
+        return weight_key == kMxfp4Static and activation_key is None
+
+
 class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
     """Packed uint8 transport, or online BF16 -> MXFP4 with CPU staging."""
 
-    activation_quant_key = kMxfp8Dynamic
+    activation_quant_key: QuantKey | None = kMxfp8Dynamic
 
     def __init__(self, *, moe: FusedMoEConfig, packed: bool = False) -> None:
         super().__init__(moe)
         self.packed = packed
         self.experts_cls = MistralMxfp4TritonExperts
+        if is_rdna():
+            self.experts_cls = MistralMxfp4RdnaExperts
+            self.activation_quant_key = None
         if moe.moe_backend not in ("auto", "triton"):
             raise ValueError(
                 "ROCm ML5 MXFP4 experts require moe_backend=auto or triton"
@@ -360,7 +382,7 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
             raise ValueError("ROCm ML5 MXFP4 requires bias-free non-gated BF16 experts")
         cls = self.experts_cls
         supported, reason = cls.is_supported_config(
-            cls, moe, kMxfp4Static, kMxfp8Dynamic, moe.activation_format
+            cls, moe, kMxfp4Static, self.activation_quant_key, moe.activation_format
         )
         if not supported:
             raise NotImplementedError(f"ROCm ML5 MXFP4 experts: {reason}")
@@ -426,6 +448,10 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         layer.weight_block_size = [1, MX_BLOCK]
 
     def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
+        if self.activation_quant_key is None:
+            return mxfp4_w4a16_moe_quant_config(
+                w1_scale=layer.w13_weight_scale, w2_scale=layer.w2_weight_scale
+            )
         return mxfp4_mxfp8_moe_quant_config(
             w1_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale,
@@ -479,7 +505,7 @@ ML5_MXFP4_MOE_METHODS = (MistralMxfp4Mxfp8BF16MoEMethod,)
 
 
 class MistralLarge5RocmQuantConfig(ModelOptMxFp8Config):
-    """Use gfx950 packed experts and retain ModelOpt MXFP8 linear exclusions."""
+    """Use packed experts and retain ModelOpt MXFP8 linear exclusions."""
 
     def __init__(self, mxfp8_linears: bool, exclude_modules: list[str]) -> None:
         super().__init__(True, None, exclude_modules)

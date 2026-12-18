@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Mistral Large 5 sparse MQA layer and paged attention backend for gfx950."""
+"""Mistral Large 5 sparse MQA layer and paged attention backend for ROCm."""
 
 from dataclasses import dataclass, replace
 from typing import ClassVar, Protocol, cast
@@ -15,6 +15,7 @@ from vllm.distributed.parallel_state import get_dcp_group
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
+from vllm.models.mistral.mistral_large5.amd import verify_device
 from vllm.models.mistral.mistral_large5.amd.indexer import MistralLarge5Indexer
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
@@ -105,9 +106,11 @@ class MistralSparseMQABackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return current_platform.is_rocm() and (capability.major, capability.minor) == (
-            9,
-            5,
+        return current_platform.is_rocm() and (capability.major, capability.minor) in (
+            (9, 5),
+            (11, 0),
+            (11, 5),
+            (12, 0),
         )
 
     @classmethod
@@ -198,12 +201,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         attn_type: str = AttentionType.DECODER,
         kv_sharing_target_layer_name: str | None = None,
     ) -> None:
-        if not current_platform.is_rocm():
-            raise NotImplementedError("AMD sparse MQA requires gfx950")
-        from vllm.platforms.rocm import on_gfx950
-
-        if not on_gfx950():
-            raise NotImplementedError("AMD sparse MQA requires gfx950")
+        verify_device()
         if alibi_slopes is not None or sliding_window is not None or logits_soft_cap:
             raise NotImplementedError("AMD sparse MQA requires unmodified logits")
         if attn_type != AttentionType.DECODER or self.pcp_world_size > 1:

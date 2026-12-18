@@ -24,6 +24,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
     SelfAddressedMLASpec,
 )
 from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
+from vllm.models.mistral.mistral_large5.amd import is_rdna
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import _pow2_scale
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
@@ -577,8 +578,12 @@ class MistralLarge5Indexer(nn.Module):
             raise NotImplementedError(
                 "AMD ML5 does not support PCP or DCP with BF16 indexer keys"
             )
-        # The paged FP8 logits kernel needs a power-of-two MFMA head tile.
-        self.n_heads_padded = max(32, triton.next_power_of_2(self.n_heads))
+        # Only MFMA needs a wide head tile. Keep Nano's four heads for RDNA.
+        self.n_heads_padded = (
+            self.n_heads
+            if self.n_heads == 4 and is_rdna()
+            else max(32, triton.next_power_of_2(self.n_heads))
+        )
         self.q_amax_floor = float(
             getattr(
                 config,

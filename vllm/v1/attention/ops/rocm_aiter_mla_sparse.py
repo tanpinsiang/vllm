@@ -660,6 +660,7 @@ def _fp8_paged_mqa_logits_decode_kernel(
     N_SPLITS: tl.constexpr,  # KV-tile parallelism factor (grid dim 1)
     NEXT_N: tl.constexpr,  # query positions per batch (1 = decode; >1 = MTP verify)
     CTX_PER_ROW: tl.constexpr,  # ctx_lens is already per-(b, n)
+    RDNA_FOUR_HEADS: tl.constexpr,
 ):
     # scale_region_off = block_size*D//4 needs D % 4 == 0 (D=128).
     tl.static_assert(HEAD_SIZE % 4 == 0)
@@ -707,9 +708,11 @@ def _fp8_paged_mqa_logits_decode_kernel(
             other=0.0,
         )  # [BLOCK_KV]
 
-        # fp8 upcasts exactly; bit-identical on gfx942, ~1e-5 rel on gfx950
-        # (accum order), top-k unchanged.
-        s = tl.dot(kv, tl.trans(q))  # [BLOCK_KV, H]
+        if RDNA_FOUR_HEADS:
+            # Four heads underfill a WMMA tile. Reduce directly in FP32.
+            s = tl.sum(kv[:, None, :].to(tl.float32) * q[None, :, :].to(tl.float32), 2)
+        else:
+            s = tl.dot(kv, tl.trans(q))  # [BLOCK_KV, H]
         s = tl.maximum(s, 0.0)
         s = s * w[None, :]
         s = tl.sum(s, axis=1)  # [BLOCK_KV]
@@ -729,7 +732,8 @@ def rocm_fp8_paged_mqa_logits_triton(
     has no host sync, so it is safe to capture under a full CUDA graph."""
     batch_size, next_n, num_heads, head_size = q_fp8.shape
     block_size = kv_cache_fp8.shape[1]
-    BLOCK_KV = 64
+    rdna_four_heads = _ON_RDNA and num_heads == 4
+    BLOCK_KV = 16 if rdna_four_heads else 64
     assert block_size % BLOCK_KV == 0
 
     fp8_dtype = current_platform.fp8_dtype()
@@ -779,8 +783,9 @@ def rocm_fp8_paged_mqa_logits_triton(
         N_SPLITS=N_SPLITS,
         NEXT_N=next_n,
         CTX_PER_ROW=ctx_per_row,
+        RDNA_FOUR_HEADS=rdna_four_heads,
         num_warps=4,
-        num_stages=2,
+        num_stages=1 if rdna_four_heads else 2,
     )
     return out_logits
 
@@ -885,10 +890,9 @@ def rocm_fp8_paged_mqa_logits(
 
     # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
     # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
-    if (
-        (_ON_GFX950 or _ON_GFX942)
-        and block_size > 1
-        and (cache_layout == "NORMAL" or _indexer_k_is_c4a_block_flat(compress_ratio))
+    if block_size > 1 and (
+        (_USE_FUSED_PAGED_MQA_LOGITS and cache_layout == "NORMAL")
+        or ((_ON_GFX950 or _ON_GFX942) and _indexer_k_is_c4a_block_flat(compress_ratio))
     ):
         if block_size % 64 == 0:
             return rocm_fp8_paged_mqa_logits_triton(
@@ -1090,6 +1094,13 @@ def rocm_fp8_mqa_logits(
     from vllm._aiter_ops import rocm_aiter_ops
 
     k_fp8, scale = kv
+
+    if _ON_RDNA and envs.VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL:
+        from vllm.v1.attention.ops.rocm_rdna_mqa_logits import try_rdna_fp8_mqa_logits
+
+        logits = try_rdna_fp8_mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
+        if logits is not None:
+            return logits
 
     if _ON_GFX942 and rocm_aiter_ops.is_enabled():
         from aiter.ops.flydsl import flydsl_fp8_mqa_logits

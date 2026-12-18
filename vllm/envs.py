@@ -166,6 +166,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_AITER_MLA_ASM_PADDING: Literal["auto", "gluon", "asm"] = "auto"
     VLLM_ROCM_USE_AITER_MHA: bool = True
     VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: bool = False
+    VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL: bool = False
     VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA: bool = False
     VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS: int = 160
     VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: int = 32 * 1024
@@ -1487,6 +1488,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # V4 / V4.1. gfx950 only. By default is disabled.
     "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "False").lower()
+        in ("true", "1")
+    ),
+    # Fuse prefill logits for four 128-wide FP8 indexer heads on RDNA.
+    "VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL": lambda: (
+        os.getenv("VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL", "False").lower()
         in ("true", "1")
     ),
     # Run the sparse MLA calls the FlyDSL kernel accepts (bf16 q, fp8_ds_mla

@@ -33,6 +33,7 @@ from vllm.model_executor.models.utils import (
     get_draft_quant_config,
     maybe_prefix,
 )
+from vllm.models.mistral.mistral_large5.amd import is_rdna
 from vllm.models.mistral.mistral_large5.amd.fp8_scales import (
     exclude_ml5_draft_latent_projections_without_fp8_scales,
 )
@@ -202,10 +203,12 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
 
 
 @support_torch_compile(
+    # Avoid an Inductor hang profiling the single-layer RDNA draft.
+    enable_if=lambda vllm_config: not is_rdna(),
     dynamic_arg_dims={
         "hidden_states": 0,
         "inputs_embeds": 0,
-    }
+    },
 )
 class MistralLarge5MTPModel(nn.Module):
     """Inner model container for `MistralLarge5MTP` (shares target embeds/buffer)."""

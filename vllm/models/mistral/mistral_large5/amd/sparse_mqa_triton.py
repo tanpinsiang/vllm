@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""gfx950 sparse attention over selected BF16 or E4M3 [K | V] rows."""
+"""ROCm sparse attention over selected BF16 or E4M3 [K | V] rows."""
 
 import torch
 
+from vllm.models.mistral.mistral_large5.amd import is_rdna
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     GROUP_SIZE,
@@ -68,17 +69,16 @@ def _sparse_mqa(
     SPLITS: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    RDNA: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     heads = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     split = tl.program_id(2)
     head_mask = heads < num_heads
     cols = tl.arange(0, _D)
-    query = tl.load(
-        q + token * q_token_stride + heads[:, None] * q_head_stride + cols[None, :],
-        head_mask[:, None],
-        0,
-    )
+    q_rows = q + token * q_token_stride + heads[:, None] * q_head_stride
+    if not RDNA:
+        query = tl.load(q_rows + cols[None, :], head_mask[:, None], 0)
     max_logit = tl.full((BLOCK_H,), -float("inf"), tl.float32)
     total = tl.full((BLOCK_H,), 0, tl.float32)
     acc = tl.full((BLOCK_H, _D), 0, tl.float32)
@@ -92,8 +92,18 @@ def _sparse_mqa(
         rows = tl.load(indices + token * index_stride + offs, offs < hi, -1)
         valid = (rows >= 0) & (rows < num_rows)
         row = rows.to(tl.int64) * row_stride
-        k = _read_half(cache, scale_ptr, row, cols, valid, False, FP8)
-        logits = tl.dot(query, tl.trans(k)) * scale_log2
+        if RDNA:
+            # Tile the head dimension to bound register pressure on wave32.
+            dot = tl.zeros((BLOCK_H, BLOCK_N), tl.float32)
+            for start in range(0, _D, 32):
+                d = start + tl.arange(0, 32)
+                query = tl.load(q_rows + d[None, :], head_mask[:, None], 0)
+                k = _read_half(cache, scale_ptr, row, d, valid, False, FP8)
+                dot = tl.dot(query, tl.trans(k), dot)
+            logits = dot * scale_log2
+        else:
+            k = _read_half(cache, scale_ptr, row, cols, valid, False, FP8)
+            logits = tl.dot(query, tl.trans(k)) * scale_log2
         mask = head_mask[:, None] & valid[None, :]
         logits = tl.where(mask, logits, -float("inf"))
         next_max = tl.maximum(max_logit, tl.max(logits, 1))
@@ -166,7 +176,7 @@ def _run_sparse_mqa(
     fp8: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if attn_sink is not None:
-        raise NotImplementedError("gfx950 sparse MQA does not support attention sinks")
+        raise NotImplementedError("AMD sparse MQA does not support attention sinks")
     assert q.ndim == 3 and q.dtype == torch.bfloat16 and q.shape[-1] == HEAD_SIZE
     assert q.stride(-1) == 1
     tokens, heads, _ = q.shape
@@ -200,6 +210,7 @@ def _run_sparse_mqa(
             (tokens, heads, num_splits), dtype=torch.float32, device=q.device
         )
         dst_max = torch.empty_like(dst_lse)
+    rdna = is_rdna()
     _sparse_mqa[(tokens, groups, num_splits)](
         q,
         kv,
@@ -223,8 +234,9 @@ def _run_sparse_mqa(
         HAS_COUNTS=topk_length is not None,
         SPLITS=num_splits,
         BLOCK_H=_BLOCK_H,
-        BLOCK_N=_BLOCK_N,
-        num_warps=4,
+        BLOCK_N=16 if rdna else _BLOCK_N,
+        RDNA=rdna,
+        num_warps=8 if rdna else 4,
         num_stages=1,
         matrix_instr_nonkdim=16,
     )

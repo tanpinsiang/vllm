@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Numerics and HIP graph coverage for the NemoChonk gfx950 sparse path."""
+"""Numerics and HIP graph coverage for the NemoChonk ROCm sparse path."""
 
 import pytest
 import torch
@@ -28,13 +28,13 @@ from vllm.v1.attention.ops import rocm_aiter_mla_sparse
 
 
 @pytest.fixture(autouse=True)
-def require_gfx950():
+def require_sparse_device():
     if not current_platform.is_rocm():
         pytest.skip("requires ROCm")
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import on_gfx950, on_gfx1151
 
-    if not on_gfx950():
-        pytest.skip("requires gfx950")
+    if not (on_gfx950() or on_gfx1151()):
+        pytest.skip("requires gfx950 or gfx1151")
 
 
 def _fp8_reference(x: torch.Tensor, floor: float) -> tuple[torch.Tensor, torch.Tensor]:
@@ -46,15 +46,18 @@ def _fp8_reference(x: torch.Tensor, floor: float) -> tuple[torch.Tensor, torch.T
 
 
 def test_fp8_indexer_decode_uses_wide_logits_offsets(monkeypatch):
+    from vllm.platforms.rocm import on_gfx1151
+
+    heads = 4 if on_gfx1151() else 16
     rows, stride = 2049, 1 << 20
     logits = torch.empty((rows, stride), device="cuda", dtype=torch.float32)
     logits[-1, :2].fill_(float("nan"))
     monkeypatch.setattr(
         rocm_aiter_mla_sparse, "_decode_logits_workspace", lambda *_: logits
     )
-    q = torch.ones((rows, 1, 16, 128), device="cuda", dtype=torch.bfloat16)
+    q = torch.ones((rows, 1, heads, 128), device="cuda", dtype=torch.bfloat16)
     q = q.to(torch.float8_e4m3fn)
-    weights = torch.ones((rows, 16), device="cuda", dtype=torch.float32)
+    weights = torch.ones((rows, heads), device="cuda", dtype=torch.float32)
     cache = torch.empty((1, 64, 132), device="cuda", dtype=torch.uint8)
     keys = torch.ones((2, 128), device="cuda", dtype=torch.bfloat16)
     _write_indexer_k(keys, cache, torch.arange(2, device="cuda"), 0.0)
@@ -64,7 +67,9 @@ def test_fp8_indexer_decode_uses_wide_logits_offsets(monkeypatch):
     rocm_aiter_mla_sparse.rocm_fp8_paged_mqa_logits_triton(
         q, cache, weights, lengths, block_tables, stride
     )
-    torch.testing.assert_close(logits[-1, :2], torch.full_like(logits[-1, :2], 2048))
+    torch.testing.assert_close(
+        logits[-1, :2], torch.full_like(logits[-1, :2], heads * 128)
+    )
 
 
 @pytest.mark.parametrize("heads", [8, 16])  # 32 global heads at TP4 and TP2
@@ -214,34 +219,38 @@ def test_bf16_indexer_per_query_causal_lengths():
 
 
 def test_fp8_indexer_paged_logits_consume_packed_cache():
+    from vllm.platforms.rocm import on_gfx1151
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
-        rocm_fp8_paged_mqa_logits_triton,
+        rocm_fp8_paged_mqa_logits,
     )
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
     torch.manual_seed(29)
-    q = torch.randn((2, 8, 128), device="cuda", dtype=torch.bfloat16)
+    heads, padded = (4, 4) if on_gfx1151() else (8, 32)
+    q = torch.randn((2, heads, 128), device="cuda", dtype=torch.bfloat16)
     k = torch.randn((128, 128), device="cuda", dtype=torch.bfloat16)
-    weights = torch.randn((2, 8), device="cuda", dtype=torch.bfloat16)
-    q_fp8, w = _indexer_q_quant_scale(q, weights, 32, 0.125, 0.0)
+    weights = torch.randn((2, heads), device="cuda", dtype=torch.bfloat16)
+    q_fp8, w = _indexer_q_quant_scale(q, weights, padded, 0.125, 0.0)
     cache = torch.empty((2, 80, 132), device="cuda", dtype=torch.uint8)[:, :64]
     _write_indexer_k(k, cache, torch.arange(128, device="cuda"), 0.0)
     table = torch.tensor([[1, 0]], device="cuda", dtype=torch.int32)
     seq_len = torch.tensor([[66, 67]], device="cuda", dtype=torch.int32)
     init_workspace_manager(torch.device("cuda"))
     try:
-        logits = rocm_fp8_paged_mqa_logits_triton(
+        logits = rocm_fp8_paged_mqa_logits(
             q_fp8.unsqueeze(0),
             cache.unsqueeze(2),
             w,
             seq_len,
             table,
+            torch.empty(0, device="cuda", dtype=torch.int32),
             128,
+            cache_layout="NORMAL",
         )
         k_fp8, k_scale = _fp8_reference(k, 0.0)
         order = torch.roll(torch.arange(128, device="cuda"), 64)
         for i, length in enumerate((66, 67)):
-            keys = k_fp8[order[:length]].float()
+            keys = k_fp8.float()[order[:length]]
             score = (keys @ q_fp8[i].float().T).relu() @ w[i]
             expected = score * k_scale[order[:length]]
             torch.testing.assert_close(
@@ -249,6 +258,31 @@ def test_fp8_indexer_paged_logits_consume_packed_cache():
             )
     finally:
         reset_workspace_manager()
+
+
+@pytest.mark.parametrize(("m", "n"), [(17, 4097), (8, 100001)])
+def test_gfx1151_fused_indexer_prefill_logits(m, n):
+    from vllm import envs
+    from vllm.platforms.rocm import on_gfx1151
+    from vllm.v1.attention.ops.rocm_rdna_mqa_logits import try_rdna_fp8_mqa_logits
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151")
+    torch.manual_seed(2026)
+    q = torch.randn(m, 4, 128, device="cuda").to(torch.float8_e4m3fn)
+    k = torch.randn(n, 128, device="cuda").to(q.dtype)
+    scale = torch.rand(n, 1, device="cuda")
+    weights = torch.randn(m, 4, device="cuda")
+    lo = torch.arange(m, device="cuda", dtype=torch.int32)
+    hi = lo + n - m + 1
+    args = q, (k, scale), weights, lo, hi
+    expected = rocm_aiter_mla_sparse.fp8_mqa_logits_torch(*args)
+    fused = try_rdna_fp8_mqa_logits(*args)
+    assert fused is not None
+    torch.testing.assert_close(fused, expected, rtol=1e-5, atol=1e-4)
+    actual = rocm_aiter_mla_sparse.rocm_fp8_mqa_logits(*args)
+    selected = fused if envs.VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL else expected
+    torch.testing.assert_close(actual, selected, rtol=0, atol=0)
 
 
 def test_fp8_sparse_decode_replay_reads_updated_slots_and_indices():
