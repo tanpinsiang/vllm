@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Cold-cache Nano TP1 linear projections on gfx1151.
+"""Cold-cache Nano TP1 linear projections on gfx1151 or gfx120x.
 
     PYTHONPATH=. python benchmarks/kernels/bench_rdna_mxfp8_linear.py --flydsl
 

@@ -2,14 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Router GEMM with FP32 output on ROCm.
 
-gfx950: low-token native kernel (FP32 or BF16 weights).
+gfx950 and gfx120x: low-token native kernel (FP32 or BF16 weights).
 gfx1250: aiter tuned GEMM for BF16 weights at any token count.
 """
 
 import torch
 
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import get_cdna_version
+from vllm.platforms.rocm import get_cdna_version, on_rdna4
 from vllm.triton_utils import tl, triton
 
 _MAX_TOKENS = 32
@@ -101,7 +101,7 @@ def can_use_rocm_fp32_router_gemm(
     hidden_states: torch.Tensor,
     router_weight: torch.Tensor,
 ) -> bool:
-    """Return whether the tensors can use the gfx950 / gfx1250 fast path."""
+    """Return whether the tensors can use the ROCm fast path."""
     try:
         _validate_inputs(hidden_states, router_weight)
     except (RuntimeError, ValueError):
@@ -113,8 +113,8 @@ def _validate_inputs(
     hidden_states: torch.Tensor,
     router_weight: torch.Tensor,
 ) -> None:
-    if not current_platform.is_rocm() or not (get_cdna_version() >= 4):
-        raise RuntimeError("rocm_fp32_router_gemm requires ROCm gfx950 or gfx1250")
+    if not current_platform.is_rocm() or not (get_cdna_version() >= 4 or on_rdna4()):
+        raise RuntimeError("rocm_fp32_router_gemm requires gfx950, gfx120x or gfx1250")
     if get_cdna_version() >= 5:
         # gfx1250 runs aiter tgemm, so it needs aiter; without it the caller
         # falls back to torch.mm.

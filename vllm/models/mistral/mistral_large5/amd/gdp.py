@@ -30,6 +30,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.mistral.mistral_large5.amd import rdna_decode
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
     fused_recurrent_gated_delta_rule,
@@ -346,6 +347,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         accepted: torch.Tensor | None = None,
         *,
         convolve: bool = True,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if convolve:
             conv_state, conv_weight = self._conv_state_and_weight()
@@ -360,6 +362,25 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 max_query_len=slots.size(1),
                 out=torch.empty_like(mixed_qkv),
             )
+        if (
+            rdna_decode.RDNA4
+            and out is not None
+            and 0 < mixed_qkv.shape[0] <= 16
+            and slots.shape == (mixed_qkv.shape[0], 1)
+            and self.local_k_heads == self.local_v_heads
+            and (self.head_k_dim, self.head_v_dim, self.num_householder) == (128, 64, 3)
+            and self.decay_lower_bound is None
+        ):
+            rdna_decode.gdp_step(
+                mixed_qkv,
+                gate_logits,
+                self.A_log,
+                self.dt_bias,
+                self.kv_cache[1],
+                slots[:, 0],
+                out,
+            )
+            return out
         q, k, v = self._split_qkv(mixed_qkv)
         g, beta = self._gates(gate_logits)
         return gated_delta_net_decode(
@@ -377,7 +398,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         starts = metadata.non_spec_query_start_loc
         assert slots is not None and starts is not None
         if not metadata.num_prefills:
-            output.copy_(self._decode(mixed_qkv, gate_logits, slots[:, None], starts))
+            result = self._decode(
+                mixed_qkv, gate_logits, slots[:, None], starts, out=output
+            )
+            if result is not output:
+                output.copy_(result)
             return
 
         prefill_slots = metadata.prefill_state_indices

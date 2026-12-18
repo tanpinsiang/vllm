@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""gfx1151 decode projections with BF16 inputs and FP32 accumulation."""
+"""RDNA decode projections with BF16 inputs and FP32 accumulation."""
 
 import torch
 
@@ -18,10 +18,12 @@ from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 
 _BLOCK_K = 1024
 _ON_GFX1151 = False
+_RDNA4 = False
 if current_platform.is_rocm():
-    from vllm.platforms.rocm import on_gfx1151
+    from vllm.platforms.rocm import on_gfx1151, on_rdna4
 
     _ON_GFX1151 = on_gfx1151()
+    _RDNA4 = on_rdna4()
 
 
 @triton.jit
@@ -50,9 +52,10 @@ def _gemv_kernel(
     K: tl.constexpr,
     BLOCK_K: tl.constexpr,
     WIDTH: tl.constexpr,
+    STRIDE_W: tl.constexpr,
 ):
     n = tl.program_id(0)
-    if N * K >= 2**31:
+    if N * STRIDE_W >= 2**31:
         n = n.to(tl.int64)
     acc = ()
     for _ in tl.static_range(M):
@@ -64,7 +67,7 @@ def _gemv_kernel(
             # Stagger 2 KiB-aligned rows across memory channels.
             start = ((t + n) % (K // BLOCK_K)) * BLOCK_K
         k = start + tl.arange(0, BLOCK_K)
-        w = tl.load(W + n * K + k)
+        w = tl.load(W + n * STRIDE_W + k)
         if S is not None:
             s = tl.load(S + n * (K // 32) + start // 32 + tl.arange(0, BLOCK_K // 32))
             weight = _expand_mxfp8(w, s, BLOCK_K)
@@ -87,12 +90,13 @@ def _gemv_kernel(
 
 def use_rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> bool:
     return (
-        _ON_GFX1151
+        (_ON_GFX1151 or _RDNA4)
         and not envs.VLLM_BATCH_INVARIANT
         and 0 < x.shape[0] <= 4
         and x.shape[1] == weight.shape[1] == 3072
         and x.dtype == weight.dtype == torch.bfloat16
-        and weight.is_contiguous()
+        # gfx11 pads the lm_head row stride against cache aliasing.
+        and weight.stride(1) == 1
     )
 
 
@@ -111,8 +115,9 @@ def rdna_gemv(
     else:
         weight = weight.view(torch.uint8)
         dtype, warps, width = torch.bfloat16, 2, 16
-        # One wave avoids a cross-wave reduction on the large four-row tiles.
-        if m == 4 and n >= 3072 and k in (3072, 4096):
+        if _RDNA4 and n >= 1024 and m <= 4:
+            warps, width = 4, 1
+        elif m == 4 and n >= 3072 and k in (3072, 4096):
             warps = 1
             width = 8 if k == 3072 else 16
         elif m > 4:
@@ -131,9 +136,54 @@ def rdna_gemv(
         k,
         block_k,
         width,
+        weight.stride(0),
         num_warps=warps,
     )
     return out
+
+
+@triton.jit
+def _expand_weights(W, S, Out, BLOCK_K: tl.constexpr):
+    block = tl.program_id(0).to(tl.int64)
+    k = block * BLOCK_K + tl.arange(0, BLOCK_K)
+    s = block * (BLOCK_K // 32) + tl.arange(0, BLOCK_K // 32)
+    tl.store(Out + k, _expand_mxfp8(tl.load(W + k), tl.load(S + s), BLOCK_K))
+
+
+def _rdna_mxfp8_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scales: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    # The model compiler traces with a prefill-sized input. Dispatch on the
+    # actual token count inside the op, including during HIP graph capture.
+    if 0 < x.numel() <= 16 * weight.shape[1]:
+        return rdna_gemv(x, weight, scales, bias)
+    expanded = torch.empty_like(weight, dtype=torch.bfloat16)
+    _expand_weights[(weight.numel() // _BLOCK_K,)](
+        weight.view(torch.uint8), scales, expanded, _BLOCK_K
+    )
+    return torch.nn.functional.linear(x, expanded, bias)
+
+
+def _rdna_mxfp8_linear_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scales: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+
+if _ON_GFX1151 or _RDNA4:
+    from vllm.utils.torch_utils import direct_register_custom_op
+
+    direct_register_custom_op(
+        op_name="rdna_mxfp8_linear",
+        op_func=_rdna_mxfp8_linear,
+        fake_impl=_rdna_mxfp8_linear_fake,
+    )
 
 
 class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
@@ -143,9 +193,9 @@ class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
-        if _ON_GFX1151 and not envs.VLLM_BATCH_INVARIANT:
+        if (_ON_GFX1151 or _RDNA4) and not envs.VLLM_BATCH_INVARIANT:
             return True, None
-        return False, "requires gfx1151 without batch invariance"
+        return False, "requires gfx1151 or gfx120x without batch invariance"
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:
@@ -174,9 +224,10 @@ class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
         if (
             x.dtype == torch.bfloat16
             and x.shape[-1] == k
-            and 0 < x.numel() <= 16 * k
             and layer.weight.dtype == MXFP8_VALUE_DTYPE
             and (bias is None or (bias.shape == (n,) and bias.is_contiguous()))
         ):
-            return rdna_gemv(x, layer.weight, layer.weight_scale, bias)
+            return torch.ops.vllm.rdna_mxfp8_linear(
+                x, layer.weight, layer.weight_scale, bias
+            )
         return super().apply_weights(layer, x, bias)

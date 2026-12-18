@@ -216,19 +216,19 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(tp, tokens):
 
 
 @pytest.fixture(scope="module")
-def gfx1151():
+def rdna():
     from vllm.platforms import current_platform
 
     if not current_platform.is_rocm():
         pytest.skip("requires ROCm")
-    from vllm.platforms.rocm import on_gfx1151
+    from vllm.platforms.rocm import on_gfx1151, on_rdna4
 
-    if not on_gfx1151():
-        pytest.skip("requires gfx1151")
+    if not (on_gfx1151() or on_rdna4()):
+        pytest.skip("requires gfx1151 or gfx120x")
 
 
 @pytest.fixture(scope="module")
-def nano_experts(gfx1151):
+def nano_experts(rdna):
     torch.manual_seed(42)
 
     def packed(n, k):
@@ -254,7 +254,7 @@ def _dense_wmma_gate(x, w, out, m, N: tl.constexpr, K: tl.constexpr):
 
 
 @pytest.mark.parametrize("tokens", [1, 2, 4, 8, 16, 33, 256])
-def test_gfx1151_nano_mxfp4_experts(nano_experts, tokens):
+def test_rdna_nano_mxfp4_experts(nano_experts, tokens):
     from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
         dequantize_mxfp4_e8m0,
     )
@@ -301,7 +301,7 @@ def test_gfx1151_nano_mxfp4_experts(nano_experts, tokens):
 
 
 @pytest.mark.parametrize("tokens", [1, 17])
-def test_gfx1151_routed_activation_rounds_before_square(gfx1151, tokens):
+def test_rdna_routed_activation_rounds_before_square(rdna, tokens):
     from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import rdna_mxfp4_experts
 
     # Two identity projections isolate the fused activation, including K tails.
@@ -314,3 +314,37 @@ def test_gfx1151_routed_activation_rounds_before_square(gfx1151, tokens):
     actual = rdna_mxfp4_experts(x, w, scale, w, scale, ids, weights, 16.0)
     expected = clamped_relu2(x, 16.0, round_clamp=True)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_rdna_nano_router(rdna):
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import (
+        fp32_router_gemm_dispatch_impl,
+    )
+
+    torch.manual_seed(123)
+    x = torch.randn(4, 3072, dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(512, 3072, device="cuda") * 0.01
+    logits = fp32_router_gemm_dispatch_impl(x, w, False)
+    torch.testing.assert_close(
+        logits, (x.double() @ w.double().T).float(), rtol=1e-5, atol=3e-6
+    )
+    logits[1].zero_()
+    bias = torch.zeros(512, device="cuda")
+    bias[20] = 1
+    pad = torch.tensor([False, False, False, True], device="cuda")
+    weights, ids = sigmoid_bias_routing(
+        x,
+        logits,
+        10,
+        True,
+        router_biases=bias,
+        routed_scale=2.5,
+        bias_space="score",
+        is_padding=pad,
+    )
+    scores = logits.sigmoid()
+    ref = torch.argsort(scores + bias, descending=True, stable=True)[:, :10]
+    selected = scores.gather(-1, ref)
+    expected = selected / selected.sum(-1, keepdim=True) * 2.5
+    torch.testing.assert_close(ids, ref.int().masked_fill(pad[:, None], -1))
+    torch.testing.assert_close(weights, expected.masked_fill(pad[:, None], 0))

@@ -30,6 +30,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.base_config import resolve_quant_method
+from vllm.models.mistral.mistral_large5.amd import rdna_decode
 from vllm.models.mistral.mistral_large5.amd.mlp import (
     ClampedReLU2FeedForward,
     clamped_relu2,
@@ -59,6 +60,23 @@ def sigmoid_bias_routing(
 
     logits = gating_output.float()
     scores = logits.sigmoid()
+    if is_padding is None:
+        is_padding = get_moe_padding_mask(gating_output.shape[0])
+    if (
+        rdna_decode.RDNA4
+        and scores.is_cuda
+        and bias_space == "score"
+        and topk == 10
+        and scores.shape[1] == 512
+        and 0 < scores.shape[0] <= 16
+        and router_biases is not None
+        and router_biases.shape == (512,)
+        and router_biases.is_contiguous()
+        and (is_padding is None or is_padding.is_contiguous())
+    ):
+        return rdna_decode.route(
+            scores.contiguous(), router_biases, is_padding, routed_scale
+        )
     if router_biases is None:
         keys = scores
     elif bias_space == "logit":
@@ -70,8 +88,6 @@ def sigmoid_bias_routing(
     weights = scores.gather(-1, ids)
     weights = weights / weights.sum(dim=-1, keepdim=True) * routed_scale
     ids = ids.to(torch.int32)
-    if is_padding is None:
-        is_padding = get_moe_padding_mask(gating_output.shape[0])
     if is_padding is not None:
         weights = weights.masked_fill(is_padding[:, None], 0.0)
         ids = ids.masked_fill(is_padding[:, None], -1)

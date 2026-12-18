@@ -10,6 +10,7 @@ from vllm.model_executor.layers.fused_moe.experts.ocp_mx_routed_dequant import (
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import RDNA4
 from vllm.triton_utils import tl, tldevice, triton
 
 
@@ -132,6 +133,8 @@ def _decode_matmul(a, w, scales, out, ids, weights, clamp, down):
     if down and k >= 1024:
         bk = min(triton.next_power_of_2(k), 4096)
         bn, warps = 1, 2 if bk == 4096 else 1
+    elif RDNA4 and not down and k == 768:
+        bn, bk, warps = 2, 1024, 1
     else:
         bn, bk, warps = 4, 256, 1
     _expert_gemv[(triton.cdiv(n, bn), ids.numel())](

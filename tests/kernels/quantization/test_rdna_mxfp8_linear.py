@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""gfx1151 packed MXFP8 linear and BF16 output projection."""
+"""gfx1151 or gfx120x packed MXFP8 linear and BF16 output projection."""
 
 import pytest
 import torch
@@ -17,7 +17,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
 )
 
 pytestmark = pytest.mark.skipif(
-    not RdnaMxfp8LinearKernel.is_supported()[0], reason="requires gfx1151"
+    not RdnaMxfp8LinearKernel.is_supported()[0], reason="requires gfx1151 or gfx120x"
 )
 
 
@@ -43,9 +43,21 @@ def test_rdna_mxfp8_decode_codes():
     w = q.view(torch.float8_e4m3fn)
     x = torch.zeros(1, k, device="cuda", dtype=torch.bfloat16)
     x[0, 0] = 1
-    expected = dequant_mxfp8_to_bf16(w, s)[:, 0]
+    expected = dequant_mxfp8_to_bf16(w, s)
     actual = rdna_gemv(x, w, s)[0]
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
+    torch.testing.assert_close(actual, expected[:, 0], atol=0, rtol=0, equal_nan=True)
+
+    from vllm.platforms.rocm import on_rdna4
+
+    if on_rdna4():
+        from vllm.model_executor.kernels.linear.mxfp8.rdna import (
+            _BLOCK_K,
+            _expand_weights,
+        )
+
+        expanded = torch.empty_like(expected)
+        _expand_weights[(q.numel() // _BLOCK_K,)](q, s, expanded, _BLOCK_K)
+        torch.testing.assert_close(expanded, expected, atol=0, rtol=0, equal_nan=True)
 
 
 @pytest.mark.parametrize("k", [3072, 4096, 6144, 12288])
@@ -77,7 +89,7 @@ def test_rdna_mxfp8_linear(k):
 
 @pytest.mark.parametrize("k", [3072, 4096])
 def test_rdna_mxfp8_four_rows(k):
-    # Exercise the single-wave tiles with general BF16 inputs. Permit only
+    # Exercise the four-row tiles with general BF16 inputs. Permit only
     # FP32 reduction noise *before* the final BF16 rounding.
     torch.manual_seed(42)
     n = 3072
