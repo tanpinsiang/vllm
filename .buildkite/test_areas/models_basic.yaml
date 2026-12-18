@@ -1000,5 +1000,9 @@ steps:
       - vllm/models/mistral/
       - tests/models/mistral/
       - vllm/platforms/rocm.py
+      - csrc/attention/octave_arch.cuh
+      - csrc/attention/octave_attn.cu
+      - csrc/attention/octave_decode_mfma_cdna.cu
+      - csrc/attention/octave_torch_bindings.cpp
       commands:
       - pytest -v -s tests/models/mistral

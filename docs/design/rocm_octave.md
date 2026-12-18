@@ -45,6 +45,20 @@ For example, Qwen3.5-122B-A10B has 32 query heads and 2 KV heads. TP=2 gives
 a local ratio of 16, which RDNA4 can handle. TP=4 gives a local ratio of 8,
 which all three tiers support.
 
+### NemoChonk-Nano sparse MQA
+
+On gfx950 and gfx1151, pass `--kv-cache-dtype octave_k3v3_compact` to use
+Octave with NemoChonk-Nano's AMD sparse MQA backend. The default remains
+`fp8_ds_mla`. Each of the eight layers uses 196 bytes per token for K and V
+plus 132 bytes for the FP8 indexer. The compact layout rotates all 256
+dimensions together and works with this model's unrotated keys.
+
+Decode and MTP verification read the packed rows at the logical positions
+selected by the indexer. Each HIP launch handles up to eight query heads
+sharing one KV head. Prefill expands selected rows to BF16 in chunks of up
+to 64 queries and applies the sparse Triton attention kernel. Decode context
+parallelism is unsupported for this format.
+
 ## Format
 
 One slot per (token, KV head). V is always rotated as one 256-dim block

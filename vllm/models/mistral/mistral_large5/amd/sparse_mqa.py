@@ -23,6 +23,10 @@ from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
     write_bf16_rows,
     write_fp8_rows,
 )
+from vllm.models.mistral.mistral_large5.amd.sparse_mqa_octave import (
+    OCTAVE_FORMAT,
+    octave_sparse_mqa,
+)
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_triton import (
     triton_sparse_mqa_fp8_fwd,
     triton_sparse_mqa_fwd,
@@ -47,7 +51,9 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.attention.backends.registry import register_backend
+from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.dcp import MLADCPManager
+from vllm.v1.attention.ops.rocm_octave import sign_bits
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -58,6 +64,7 @@ class MistralSparseMQABackend(AttentionBackend):
         "auto",
         "bfloat16",
         "fp8_ds_mla",
+        "octave_k3v3_compact",
     ]
     forward_includes_kv_cache_update: bool = False
 
@@ -96,6 +103,8 @@ class MistralSparseMQABackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if spec.kv_quant_mode.is_octave:
+            return replace(spec, state_content_bytes=OCTAVE_FORMAT.slot_bytes)
         if spec.dtype == torch.uint8:
             spec = replace(spec, state_content_bytes=FP8_ROW_BYTES)
         return align_blocks_to_rows(spec)
@@ -133,6 +142,7 @@ class SparseMQAMetadata(AttentionMetadata):
     token_to_req: torch.Tensor
     seq_lens: torch.Tensor
     query_start_loc: torch.Tensor
+    num_decode_tokens: int = 0
 
 
 class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
@@ -148,6 +158,8 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        if kv_cache_spec.kv_quant_mode.is_octave:
+            self._init_reorder_batch_threshold(supports_spec_as_decode=True)
         self.token_to_req_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
@@ -162,6 +174,11 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     ) -> SparseMQAMetadata:
         cm = common_attn_metadata
         assert self.dcp_size == 1 or cm.dcp_local_seq_lens is not None
+        num_decode_tokens = 0
+        if self.reorder_batch_threshold is not None:
+            _, _, num_decode_tokens, _ = split_decodes_and_prefills(
+                cm, decode_threshold=self.reorder_batch_threshold
+            )
         return SparseMQAMetadata(
             cm.num_actual_tokens,
             cm.block_table_tensor,
@@ -169,6 +186,7 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             cm.token_to_req_indices(self.token_to_req_buffer),
             cm.seq_lens,
             cm.query_start_loc,
+            num_decode_tokens,
         )
 
     def update_block_table(
@@ -222,6 +240,12 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         self.kv_cache_dtype = kv_cache_dtype
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         self.is_fp8 = kv_cache_dtype == "fp8_ds_mla"
+        self.octave_signs = None
+        if kv_cache_dtype == "octave_k3v3_compact":
+            if self.dcp_world_size > 1:
+                raise NotImplementedError("Octave sparse MQA does not support DCP")
+            with torch.device("cpu"):
+                self.octave_signs = sign_bits(HEAD_SIZE).cuda()
         self.kernel = (
             triton_sparse_mqa_fp8_fwd if self.is_fp8 else triton_sparse_mqa_fwd
         )
@@ -256,7 +280,17 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
-        if self.is_fp8:
+        if self.octave_signs is not None:
+            torch.ops._C.octave_cache_store(
+                key,
+                value,
+                kv_cache,
+                slot_mapping,
+                self.octave_signs,
+                self.octave_signs,
+                OCTAVE_FORMAT.kernel_code,
+            )
+        elif self.is_fp8:
             write_fp8_rows(
                 key,
                 value,
@@ -288,6 +322,18 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         tokens = attn_metadata.num_actual_tokens
         query, output = query[:tokens], output[:tokens]
         topk = cast(_SparseMQAAttentionLayer, layer).topk_indices_buffer[:tokens]
+        if self.octave_signs is not None:
+            return octave_sparse_mqa(
+                query,
+                kv_cache,
+                attn_metadata.block_table,
+                attn_metadata.token_to_req[:tokens],
+                topk,
+                attn_metadata.num_decode_tokens,
+                self.octave_signs,
+                self.scale,
+                output,
+            )
         page_size = kv_cache.shape[2]
         rows, block_stride = flat_kv_row_view(kv_cache[:, 0], page_size)
         args = (
