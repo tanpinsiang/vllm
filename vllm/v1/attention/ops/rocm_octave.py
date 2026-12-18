@@ -8,9 +8,8 @@ whole; K has two layouts:
 * Block K (`octave_k3v4`, `octave_k3v3`): random sign flips plus a
   Walsh-Hadamard transform over each 64-dim block. The RoPE blocks get 4-bit
   codes, the NoPE blocks 3-bit codes, and every block has its own scale.
-* Compact K (`octave_k3v3_compact`): sign flips plus one Hadamard transform
-  over all dims, 3-bit codes, one scale. Spreading the RoPE dims over the
-  whole head lets them share the 3-bit budget.
+* Compact K (`octave_k3v3_compact`, `octave_k4v4`): sign flips plus one
+  Hadamard transform over all dims, the same code width as V, one scale.
 * V: sign flips plus one Hadamard transform over all dims, `v_bits` codes.
 
 The rotated coordinates are close to Gaussian, so each code indexes a
@@ -27,7 +26,7 @@ Slot layout (bytes)::
 
     [k_rope codes][k_nope codes][v codes][fp16 scales][pad to 8]
 
-Compact K has no 4-bit part and pads to 4 bytes.
+Compact K uses a single code width and pads to 4 bytes.
 
 4-bit codes: each little-endian uint32 covers 8 dims; byte j holds dim j in
 its low nibble and dim j + 4 in its high nibble, so `w & 0x0F0F0F0F` and
@@ -121,6 +120,7 @@ class OctaveFormat:
     @classmethod
     def from_cache_dtype(cls, cache_dtype: str, head_size: int, rope_dim: int):
         v_bits, compact = {
+            "octave_k4v4": (4, True),
             "octave_k3v4": (4, False),
             "octave_k3v3": (3, False),
             "octave_k3v3_compact": (3, True),
@@ -139,7 +139,9 @@ class OctaveFormat:
     @property
     def k_wide_dim(self) -> int:
         """K dims stored with ROPE_BITS codes (the rest use NOPE_BITS)."""
-        return 0 if self.compact else self.rope_dim
+        if self.compact:
+            return self.head_size if self.v_bits == 4 else 0
+        return self.rope_dim
 
     @property
     def nope_dim(self) -> int:
@@ -295,8 +297,8 @@ def reference_quantize(
 
     if fmt.compact:
         k = rotate(key, signs(d, str(dev)), d)
-        k_codes, k_scale = _quantize_lut(k, NOPE_BITS)
-        out[..., : fmt.off_v] = _pack(k_codes, NOPE_BITS)
+        k_codes, k_scale = _quantize_lut(k, fmt.v_bits)
+        out[..., : fmt.off_v] = _pack(k_codes, fmt.v_bits)
     else:
         k = rotate(key, signs(d, str(dev))).view(t, h, nkb, HADAMARD_BLOCK)
         nr = fmt.num_rope_blocks
@@ -336,8 +338,8 @@ def reference_dequantize(
         / LUT_ONE
     )
     if fmt.compact:
-        k = _unpack(slots[..., : fmt.off_v], d, NOPE_BITS)
-        k = _lut(NOPE_BITS, str(dev))[k] * sc[..., :1]
+        k = _unpack(slots[..., : fmt.off_v], d, fmt.v_bits)
+        k = _lut(fmt.v_bits, str(dev))[k] * sc[..., :1]
     else:
         kr = _unpack(slots[..., : fmt.off_k_nope], r, ROPE_BITS)
         kn = _unpack(slots[..., fmt.off_k_nope : fmt.off_v], fmt.nope_dim, NOPE_BITS)

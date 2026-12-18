@@ -74,6 +74,7 @@ class KVQuantMode(IntEnum):
     # False). Registered handlers return this when they own kernel selection
     # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
     CUSTOM = 15
+    OCTAVE_K4V4 = 16
 
     @property
     def is_per_token_head(self) -> bool:
@@ -93,6 +94,7 @@ class KVQuantMode(IntEnum):
     def is_octave(self) -> bool:
         """True for any Octave quantization mode."""
         return self in (
+            KVQuantMode.OCTAVE_K4V4,
             KVQuantMode.OCTAVE_K3V4,
             KVQuantMode.OCTAVE_K3V3,
             KVQuantMode.OCTAVE_K3V3_COMPACT,

@@ -350,6 +350,7 @@ _FORMATS = {
     "octave_k3v3_compact": rocm_octave.OctaveFormat.from_cache_dtype(
         "octave_k3v3_compact", 256, 0
     ),
+    "octave_k4v4": rocm_octave.OctaveFormat.from_cache_dtype("octave_k4v4", 256, 0),
     "octave_k3v4": rocm_octave.OctaveFormat.from_cache_dtype("octave_k3v4", 256, 64),
 }
 
@@ -384,6 +385,33 @@ def _octave_layer(heads, topk, dtype):
         )
     layer.register_buffer("topk_indices_buffer", topk, persistent=False)
     return layer, config
+
+
+def test_octave_k4v4_matches_two_full_head_v_encodings():
+    # K4V4 uses the original four-bit V quantizer independently for both halves.
+    torch.manual_seed(47)
+    kv = torch.randn(8, 2, 256, device="cuda", dtype=torch.bfloat16)
+    kv[0].zero_()
+    kv[1, 0, 17] = 256
+    kv[2, 1, 127] = -128
+    k, v = kv.split(1, 1)
+    slots = torch.arange(len(k), device="cuda")
+    cache = torch.zeros(1, 1, 64, 260, device="cuda", dtype=torch.uint8)
+    layer, _ = _octave_layer(8, None, "octave_k4v4")
+    layer.impl.do_kv_cache_update(layer, k, v, cache, slots)
+
+    fmt = _FORMATS["octave_k3v4"]
+    for part, x in enumerate((k, v)):
+        ref = rocm_octave.reference_quantize(x, x, fmt)[:, 0]
+        rows = cache[0, 0, : len(k)]
+        start = 128 * part
+        torch.testing.assert_close(
+            rows[:, start : start + 128], ref[:, fmt.off_v : fmt.off_scales]
+        )
+        scale = fmt.off_scales + 2 * fmt.num_k_scales
+        torch.testing.assert_close(
+            rows[:, 256 + 2 * part : 258 + 2 * part], ref[:, scale : scale + 2]
+        )
 
 
 @pytest.mark.parametrize("heads", [8, 16])
