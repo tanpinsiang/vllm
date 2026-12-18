@@ -44,7 +44,7 @@ def load_module(path):
 
 def kernels(args):
     def rdna(a, w, s, out, ids, weights, down):
-        _decode_matmul(a, w, s, out, ids, weights, 16.0, down)
+        _decode_matmul(a, w, s, out, ids, weights, 16.0, down, use_flydsl=False)
 
     yield "rdna", rdna
 
