@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mistral Large 5 sparse MQA layer and paged attention backend for ROCm."""
 
+from copy import copy
 from dataclasses import dataclass, replace
 from typing import ClassVar, Protocol, cast
 
@@ -10,7 +11,7 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.config.cache import CacheDType
+from vllm.config.cache import CacheConfig, CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -24,7 +25,8 @@ from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
     write_fp8_rows,
 )
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_octave import (
-    OCTAVE_FORMAT,
+    OCTAVE_FORMATS,
+    octave_fp8_layers,
     octave_sparse_mqa,
 )
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_triton import (
@@ -65,6 +67,7 @@ class MistralSparseMQABackend(AttentionBackend):
         "bfloat16",
         "fp8_ds_mla",
         "octave_k3v3_compact",
+        "octave_k3v4",
     ]
     forward_includes_kv_cache_update: bool = False
 
@@ -104,7 +107,8 @@ class MistralSparseMQABackend(AttentionBackend):
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
         if spec.kv_quant_mode.is_octave:
-            return replace(spec, state_content_bytes=OCTAVE_FORMAT.slot_bytes)
+            fmt = OCTAVE_FORMATS[spec.kv_quant_mode.name.lower()]
+            return replace(spec, state_content_bytes=fmt.slot_bytes)
         if spec.dtype == torch.uint8:
             spec = replace(spec, state_content_bytes=FP8_ROW_BYTES)
         return align_blocks_to_rows(spec)
@@ -241,7 +245,8 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         self.is_fp8 = kv_cache_dtype == "fp8_ds_mla"
         self.octave_signs = None
-        if kv_cache_dtype == "octave_k3v3_compact":
+        self.octave_fmt = OCTAVE_FORMATS.get(kv_cache_dtype)
+        if self.octave_fmt is not None:
             if self.dcp_world_size > 1:
                 raise NotImplementedError("Octave sparse MQA does not support DCP")
             with torch.device("cpu"):
@@ -280,7 +285,8 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
-        if self.octave_signs is not None:
+        if self.octave_fmt is not None:
+            assert self.octave_signs is not None
             torch.ops._C.octave_cache_store(
                 key,
                 value,
@@ -288,7 +294,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 slot_mapping,
                 self.octave_signs,
                 self.octave_signs,
-                OCTAVE_FORMAT.kernel_code,
+                self.octave_fmt.kernel_code,
             )
         elif self.is_fp8:
             write_fp8_rows(
@@ -322,7 +328,8 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         tokens = attn_metadata.num_actual_tokens
         query, output = query[:tokens], output[:tokens]
         topk = cast(_SparseMQAAttentionLayer, layer).topk_indices_buffer[:tokens]
-        if self.octave_signs is not None:
+        if self.octave_fmt is not None:
+            assert self.octave_signs is not None
             return octave_sparse_mqa(
                 query,
                 kv_cache,
@@ -331,6 +338,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 topk,
                 attn_metadata.num_decode_tokens,
                 self.octave_signs,
+                self.octave_fmt,
                 self.scale,
                 output,
             )
@@ -388,6 +396,16 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         return output
 
 
+def sparse_mqa_cache_config(
+    vllm_config: VllmConfig, config: PreTrainedConfig, layer_idx: int | None
+) -> CacheConfig:
+    cache = vllm_config.cache_config
+    if layer_idx is not None and layer_idx in octave_fp8_layers(vllm_config, config):
+        cache = copy(cache)
+        cache.cache_dtype = "fp8_ds_mla"
+    return cache
+
+
 class MistralSparseMQAAttention(nn.Module):
     """NoPE sparse MQA with TP-sharded Q and a replicated KV head."""
 
@@ -399,6 +417,7 @@ class MistralSparseMQAAttention(nn.Module):
         has_indexer: bool,
         topk_indices_buffer: torch.Tensor,
         prefix: str,
+        layer_idx: int | None = None,
         reduce_results: bool = True,
     ) -> None:
         super().__init__()
@@ -445,7 +464,7 @@ class MistralSparseMQAAttention(nn.Module):
             self.head_dim,
             self.scaling,
             num_kv_heads=self.num_kv_heads,
-            cache_config=vllm_config.cache_config,
+            cache_config=sparse_mqa_cache_config(vllm_config, config, layer_idx),
             quant_config=vllm_config.quant_config,
             head_size_v=self.v_head_dim,
             prefix=f"{prefix}.attn",

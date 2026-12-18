@@ -25,7 +25,15 @@ from vllm.models.kimi_k3.common.dsa_cache import (
 )
 from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
 from vllm.models.mistral.mistral_large5.amd import is_rdna
-from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import _pow2_scale
+from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
+    FP8_ROW_BYTES,
+    HEAD_SIZE,
+    _pow2_scale,
+)
+from vllm.models.mistral.mistral_large5.amd.sparse_mqa_octave import (
+    OCTAVE_FORMATS,
+    octave_fp8_layers,
+)
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
@@ -117,8 +125,22 @@ def packed_hybrid_block_size(
     if not (num_attn and num_states and num_indexers):
         return None
     width, dtype = indexer_cache_row(config)
+    # The first registered backend can be the indexer, which doesn't pack MQA.
+    cache = vllm_config.cache_config
+    fmt = OCTAVE_FORMATS.get(cache.cache_dtype)
+    if fmt is not None:
+        attn_page_size_1_token = fmt.slot_bytes
+    fp8_layers = octave_fp8_layers(vllm_config, config)
+    skipped = {
+        s.layer_idx
+        for s in specs
+        if s.use_sparse and str(s.layer_idx) in cache.kv_cache_dtype_skip_layers
+    }
+    num_fp8 = len(fp8_layers - skipped)
     row_bytes = (
-        num_attn * attn_page_size_1_token
+        (num_attn - num_fp8 - len(skipped)) * attn_page_size_1_token
+        + num_fp8 * FP8_ROW_BYTES
+        + len(skipped) * 2 * HEAD_SIZE * torch.bfloat16.itemsize
         + num_indexers * width * dtype.itemsize
         + _draft_row_bytes_per_token(vllm_config, attn_page_size_1_token)
     )

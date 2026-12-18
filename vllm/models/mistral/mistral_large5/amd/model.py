@@ -322,6 +322,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 config=config,
                 topk_indices_buffer=topk_indices_buffer,
                 has_indexer=spec.has_indexer,
+                layer_idx=spec.layer_idx,
                 prefix=f"{prefix}.self_attn",
                 reduce_results=True,
             )
