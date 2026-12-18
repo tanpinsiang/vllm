@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ROCm sparse attention over selected BF16 or E4M3 [K | V] rows."""
+"""ROCm sparse attention over selected BF16, E4M3 or Octave K4V4 [K | V] rows."""
 
 import torch
 
@@ -12,19 +12,76 @@ from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
 )
 from vllm.triton_utils import LOG2E, LOGE2, tl, triton
 from vllm.utils.platform_utils import num_compute_units
+from vllm.v1.attention.ops.rocm_octave import LUT, LUT_ONE
 
 _BLOCK_H = 16
 _BLOCK_N = 32
 _D = tl.constexpr(HEAD_SIZE)
 _GROUP = tl.constexpr(GROUP_SIZE)
 _LN2 = tl.constexpr(LOGE2)
+_LUT4_LO = tl.constexpr(int.from_bytes(bytes(LUT[4][8:12]), "little"))
+_LUT4_HI = tl.constexpr(int.from_bytes(bytes(LUT[4][12:]), "little"))
+_INV_LUT_ONE = tl.constexpr(1.0 / LUT_ONE)
 
 
 @triton.jit
-def _read_half(cache, scale_ptr, row, cols, valid, V: tl.constexpr, FP8: tl.constexpr):
+def _lut4(code):
+    mag = tl.where(code < 8, 7 - code, code - 8)
+    lut = tl.where(mag < 4, _LUT4_LO, _LUT4_HI)
+    centroid = (lut >> (8 * (mag % 4))) & 255
+    return tl.where(code < 8, -centroid, centroid)
+
+
+@triton.jit
+def _decode4(base, valid, d):
+    packed = tl.load(base + (d // 8 * 4 + d % 4)[None, :], valid[:, None], 0)
+    return _lut4((packed >> (4 * (d // 4 % 2))) & 15)
+
+
+@triton.jit
+def _paged_rows(
+    pos,
+    table,
+    request,
+    table_stride,
+    max_blocks,
+    num_blocks,
+    page_size,
+    block_stride,
+    row_stride,
+):
+    block = pos // page_size
+    page = tl.load(
+        table + request * table_stride + block,
+        (pos >= 0) & (block < max_blocks),
+        -1,
+    )
+    valid = (page >= 0) & (page < num_blocks)
+    row = page.to(tl.int64) * block_stride + pos % page_size * row_stride
+    return row, valid
+
+
+@triton.jit
+def _read_half(
+    cache,
+    scale_ptr,
+    row,
+    cols,
+    valid,
+    V: tl.constexpr,
+    FP8: tl.constexpr,
+    K4V4: tl.constexpr,
+):
     part = _D if V else 0
     addr = cache + row[:, None] + part + cols[None, :]
-    if FP8:
+    if K4V4:
+        # Two 128-byte planes followed by a half-precision scale for each.
+        base = cache + row
+        code = _decode4(base[:, None] + part // 2, valid, cols)
+        scales = (base + _D).to(tl.pointer_type(tl.float16))
+        scale = tl.load(scales + V, valid, 0).to(tl.float32) * _INV_LUT_ONE
+        result = (code * scale[:, None]).to(tl.bfloat16)
+    elif FP8:
         x = (
             tl.load(addr, valid[:, None], 0)
             .to(tl.float8e4nv, bitcast=True)
@@ -64,6 +121,12 @@ def _sparse_mqa(
     num_heads,
     topk,
     scale_log2,
+    table,
+    token_to_req,
+    table_stride,
+    max_blocks,
+    page_size,
+    block_stride,
     FP8: tl.constexpr,
     HAS_COUNTS: tl.constexpr,
     SPLITS: tl.constexpr,
@@ -87,22 +150,38 @@ def _sparse_mqa(
     hi = tl.minimum(lo + chunk, topk)
     if HAS_COUNTS:
         hi = tl.minimum(hi, tl.load(counts + token))
+    K4V4: tl.constexpr = table is not None
+    if K4V4:
+        request = tl.load(token_to_req + token)
     for pos in range(lo, hi, BLOCK_N):
         offs = pos + tl.arange(0, BLOCK_N)
         rows = tl.load(indices + token * index_stride + offs, offs < hi, -1)
-        valid = (rows >= 0) & (rows < num_rows)
-        row = rows.to(tl.int64) * row_stride
+        if K4V4:
+            row, valid = _paged_rows(
+                rows,
+                table,
+                request,
+                table_stride,
+                max_blocks,
+                num_rows,
+                page_size,
+                block_stride,
+                row_stride,
+            )
+        else:
+            valid = (rows >= 0) & (rows < num_rows)
+            row = rows.to(tl.int64) * row_stride
         if RDNA:
             # Tile the head dimension to bound register pressure on wave32.
             dot = tl.zeros((BLOCK_H, BLOCK_N), tl.float32)
             for start in range(0, _D, 32):
                 d = start + tl.arange(0, 32)
                 query = tl.load(q_rows + d[None, :], head_mask[:, None], 0)
-                k = _read_half(cache, scale_ptr, row, d, valid, False, FP8)
+                k = _read_half(cache, scale_ptr, row, d, valid, False, FP8, K4V4)
                 dot = tl.dot(query, tl.trans(k), dot)
             logits = dot * scale_log2
         else:
-            k = _read_half(cache, scale_ptr, row, cols, valid, False, FP8)
+            k = _read_half(cache, scale_ptr, row, cols, valid, False, FP8, K4V4)
             logits = tl.dot(query, tl.trans(k)) * scale_log2
         mask = head_mask[:, None] & valid[None, :]
         logits = tl.where(mask, logits, -float("inf"))
@@ -110,7 +189,7 @@ def _sparse_mqa(
         safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
         rescale = tl.exp2(max_logit - safe_max)
         probs = tl.where(mask, tl.exp2(logits - safe_max[:, None]), 0.0)
-        v = _read_half(cache, scale_ptr, row, cols, valid, True, FP8)
+        v = _read_half(cache, scale_ptr, row, cols, valid, True, FP8, K4V4)
         acc = acc * rescale[:, None] + tl.dot(probs.to(tl.bfloat16), v)
         total = total * rescale + tl.sum(probs, 1)
         max_logit = next_max
@@ -174,14 +253,22 @@ def _run_sparse_mqa(
     num_splits: int | None,
     *,
     fp8: bool,
+    k4v4_table: torch.Tensor | None = None,
+    token_to_req: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if attn_sink is not None:
         raise NotImplementedError("AMD sparse MQA does not support attention sinks")
     assert q.ndim == 3 and q.dtype == torch.bfloat16 and q.shape[-1] == HEAD_SIZE
     assert q.stride(-1) == 1
     tokens, heads, _ = q.shape
-    assert kv.shape[1:] == (1, FP8_ROW_BYTES if fp8 else 2 * HEAD_SIZE)
-    assert kv.dtype == (torch.uint8 if fp8 else torch.bfloat16) and kv.stride(-1) == 1
+    if k4v4_table is not None:
+        assert token_to_req is not None and token_to_req.stride(0) == 1
+        assert k4v4_table.stride(1) == 1 and kv.dtype == torch.uint8
+        assert kv.ndim == 4 and kv.shape[1] == 1 and kv.shape[3] == HEAD_SIZE + 4
+    else:
+        assert kv.shape[1:] == (1, FP8_ROW_BYTES if fp8 else 2 * HEAD_SIZE)
+        assert kv.dtype == (torch.uint8 if fp8 else torch.bfloat16)
+    assert kv.stride(-1) == 1
     assert indices.shape[:2] == (tokens, 1) and indices.stride(-1) == 1
     if topk_length is not None:
         assert topk_length.shape == (tokens,) and topk_length.is_contiguous()
@@ -222,7 +309,7 @@ def _run_sparse_mqa(
         dst_lse,
         q.stride(0),
         q.stride(1),
-        kv.stride(0),
+        kv.stride(2) if k4v4_table is not None else kv.stride(0),
         indices.stride(0),
         out.stride(0),
         out.stride(1),
@@ -230,6 +317,12 @@ def _run_sparse_mqa(
         heads,
         topk,
         sm_scale * LOG2E,
+        k4v4_table,
+        token_to_req,
+        k4v4_table.stride(0) if k4v4_table is not None else 0,
+        k4v4_table.shape[1] if k4v4_table is not None else 0,
+        kv.shape[2],
+        kv.stride(0),
         FP8=fp8,
         HAS_COUNTS=topk_length is not None,
         SPLITS=num_splits,
@@ -266,9 +359,22 @@ def triton_sparse_mqa_fwd(
     topk_length: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     num_splits: int | None = None,
+    *,
+    k4v4_table: torch.Tensor | None = None,
+    token_to_req: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return _run_sparse_mqa(
-        q, kv, indices, sm_scale, attn_sink, topk_length, out, num_splits, fp8=False
+        q,
+        kv,
+        indices,
+        sm_scale,
+        attn_sink,
+        topk_length,
+        out,
+        num_splits,
+        fp8=False,
+        k4v4_table=k4v4_table,
+        token_to_req=token_to_req,
     )
 
 

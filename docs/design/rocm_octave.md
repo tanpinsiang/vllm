@@ -47,31 +47,34 @@ which all three tiers support.
 
 ### NemoChonk-Nano sparse MQA
 
-NemoChonk-Nano's AMD sparse MQA backend supports two Octave layouts on
+NemoChonk-Nano's AMD sparse MQA backend supports three Octave formats on
 gfx950 and gfx1151. The eight sparse layers each keep their 132-byte FP8
 indexer row. The table includes the indexers in the total.
 
 | `--kv-cache-dtype` | K and V bytes per layer | Total bytes per token |
 | --- | ---: | ---: |
 | `fp8_ds_mla` (default) | 528 | 5280 |
+| `octave_k4v4` | 260 | 3136 |
 | `octave_k3v4` | 248 | 3040 |
 | `octave_k3v3_compact` | 196 | 2624 |
 
-The model has no RoPE. The block layout still uses 4 bits for the first 64
-K coordinates, 3 for the remaining 192, and 4 for all of V. Compact K
-rotates all 256 coordinates together and uses 3 bits for both K and V.
+The model has no RoPE. K3V4 still uses 4 bits for the first 64 K coordinates,
+3 for the remaining 192, and 4 for all of V. Compact K3V3 and K4V4 rotate
+all 256 coordinates together and use the same code width for K and V.
+K4V4 stores 128 bytes of K codes, 128 bytes of V codes, then the K and V
+scales as FP16. It is specific to this sparse backend.
 
-With either Octave dtype, use `--additional-config '{"octave_fp8_layers":[3,7]}'`
+With any Octave dtype, use `--additional-config '{"octave_fp8_layers":[7]}'`
 to retain `fp8_ds_mla` in specific target decoder blocks. The zero-based
 sparse block indices are 3, 7, 12, 17, 22, 27, 32, and 36. Each selected
-block adds 280 bytes per token to K3V4 or 332 bytes to compact K3V3.
+block adds 268 bytes per token to K4V4, 280 to K3V4, or 332 to compact K3V3.
 The override leaves the draft model unchanged.
 
-Decode and MTP verification read the packed rows at the logical positions
-selected by the indexer. Each HIP launch handles up to eight query heads
-sharing one KV head. Prefill expands selected rows to BF16 in chunks of up
-to 64 queries and applies the sparse Triton attention kernel. Decode context
-parallelism is unsupported for both formats.
+K4V4 unpacks selected rows inside the sparse Triton attention kernel for
+both prefill and decode. K3V4 and compact K3V3 use HIP decode launches
+with up to eight query heads sharing one KV head. Their prefill expands
+selected rows to BF16 in chunks of up to 64 queries. None of these
+formats supports decode context parallelism.
 
 ## Format
 
@@ -82,9 +85,9 @@ K has two layouts:
 - **Block K** (`octave_k3v3`, `octave_k3v4`): four 64-dim blocks, each rotated
   on its own. The first block holds exactly the 64 rotary dims and gets 4 bits
   per dim, the three NoPE blocks 3 bits; each block has its own scale.
-- **Compact K** (`octave_k3v3_compact`): rotated over all 256 dims like V,
-  3 bits per dim, one scale. The rotation spreads the rotary dims over the
-  whole head, so they need no extra bits; slots pad to 4 bytes instead of 8.
+- **Compact K** (`octave_k3v3_compact`, `octave_k4v4`) rotates all 256
+  dimensions together. K uses one scale and the same code width as V.
+  Slots have 4-byte alignment.
 
 | Bytes (block K) | Content |
 | --- | --- |
@@ -93,17 +96,18 @@ K has two layouts:
 | next `256·v/8` | V, `v`-bit codes |
 | next 10 | fp16 scales (K blocks 0-3, V) |
 
-| Bytes (compact K) | Content |
-| --- | --- |
-| `[0, 96)` | K, 3-bit codes |
-| `[96, 192)` | V, 3-bit codes |
-| `[192, 196)` | fp16 scales (K, V) |
+| Bytes (compact K3V3) | Bytes (K4V4) | Content |
+| --- | --- | --- |
+| `[0, 96)` | `[0, 128)` | K codes |
+| `[96, 192)` | `[128, 256)` | V codes |
+| `[192, 196)` | `[256, 260)` | fp16 scales (K, V) |
 
 | Cache dtype | Slot bytes | Bits per value |
 | --- | --- | --- |
 | `octave_k3v3_compact` | 196 | 3.06 |
 | `octave_k3v3` | 216 | 3.38 |
 | `octave_k3v4` | 248 | 3.88 |
+| `octave_k4v4` (NemoChonk sparse MQA only) | 260 | 4.06 |
 
 For reference, `turboquant_3bit_nc` uses 198 bytes and `turboquant_k3v4_nc`
 230.

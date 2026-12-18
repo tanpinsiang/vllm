@@ -164,7 +164,8 @@ class TestIsQuantizedKvCache:
         assert get_kv_quant_mode("fp8_per_token_head") == KVQuantMode.FP8_PER_TOKEN_HEAD
 
     @pytest.mark.parametrize(
-        "cache_dtype", ["octave_k3v4", "octave_k3v3", "octave_k3v3_compact"]
+        "cache_dtype",
+        ["octave_k4v4", "octave_k3v4", "octave_k3v3", "octave_k3v3_compact"],
     )
     def test_octave(self, cache_dtype):
         from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype

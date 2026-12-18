@@ -28,6 +28,7 @@ from vllm.models.mistral.mistral_large5.amd.sparse_mqa_octave import (
     OCTAVE_FORMATS,
     octave_fp8_layers,
     octave_sparse_mqa,
+    write_k4v4_rows,
 )
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_triton import (
     triton_sparse_mqa_fp8_fwd,
@@ -67,6 +68,7 @@ class MistralSparseMQABackend(AttentionBackend):
         "bfloat16",
         "fp8_ds_mla",
         "octave_k3v3_compact",
+        "octave_k4v4",
         "octave_k3v4",
     ]
     forward_includes_kv_cache_update: bool = False
@@ -287,6 +289,9 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
     ) -> None:
         if self.octave_fmt is not None:
             assert self.octave_signs is not None
+            if self.kv_cache_dtype == "octave_k4v4":
+                write_k4v4_rows(key, value, kv_cache, slot_mapping, self.octave_signs)
+                return
             torch.ops._C.octave_cache_store(
                 key,
                 value,

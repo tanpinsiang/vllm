@@ -9,16 +9,20 @@ from vllm.config import VllmConfig
 from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import HEAD_SIZE
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_triton import (
+    _decode4,
+    _lut4,
+    _paged_rows,
     triton_sparse_mqa_fwd,
 )
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.ops.rocm_octave import LUT, LUT_ONE, OctaveFormat
+from vllm.v1.attention.ops.rocm_octave import LUT, LUT_MULT, LUT_ONE, OctaveFormat
 
 # The block kernel stores the first 64 K coordinates at 4 bits even for NoPE.
 OCTAVE_FORMATS = {
     "octave_k3v3_compact": OctaveFormat.from_cache_dtype(
         "octave_k3v3_compact", HEAD_SIZE, 0
     ),
+    "octave_k4v4": OctaveFormat.from_cache_dtype("octave_k4v4", HEAD_SIZE, 0),
     "octave_k3v4": OctaveFormat.from_cache_dtype("octave_k3v4", HEAD_SIZE, 64),
 }
 
@@ -26,8 +30,9 @@ OCTAVE_FORMATS = {
 _PREFILL_CHUNK = 64
 _D = tl.constexpr(HEAD_SIZE)
 _POSITIVE = tl.constexpr(int.from_bytes(bytes(LUT[3][4:]), "little"))
-_LUT4_LO = tl.constexpr(int.from_bytes(bytes(LUT[4][8:12]), "little"))
-_LUT4_HI = tl.constexpr(int.from_bytes(bytes(LUT[4][12:]), "little"))
+_MIDPOINTS = tl.constexpr(tuple((a + b) / 2 for a, b in zip(LUT[4], LUT[4][1:])))
+_LUT_MULT = tl.constexpr(LUT_MULT[4])
+_LUT_ONE = tl.constexpr(LUT_ONE)
 _INV_LUT_ONE = tl.constexpr(1.0 / LUT_ONE)
 
 
@@ -60,13 +65,73 @@ def _decode3(base, valid, d, DIM: tl.constexpr):
 
 
 @triton.jit
-def _decode4(base, valid, d):
-    packed = tl.load(base + (d // 8 * 4 + d % 4)[None, :], valid[:, None], 0)
-    code = (packed >> (4 * (d // 4 % 2))) & 15
-    mag = tl.where(code < 8, 7 - code, code - 8)
-    lut = tl.where(mag < 4, _LUT4_LO, _LUT4_HI)
-    centroid = (lut >> (8 * (mag % 4))) & 255
-    return tl.where(code < 8, -centroid, centroid)
+def _store_k4v4(
+    key,
+    value,
+    cache,
+    slots,
+    signs,
+    key_stride,
+    value_stride,
+    page_size,
+    block_stride,
+    row_stride,
+):
+    token = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slots + token).to(tl.int64)
+    if slot < 0:
+        return
+    dst = cache + slot // page_size * block_stride + slot % page_size * row_stride
+    d = tl.arange(0, _D)
+    neg = (tl.load(signs + d // 32) >> (d % 32)) & 1
+    for part in tl.static_range(2):
+        src = value + token * value_stride if part else key + token * key_stride
+        x = tl.load(src + d).to(tl.float32)
+        x = tl.where(neg != 0, -x, x)
+        # Full-head Walsh-Hadamard butterfly in FP32 before code selection.
+        for stage in tl.static_range(8):
+            bit = 1 << stage
+            other = tl.gather(x, d ^ bit, 0)
+            x = other + tl.where((d & bit) == 0, x, -x)
+        x *= 1.0 / 16
+        ss = tl.sum(x * x, 0)
+        y = x / tl.maximum(tl.sqrt(ss / _D), 1e-12) * _LUT_MULT
+        code = tl.full((_D,), 0, tl.int32)
+        for i in tl.static_range(15):
+            code += (y > _MIDPOINTS[i]).to(tl.int32)
+        dot = tl.sum(x * _lut4(code), 0)
+        scale = tl.where(dot > 0, ss / tl.maximum(dot, 1e-30), 0.0) * _LUT_ONE
+        tl.store((dst + _D).to(tl.pointer_type(tl.float16)) + part, scale)
+        pairs = tl.reshape(code, (_D // 8, 2, 4))
+        lo, hi = tl.split(tl.permute(pairs, (0, 2, 1)))
+        packed = tl.reshape(lo | (hi << 4), (_D // 2,))
+        tl.store(dst + part * (_D // 2) + tl.arange(0, _D // 2), packed)
+
+
+def write_k4v4_rows(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cache: torch.Tensor,
+    slots: torch.Tensor,
+    signs: torch.Tensor,
+) -> None:
+    assert key.stride(-1) == value.stride(-1) == slots.stride(0) == 1
+    assert cache.shape[-1] == OCTAVE_FORMATS["octave_k4v4"].slot_bytes
+    assert cache.stride(-1) == 1
+    if slots.numel():
+        _store_k4v4[(slots.numel(),)](
+            key,
+            value,
+            cache,
+            slots,
+            signs,
+            key.stride(0),
+            value.stride(0),
+            cache.shape[2],
+            cache.stride(0),
+            cache.stride(2),
+            num_warps=1,
+        )
 
 
 @triton.jit
@@ -94,14 +159,18 @@ def _expand_selected(
     col = tl.program_id(1) * TILE + tl.arange(0, TILE)
     pos = tl.load(topk + token * topk_stride + col, col < WIDTH, -1)
     request = tl.load(req + token)
-    block = pos // page_size
-    page = tl.load(
-        table + request * table_stride + block,
-        (pos >= 0) & (block < max_blocks),
-        -1,
+    row, valid = _paged_rows(
+        pos,
+        table,
+        request,
+        table_stride,
+        max_blocks,
+        num_blocks,
+        page_size,
+        block_stride,
+        row_stride,
     )
-    valid = (page >= 0) & (page < num_blocks)
-    src = cache + page.to(tl.int64) * block_stride + pos % page_size * row_stride
+    src = cache + row
     dst = token * WIDTH + col
     tl.store(indices + dst, tl.where(valid, dst, -1), col < WIDTH)
 
@@ -140,6 +209,23 @@ def octave_sparse_mqa(
     output: torch.Tensor,
 ) -> torch.Tensor:
     """Use logical top-k positions for both native decode and tiled prefill."""
+    if not len(query):
+        return output
+    if fmt == OCTAVE_FORMATS["octave_k4v4"]:
+        q = query.clone()
+        torch.ops._C.octave_rotate(q, signs, False, False)
+        triton_sparse_mqa_fwd(
+            q,
+            cache,
+            topk[:, None],
+            scale,
+            out=output,
+            k4v4_table=table,
+            token_to_req=req,
+        )
+        torch.ops._C.octave_rotate(output, signs, False, True)
+        return output
+
     n = num_decode_tokens
     if n:
         # Both the portable and WMMA kernels support up to eight heads per KV.
