@@ -14,16 +14,142 @@ from vllm.triton_utils import tl, tldevice, triton
 
 
 @triton.jit
-def _unpack(packed, scales, BN: tl.constexpr, BK: tl.constexpr):
+def _scale(scales):
     # E8M0 exponent zero represents the FP32 subnormal 2**-127.
     bits = tl.where(scales == 0, 0x00400000, scales << 23)
-    scale = bits.to(tl.float32, bitcast=True)
+    return bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _unpack(packed, scales, BN: tl.constexpr, BK: tl.constexpr):
+    scale = _scale(scales)
     scale = tl.reshape(
         tl.broadcast_to(scale[:, :, None], (BN, BK // 32, 16)), (BN, BK // 2)
     )
     lo = _e2m1_to_f32(packed & 15) * scale
     hi = _e2m1_to_f32(packed >> 4) * scale
     return tl.reshape(tl.join(lo, hi), (BN, BK))
+
+
+@triton.jit
+def _perm(hi, lo, selectors):
+    return tl.inline_asm_elementwise(
+        "v_perm_b32 $0, $1, $2, $3",
+        constraints="=v,v,v,v",
+        args=[hi, lo, selectors],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _dot4(q, x, HIGH: tl.constexpr):
+    # Four E2M1 magnitudes index the high and low BF16 bytes of
+    # [0, .5, 1, 1.5, 2, 3, 4, 6] in parallel.
+    mag = ((q >> 4) if HIGH else q) & 0x07070707
+    sign = (q if HIGH else (q << 4)) & 0x80808080
+    hi = _perm(0x40404040, 0x3F3F3F00, mag) | sign
+    lo = _perm(0xC0804000, 0xC0800000, mag)
+    acc = tl.full(q.shape, 0.0, tl.float32)
+    for i in tl.static_range(4):
+        # Selector 0x0c supplies zero for the low two FP32 bytes.
+        bits = _perm(hi, lo, 0x04000C0C + i * 0x01010000)
+        a = (x[i] & 0xFFFF0000) if HIGH else (x[i] << 16)
+        activation = a.to(tl.float32, bitcast=True)
+        acc += bits.to(tl.float32, bitcast=True) * activation[None, :]
+    return acc
+
+
+@triton.jit
+def _activate(acc, clamp):
+    # Match the BF16 gate and clamp rounding in clamped_relu2.
+    gate = acc.to(tl.bfloat16).to(tl.float32)
+    clamped = (clamp * tldevice.tanh(gate / clamp)).to(tl.bfloat16)
+    relu = tl.maximum(clamped.to(tl.float32), 0.0)
+    return relu * relu
+
+
+@triton.jit
+def _expert_gemv(
+    a,
+    w,
+    scales,
+    out,
+    route_ids,
+    weights,
+    clamp,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    TOPK: tl.constexpr,
+    DOWN: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    n = tl.program_id(0) * BN + tl.arange(0, BN)
+    slot = tl.program_id(1)
+    expert = tl.load(route_ids + slot)
+    dst = out + slot * N + n
+    if expert < 0:
+        tl.store(dst, 0.0, n < N)
+        return
+
+    row = slot if DOWN else slot // TOPK
+    wr = expert.to(tl.int64) * N + n
+    a32 = a.to(tl.pointer_type(tl.uint32)) + row * (K // 2)
+    w32 = w.to(tl.pointer_type(tl.uint32)) + wr[:, None] * (K // 8)
+    acc = tl.zeros((BN, BK // 32), tl.float32)
+    for start in range(0, K, BK):
+        # Each packed weight word corresponds to four consecutive BF16 pairs.
+        k = start // 2 + tl.arange(0, BK // 2)
+        x = tl.load(a32 + k, k < K // 2, other=0)
+        even, odd = tl.split(tl.reshape(x, (BK // 8, 2, 2)))
+        x0, x2 = tl.split(even)
+        x1, x3 = tl.split(odd)
+        pairs = (x0, x1, x2, x3)
+        kw = start // 8 + tl.arange(0, BK // 8)
+        q = tl.load(
+            w32 + kw[None, :], (n[:, None] < N) & (kw[None, :] < K // 8), other=0
+        )
+        ks = start // 32 + tl.arange(0, BK // 32)
+        s = tl.load(
+            scales + wr[:, None] * (K // 32) + ks[None, :],
+            (n[:, None] < N) & (ks[None, :] < K // 32),
+            other=127,
+        ).to(tl.int32)
+        partial = _dot4(q, pairs, False) + _dot4(q, pairs, True)
+        groups = tl.sum(tl.reshape(partial, (BN, BK // 32, 4)), 2)
+        acc += groups * _scale(s)
+
+    proj = tl.sum(acc, 1)
+    result = proj * tl.load(weights + slot) if DOWN else _activate(proj, clamp)
+    tl.store(dst, result, n < N)
+
+
+def _decode_matmul(a, w, scales, out, ids, weights, clamp, down):
+    k, n = a.shape[1], w.shape[1]
+    # Read the full 2 KiB Nano down-projection row in one tile.
+    if down and k >= 1024:
+        bk = min(triton.next_power_of_2(k), 4096)
+        bn, warps = 1, 2 if bk == 4096 else 1
+    else:
+        bn, bk, warps = 4, 256, 1
+    _expert_gemv[(triton.cdiv(n, bn), ids.numel())](
+        a,
+        w,
+        scales,
+        out,
+        ids,
+        weights,
+        clamp,
+        n,
+        k,
+        ids.shape[1],
+        down,
+        bn,
+        bk,
+        num_warps=warps,
+    )
 
 
 @triton.jit(do_not_specialize=["num_routes"])
@@ -48,15 +174,10 @@ def _expert_matmul(
     BK: tl.constexpr,
 ):
     block = tl.program_id(0)
-    if BM == 1:
-        # Decode visits each route directly, without sorting or padding.
-        routes = block.to(tl.int64) + tl.arange(0, BM)
-        expert = tl.maximum(tl.load(route_ids + block), 0)
-    else:
-        if block * BM >= tl.load(num_padded):
-            return
-        routes = tl.load(sorted_ids + block * BM + tl.arange(0, BM)).to(tl.int64)
-        expert = tl.load(expert_ids + block)
+    if block * BM >= tl.load(num_padded):
+        return
+    routes = tl.load(sorted_ids + block * BM + tl.arange(0, BM)).to(tl.int64)
+    expert = tl.load(expert_ids + block)
     live = routes < num_routes
     rows = routes if DOWN else routes // TOPK
     n = tl.program_id(1) * BN + tl.arange(0, BN)
@@ -82,21 +203,14 @@ def _expert_matmul(
             other=127,
         ).to(tl.int32)
         tile = _unpack(packed, s, BN, BK)
-        if BM == 1:
-            acc += tl.sum(tile * x.to(tl.float32), 1)[None, :]
-        else:
-            acc = tl.dot(x, tl.trans(tile.to(tl.bfloat16)), acc)
+        acc = tl.dot(x, tl.trans(tile.to(tl.bfloat16)), acc)
 
     if DOWN:
         weight = tl.load(weights + routes, live, other=0.0)
         valid = tl.load(route_ids + routes, live, other=-1) >= 0
         result = tl.where(valid[:, None], acc * weight[:, None], 0.0)
     else:
-        # Match the BF16 gate and clamp rounding in clamped_relu2.
-        gate = acc.to(tl.bfloat16).to(tl.float32)
-        clamped = (clamp * tldevice.tanh(gate / clamp)).to(tl.bfloat16)
-        relu = tl.maximum(clamped.to(tl.float32), 0.0)
-        result = relu * relu
+        result = _activate(acc, clamp)
     tl.store(
         out + routes[:, None] * N + n[None, :], result, live[:, None] & (n[None, :] < N)
     )
@@ -119,11 +233,8 @@ def rdna_mxfp4_experts(
     routes = tokens * topk
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
-    if tokens <= 16:
-        bm, bn, bk = 1, 16, 128
-        sorted_ids = expert_ids = num_padded = None
-        blocks = routes
-    else:
+    decode = tokens <= 16
+    if not decode:
         bm, bn, bk = 16, 64, 64
         sorted_ids, expert_ids, num_padded = moe_align_block_size(
             topk_ids.clamp_min(0), bm, w1.shape[0], pad_sorted_ids=True
@@ -134,6 +245,9 @@ def rdna_mxfp4_experts(
         n = w.shape[1]
         dtype = torch.float32 if down else x.dtype
         out = torch.empty((routes, n), device=x.device, dtype=dtype)
+        if decode:
+            _decode_matmul(a, w, scales, out, topk_ids, topk_weights, clamp_scale, down)
+            return out
         _expert_matmul[(blocks, triton.cdiv(n, bn))](
             a,
             w,
