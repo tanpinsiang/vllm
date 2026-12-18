@@ -47,17 +47,31 @@ which all three tiers support.
 
 ### NemoChonk-Nano sparse MQA
 
-On gfx950 and gfx1151, pass `--kv-cache-dtype octave_k3v3_compact` to use
-Octave with NemoChonk-Nano's AMD sparse MQA backend. The default remains
-`fp8_ds_mla`. Each of the eight layers uses 196 bytes per token for K and V
-plus 132 bytes for the FP8 indexer. The compact layout rotates all 256
-dimensions together and works with this model's unrotated keys.
+NemoChonk-Nano's AMD sparse MQA backend supports two Octave layouts on
+gfx950 and gfx1151. The eight sparse layers each keep their 132-byte FP8
+indexer row. The table includes the indexers in the total.
+
+| `--kv-cache-dtype` | K and V bytes per layer | Total bytes per token |
+| --- | ---: | ---: |
+| `fp8_ds_mla` (default) | 528 | 5280 |
+| `octave_k3v4` | 248 | 3040 |
+| `octave_k3v3_compact` | 196 | 2624 |
+
+The model has no RoPE. The block layout still uses 4 bits for the first 64
+K coordinates, 3 for the remaining 192, and 4 for all of V. Compact K
+rotates all 256 coordinates together and uses 3 bits for both K and V.
+
+With either Octave dtype, use `--additional-config '{"octave_fp8_layers":[3,7]}'`
+to retain `fp8_ds_mla` in specific target decoder blocks. The zero-based
+sparse block indices are 3, 7, 12, 17, 22, 27, 32, and 36. Each selected
+block adds 280 bytes per token to K3V4 or 332 bytes to compact K3V3.
+The override leaves the draft model unchanged.
 
 Decode and MTP verification read the packed rows at the logical positions
 selected by the indexer. Each HIP launch handles up to eight query heads
 sharing one KV head. Prefill expands selected rows to BF16 in chunks of up
 to 64 queries and applies the sparse Triton attention kernel. Decode context
-parallelism is unsupported for this format.
+parallelism is unsupported for both formats.
 
 ## Format
 
