@@ -1267,6 +1267,8 @@ def test_ml5_read_tensor_names_hf_repo_cached_snapshot_fallback(
         "/nonexistent/ml5-ckpt",
         "./missing-ckpt",
         ".\\missing",
+        "missing.safetensors",
+        "missing_dir/",
         "a/b/c/missing",
     ],
 )
@@ -1362,6 +1364,7 @@ def test_ml5_read_tensor_names_hf_repo_remote_headers_unindexed(
         "list_repo_files",
         lambda _repo, revision=None: [
             "consolidated-00001-of-00001.safetensors",
+            "backup/consolidated-00002-of-00002.safetensors",
             "abliteration_edit.safetensors",
             "params.json",
         ],
@@ -1455,6 +1458,47 @@ def test_ml5_exclude_draft_and_dummy_s3_without_runai(
         draft_cfg,
         "dummy",
     )
+
+
+def test_ml5_read_tensor_names_modelscope_precedence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+):
+    """VLLM_USE_MODELSCOPE resolves index/shards via modelscope with
+    consolidated-first precedence."""
+    import json
+    import sys
+    import types
+
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    (tmp_path / "consolidated.safetensors.index.json").write_text(
+        json.dumps(
+            {"weight_map": {"layers.0.attention.wo_gate.weight": "c.safetensors"}}
+        ),
+        encoding="utf-8",
+    )
+    calls: list[tuple[list[str], bool]] = []
+
+    def fake_ms_download(
+        *, model_id: str, revision=None, allow_patterns=None, local_files_only=False
+    ):
+        assert model_id == "ms_org/ml5"
+        calls.append((list(allow_patterns), local_files_only))
+        return str(tmp_path)
+
+    fake_hub = types.ModuleType("modelscope.hub.snapshot_download")
+    fake_hub.snapshot_download = fake_ms_download
+    monkeypatch.setitem(sys.modules, "modelscope", types.ModuleType("modelscope"))
+    monkeypatch.setitem(
+        sys.modules, "modelscope.hub", types.ModuleType("modelscope.hub")
+    )
+    monkeypatch.setitem(sys.modules, "modelscope.hub.snapshot_download", fake_hub)
+    monkeypatch.setattr(fp8_scales.envs, "VLLM_USE_MODELSCOPE", True)
+
+    assert fp8_scales._read_tensor_names("ms_org/ml5") == frozenset(
+        {"layers.0.attention.wo_gate.weight"}
+    )
+    assert calls == [(["consolidated.safetensors.index.json"], False)]
 
 
 def test_ml5_exclude_modules_hf_repo_forwards_revision(
