@@ -1259,11 +1259,21 @@ def test_ml5_read_tensor_names_hf_repo_cached_snapshot_fallback(
     )
 
 
-@pytest.mark.parametrize("missing", ["/nonexistent/ml5-ckpt", "a/b/c/missing"])
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "",
+        "   ",
+        "/nonexistent/ml5-ckpt",
+        "./missing-ckpt",
+        ".\\missing",
+        "a/b/c/missing",
+    ],
+)
 def test_ml5_read_tensor_names_missing_raises_file_not_found(
     monkeypatch: pytest.MonkeyPatch, missing: str
 ):
-    """Missing local paths and invalid repo IDs raise FileNotFoundError cleanly."""
+    """Empty, missing local paths, and invalid repo IDs raise FileNotFoundError."""
     from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
 
     monkeypatch.setattr(
@@ -1277,11 +1287,115 @@ def test_ml5_read_tensor_names_missing_raises_file_not_found(
         fp8_scales._read_tensor_names(missing)
 
 
-def test_ml5_read_tensor_names_object_uri_uses_runai(
+def test_ml5_read_tensor_names_local_single_file_and_tilde(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+):
+    """Single .safetensors file paths and `~/` home paths resolve locally."""
+    from safetensors.torch import save_file
+
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    ckpt_dir = tmp_path / "ml5"
+    ckpt_dir.mkdir()
+    single = ckpt_dir / "consolidated.safetensors"
+    save_file({"model.layers.0.attention.wo_gate.weight": torch.zeros(1)}, str(single))
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(
+        fp8_scales,
+        "list_safetensors",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("no runai")),
+    )
+    assert fp8_scales._read_tensor_names(str(single)) == frozenset(
+        {"model.layers.0.attention.wo_gate.weight"}
+    )
+    assert fp8_scales._read_tensor_names("~/ml5") == frozenset(
+        {"model.layers.0.attention.wo_gate.weight"}
+    )
+
+
+def test_ml5_read_tensor_names_dual_format_and_corrupt_index(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+):
+    """Consolidated shards take precedence over HF model.safetensors.index.json,
+    and corrupt index JSON falls back to safetensors headers."""
+    import json
+
+    from safetensors.torch import save_file
+
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    save_file(
+        {"layers.0.attention.wo_gate.weight": torch.zeros(1)},
+        str(tmp_path / "consolidated-00001-of-00001.safetensors"),
+    )
+    (tmp_path / "consolidated.safetensors.index.json").write_text(
+        "{not valid json", encoding="utf-8"
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"hf.only.weight": "model-00001.safetensors"}}),
+        encoding="utf-8",
+    )
+
+    assert fp8_scales._read_tensor_names(str(tmp_path)) == frozenset(
+        {"layers.0.attention.wo_gate.weight"}
+    )
+
+
+def test_ml5_read_tensor_names_hf_repo_remote_headers_unindexed(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Object-storage URIs keep routing through runai_model_streamer."""
+    """Unindexed online HF repos read remote safetensors headers via Range requests."""
     from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    parsed_files: list[str] = []
+
+    def fake_parse(repo_id: str, filename: str, *, revision: str | None = None):
+        assert repo_id == "org/unindexed-ml5"
+        assert revision == "r1"
+        parsed_files.append(filename)
+        return SimpleNamespace(tensors={"layers.0.attention.wo_gate.weight": object()})
+
+    monkeypatch.setattr(fp8_scales, "get_hf_file_to_dict", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        fp8_scales,
+        "list_repo_files",
+        lambda _repo, revision=None: [
+            "consolidated-00001-of-00001.safetensors",
+            "abliteration_edit.safetensors",
+            "params.json",
+        ],
+    )
+    monkeypatch.setattr(
+        fp8_scales,
+        "hf_api",
+        lambda: SimpleNamespace(
+            snapshot_download=lambda *_a, **_kw: (_ for _ in ()).throw(
+                FileNotFoundError("cold cache")
+            ),
+            parse_safetensors_file_metadata=fake_parse,
+        ),
+    )
+
+    names = fp8_scales._read_tensor_names("org/unindexed-ml5", revision="r1")
+    assert names == frozenset({"layers.0.attention.wo_gate.weight"})
+    assert parsed_files == ["consolidated-00001-of-00001.safetensors"]
+
+
+def test_ml5_read_tensor_names_object_uri_uses_runai_and_filters_consolidated(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Object-storage URIs keep routing through runai_model_streamer and prefer
+    `consolidated*.safetensors` over stray auxiliary files."""
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    assert fp8_scales._select_safetensors_paths(
+        [
+            "s3://bucket/ml5/consolidated-00001.safetensors",
+            "s3://bucket/ml5/abliteration_edit.safetensors",
+            "s3://bucket/ml5/params.json",
+        ]
+    ) == ["s3://bucket/ml5/consolidated-00001.safetensors"]
 
     seen: list[str] = []
 
@@ -1293,6 +1407,54 @@ def test_ml5_read_tensor_names_object_uri_uses_runai(
     with pytest.raises(FileNotFoundError):
         fp8_scales._read_tensor_names("s3://bucket/ml5")
     assert seen == ["s3://bucket/ml5"]
+
+
+def test_ml5_exclude_draft_and_dummy_s3_without_runai(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Draft caller forwards revision, and load_format='dummy' tolerates missing
+    runai_model_streamer on object URIs."""
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    seen: list[tuple[str, str | None]] = []
+
+    def fake_read(checkpoint: str, revision: str | None = None) -> frozenset[str]:
+        seen.append((checkpoint, revision))
+        return frozenset({"mtp_0.routed_expert_down_proj.weight"})
+
+    monkeypatch.setattr(fp8_scales, "_read_tensor_names", fake_read)
+    qcfg = ModelOptMxFp8Config(
+        is_checkpoint_mxfp8_serialized=True,
+        kv_cache_quant_algo=None,
+        exclude_modules=[],
+    )
+    draft_cfg = SimpleNamespace(
+        model="org/ml5-draft",
+        model_weights=None,
+        revision="draft-rev",
+        hf_config=SimpleNamespace(moe_latent_size=512),
+    )
+    fp8_scales.exclude_ml5_draft_latent_projections_without_fp8_scales(
+        qcfg, draft_cfg, "auto"
+    )
+    assert seen == [("org/ml5-draft", "draft-rev")]
+    assert "*routed_expert_down_proj" in qcfg.exclude_modules
+
+    # Dummy load_format ignores ModuleNotFoundError from missing runai_model_streamer.
+    def raise_missing_runai(*_a: Any, **_kw: Any) -> frozenset[str]:
+        raise ModuleNotFoundError("No module named 'runai_model_streamer'")
+
+    monkeypatch.setattr(fp8_scales, "_read_tensor_names", raise_missing_runai)
+    fp8_scales.exclude_ml5_draft_latent_projections_without_fp8_scales(
+        ModelOptMxFp8Config(
+            is_checkpoint_mxfp8_serialized=True,
+            kv_cache_quant_algo=None,
+            exclude_modules=[],
+        ),
+        draft_cfg,
+        "dummy",
+    )
 
 
 def test_ml5_exclude_modules_hf_repo_forwards_revision(
