@@ -1127,6 +1127,215 @@ def test_ml5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.MonkeyPatc
     assert hopper.model_config.multimodal_config.mm_encoder_attn_backend is None
 
 
+def test_ml5_read_tensor_names_local_dir_without_runai(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+):
+    """Local checkpoint dirs read safetensors headers without runai and prefer
+    `consolidated*.safetensors` over stray auxiliary safetensors files."""
+    from safetensors.torch import save_file
+
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    save_file(
+        {"model.layers.0.attention.wo_gate.weight": torch.zeros(1)},
+        str(tmp_path / "consolidated-00001-of-00001.safetensors"),
+    )
+    save_file(
+        {"auxiliary_edit": torch.zeros(1)},
+        str(tmp_path / "abliteration_edit.safetensors"),
+    )
+
+    def fail_list_safetensors(*_args: Any, **_kwargs: Any) -> list[str]:
+        raise AssertionError("list_safetensors must not be called for local dirs")
+
+    monkeypatch.setattr(fp8_scales, "list_safetensors", fail_list_safetensors)
+    assert fp8_scales._read_tensor_names(str(tmp_path)) == frozenset(
+        {"model.layers.0.attention.wo_gate.weight"}
+    )
+
+
+def test_ml5_read_tensor_names_local_index_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+):
+    """Local checkpoint dirs with an index JSON return weight_map keys directly."""
+    import json
+
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    shard = "consolidated-00001.safetensors"
+    (tmp_path / "consolidated.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.layers.0.attention.wo_gate.weight": shard,
+                    "model.layers.0.attention.wo_gate.qscale_weight": shard,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fail_list_safetensors(*_args: Any, **_kwargs: Any) -> list[str]:
+        raise AssertionError("list_safetensors must not be called for local dirs")
+
+    monkeypatch.setattr(fp8_scales, "list_safetensors", fail_list_safetensors)
+    assert fp8_scales._read_tensor_names(str(tmp_path)) == frozenset(
+        {
+            "model.layers.0.attention.wo_gate.weight",
+            "model.layers.0.attention.wo_gate.qscale_weight",
+        }
+    )
+
+
+def test_ml5_read_tensor_names_hf_repo_index_without_runai(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """HF Hub repo IDs read index metadata without requiring runai_model_streamer."""
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    calls: list[tuple[str, str, str | None]] = []
+
+    def fake_get_hf_file_to_dict(
+        file_name: str, model: str, revision: str | None = "main"
+    ):
+        calls.append((file_name, model, revision))
+        if file_name == "consolidated.safetensors.index.json":
+            shard = "consolidated-00001.safetensors"
+            return {"weight_map": {"model.layers.0.attention.wo_gate.weight": shard}}
+        return None
+
+    def fail_list_safetensors(*_args: Any, **_kwargs: Any) -> list[str]:
+        raise AssertionError("list_safetensors must not be called for HF repo IDs")
+
+    monkeypatch.setattr(fp8_scales, "get_hf_file_to_dict", fake_get_hf_file_to_dict)
+    monkeypatch.setattr(fp8_scales, "list_safetensors", fail_list_safetensors)
+
+    names = fp8_scales._read_tensor_names(
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview", revision="rev-123"
+    )
+    assert names == frozenset({"model.layers.0.attention.wo_gate.weight"})
+    assert calls == [
+        (
+            "consolidated.safetensors.index.json",
+            "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            "rev-123",
+        )
+    ]
+
+
+def test_ml5_read_tensor_names_hf_repo_cached_snapshot_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+):
+    """Unindexed HF Hub repo IDs fall back to local cached snapshot headers."""
+    from safetensors.torch import save_file
+
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    save_file(
+        {"model.layers.0.routed_expert_down_proj.weight": torch.zeros(1)},
+        str(tmp_path / "model.safetensors"),
+    )
+
+    monkeypatch.setattr(fp8_scales, "get_hf_file_to_dict", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        fp8_scales,
+        "hf_api",
+        lambda: SimpleNamespace(
+            snapshot_download=lambda repo_id, **kwargs: (
+                str(tmp_path) if kwargs.get("local_files_only") is True else None
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        fp8_scales,
+        "list_safetensors",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("list_safetensors must not be called for HF repo IDs")
+        ),
+    )
+
+    assert fp8_scales._read_tensor_names("org/single-shard-ml5") == frozenset(
+        {"model.layers.0.routed_expert_down_proj.weight"}
+    )
+
+
+@pytest.mark.parametrize("missing", ["/nonexistent/ml5-ckpt", "a/b/c/missing"])
+def test_ml5_read_tensor_names_missing_raises_file_not_found(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+):
+    """Missing local paths and invalid repo IDs raise FileNotFoundError cleanly."""
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    monkeypatch.setattr(
+        fp8_scales,
+        "list_safetensors",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("list_safetensors must not be called for non-URI paths")
+        ),
+    )
+    with pytest.raises(FileNotFoundError):
+        fp8_scales._read_tensor_names(missing)
+
+
+def test_ml5_read_tensor_names_object_uri_uses_runai(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Object-storage URIs keep routing through runai_model_streamer."""
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    seen: list[str] = []
+
+    def fake_list_safetensors(path: str = "") -> list[str]:
+        seen.append(path)
+        return []
+
+    monkeypatch.setattr(fp8_scales, "list_safetensors", fake_list_safetensors)
+    with pytest.raises(FileNotFoundError):
+        fp8_scales._read_tensor_names("s3://bucket/ml5")
+    assert seen == ["s3://bucket/ml5"]
+
+
+def test_ml5_exclude_modules_hf_repo_forwards_revision(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """exclude_ml5_modules_without_fp8_scales works for HF repo IDs and
+    forwards model_config.revision."""
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    seen: list[tuple[str, str | None]] = []
+
+    def fake_read(checkpoint: str, revision: str | None = None) -> frozenset[str]:
+        seen.append((checkpoint, revision))
+        return frozenset({"model.layers.0.attention.wo_gate.weight"})
+
+    monkeypatch.setattr(fp8_scales, "_read_tensor_names", fake_read)
+
+    hf_qcfg: dict[str, Any] = {
+        "quant_method": "modelopt",
+        "quantization": {"quant_algo": "MXFP8", "exclude_modules": []},
+    }
+    hf_cfg = SimpleNamespace(
+        hybrid_layer_pattern="L",
+        layer_types=["linear_attention"],
+        quantization_config=hf_qcfg,
+    )
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            model_weights=None,
+            revision="abc123",
+            quantization=None,
+            hf_config=hf_cfg,
+        ),
+        quant_config=None,
+        load_config=SimpleNamespace(load_format="auto"),
+    )
+
+    fp8_scales.exclude_ml5_modules_without_fp8_scales(vllm_cfg)
+    assert seen == [("mistralai/NemoChonk-Nano-95B-A7B-Preview", "abc123")]
+    assert "model.layers.0.self_attn.*" in hf_qcfg["quantization"]["exclude_modules"]
+
+
 def test_ml5_packed_mxfp4_auto_selects_without_user_quantization():
     """Packed MXFP4 checkpoints must auto-select the ML5 MXFP4 quant method when
     `--quantization` is omitted instead of being hijacked to `modelopt_mxfp8`."""

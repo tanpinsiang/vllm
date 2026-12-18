@@ -9,6 +9,7 @@ checkpoint's safetensors headers once during config verification and appends
 unscaled modules to `ModelOptMxFp8Config.exclude_modules`.
 """
 
+import json
 from pathlib import Path
 
 from vllm.config import ModelConfig, VllmConfig
@@ -19,13 +20,18 @@ from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
     ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
     MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
 )
-from vllm.transformers_utils.runai_utils import list_safetensors
+from vllm.transformers_utils.repo_utils import get_hf_file_to_dict, hf_api
+from vllm.transformers_utils.runai_utils import is_runai_obj_uri, list_safetensors
 
 logger = init_logger(__name__)
 
 _DELTA_NET_PROJECTIONS = ("attention.wo_gate", "attention.w_beta", "attention.w_decay")
 _LATENT_PROJECTIONS = ("routed_expert_down_proj", "routed_expert_up_proj")
 _LOAD_FORMATS_WITHOUT_CHECKPOINT = ("sharded_state", "runai_streamer_sharded")
+_INDEX_FILENAMES = (
+    "consolidated.safetensors.index.json",
+    "model.safetensors.index.json",
+)
 
 
 def _is_mxfp8_hf_quant_dict(qcfg: object) -> bool:
@@ -75,8 +81,9 @@ def exclude_ml5_modules_without_fp8_scales(vllm_config: VllmConfig) -> None:
     ):
         return
     checkpoint = model_config.model_weights or model_config.model
+    revision = getattr(model_config, "revision", None)
     try:
-        tensor_names = _read_tensor_names(checkpoint)
+        tensor_names = _read_tensor_names(checkpoint, revision=revision)
     except FileNotFoundError:
         if load_format == "dummy":
             logger.info(
@@ -133,8 +140,9 @@ def exclude_ml5_draft_latent_projections_without_fp8_scales(
     if not getattr(text_config, "moe_latent_size", None):
         return
     checkpoint = draft_model_config.model_weights or draft_model_config.model
+    revision = getattr(draft_model_config, "revision", None)
     try:
-        tensor_names = _read_tensor_names(checkpoint)
+        tensor_names = _read_tensor_names(checkpoint, revision=revision)
     except FileNotFoundError:
         if load_format == "dummy":
             return
@@ -198,35 +206,110 @@ def _has_fp8_weight_scales(
     return bool(scaled)
 
 
-def _read_tensor_names(checkpoint: str) -> frozenset[str]:
-    """Read tensor names from local or object-storage safetensors headers."""
-    paths = [
-        path
-        for path in list_safetensors(path=checkpoint)
-        if Path(path).match("consolidated*.safetensors")
-        or Path(path).match("*.safetensors")
-    ]
+def _tensor_names_from_index(data: object) -> frozenset[str] | None:
+    if isinstance(data, dict):
+        weight_map = data.get("weight_map")
+        if (
+            isinstance(weight_map, dict)
+            and weight_map
+            and all(isinstance(k, str) for k in weight_map)
+        ):
+            return frozenset(weight_map)
+    return None
+
+
+def _read_local_tensor_names(checkpoint_dir: Path) -> frozenset[str]:
+    for index_name in _INDEX_FILENAMES:
+        index_path = checkpoint_dir / index_name
+        if index_path.is_file():
+            with open(index_path, encoding="utf-8") as f:
+                names = _tensor_names_from_index(json.load(f))
+            if names is not None:
+                return names
+
+    paths = sorted(
+        str(p)
+        for p in checkpoint_dir.iterdir()
+        if p.is_file()
+        and p.name.startswith("consolidated")
+        and p.name.endswith(".safetensors")
+    )
     if not paths:
+        paths = sorted(
+            str(p)
+            for p in checkpoint_dir.iterdir()
+            if p.is_file() and p.name.endswith(".safetensors")
+        )
+    if not paths:
+        raise FileNotFoundError(f"No safetensors files in {checkpoint_dir}")
+
+    from safetensors import safe_open
+
+    tensor_names: set[str] = set()
+    for path in paths:
+        with safe_open(path, framework="pt") as f:
+            tensor_names.update(f.keys())
+    return frozenset(tensor_names)
+
+
+def _read_hf_tensor_names(
+    checkpoint: str, revision: str | None = None
+) -> frozenset[str]:
+    from huggingface_hub.errors import HFValidationError
+
+    for index_name in _INDEX_FILENAMES:
+        try:
+            data = get_hf_file_to_dict(index_name, checkpoint, revision=revision)
+        except HFValidationError:
+            raise FileNotFoundError(f"No safetensors files in {checkpoint}") from None
+        names = _tensor_names_from_index(data)
+        if names is not None:
+            return names
+
+    try:
+        resolved = hf_api().snapshot_download(
+            checkpoint,
+            revision=revision,
+            allow_patterns=["*.safetensors"],
+            local_files_only=True,
+        )
+    except Exception:
+        resolved = None
+
+    if resolved and Path(resolved).is_dir():
+        return _read_local_tensor_names(Path(resolved))
+    raise FileNotFoundError(f"No safetensors files in {checkpoint}")
+
+
+def _read_tensor_names(checkpoint: str, revision: str | None = None) -> frozenset[str]:
+    """Read tensor names from local, HF Hub, or object-storage checkpoints."""
+    if is_runai_obj_uri(checkpoint):
+        paths = [
+            path
+            for path in list_safetensors(path=checkpoint)
+            if Path(path).match("consolidated*.safetensors")
+            or Path(path).match("*.safetensors")
+        ]
+        if not paths:
+            raise FileNotFoundError(f"No safetensors files in {checkpoint}")
+
+        from runai_model_streamer.safetensors_streamer import safetensors_pytorch
+
+        from vllm.model_executor.model_loader.weight_utils import SafetensorsStreamer
+
+        with SafetensorsStreamer() as streamer:
+            metadata_by_file = safetensors_pytorch.prepare_request(
+                streamer.file_streamer, paths, None, discover_ranks=False
+            )
+        return frozenset(
+            tensor.name for _, tensors, _ in metadata_by_file for tensor in tensors
+        )
+
+    checkpoint_path = Path(checkpoint)
+    if checkpoint_path.is_dir():
+        return _read_local_tensor_names(checkpoint_path)
+
+    if checkpoint_path.is_absolute() or checkpoint.startswith(("./", "../", "~")):
         raise FileNotFoundError(f"No safetensors files in {checkpoint}")
 
-    # Prefer fast local header read when local files exist (no runai dependency).
-    if all(Path(p).is_file() for p in paths):
-        from safetensors import safe_open
-
-        names: set[str] = set()
-        for p in paths:
-            with safe_open(p, framework="pt") as f:
-                names.update(f.keys())
-        return frozenset(names)
-
-    from runai_model_streamer.safetensors_streamer import safetensors_pytorch
-
-    from vllm.model_executor.model_loader.weight_utils import SafetensorsStreamer
-
-    with SafetensorsStreamer() as streamer:
-        metadata_by_file = safetensors_pytorch.prepare_request(
-            streamer.file_streamer, paths, None, discover_ranks=False
-        )
-    return frozenset(
-        tensor.name for _, tensors, _ in metadata_by_file for tensor in tensors
-    )
+    return _read_hf_tensor_names(checkpoint, revision=revision)
