@@ -10,6 +10,11 @@ from vllm.models.mistral.mistral_large5.amd.indexer import (
     _indexer_q_quant_scale,
     _write_indexer_k,
 )
+from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
+    MistralSparseMQABackend,
+    SparseMQAMetadata,
+    SparseMQAMetadataBuilder,
+)
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     write_bf16_rows,
@@ -24,7 +29,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
     triton_convert_req_index_to_global_index,
 )
-from vllm.v1.attention.ops import rocm_aiter_mla_sparse
+from vllm.v1.attention.ops import rocm_aiter_mla_sparse, rocm_octave
 
 
 @pytest.fixture(autouse=True)
@@ -319,3 +324,175 @@ def test_fp8_sparse_decode_replay_reads_updated_slots_and_indices():
     counts.zero_()
     graph.replay()
     torch.testing.assert_close(out, torch.zeros_like(q))
+
+
+_COMPACT = rocm_octave.OctaveFormat.from_cache_dtype("octave_k3v3_compact", 256, 0)
+
+
+def _octave_reference(q, cache, table, req, topk):
+    page = cache.shape[2]
+    out = torch.zeros_like(q, dtype=torch.float32)
+    for i in range(len(q)):
+        pos = topk[i][topk[i] >= 0].long()
+        if not pos.numel():
+            continue
+        pages = table[req[i], pos // page]
+        k, v = rocm_octave.reference_dequantize(cache[pages, :, pos % page], _COMPACT)
+        logits = q[i].float() @ k[:, 0].T * 256**-0.5
+        out[i] = logits.softmax(-1) @ v[:, 0]
+    return out
+
+
+def _octave_layer(heads, topk):
+    from vllm.config import CacheConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+
+    config = VllmConfig(
+        cache_config=CacheConfig(cache_dtype="octave_k3v3_compact", block_size=64)
+    )
+    with set_current_vllm_config(config):
+        layer = Attention(
+            heads,
+            256,
+            256**-0.5,
+            num_kv_heads=1,
+            cache_config=config.cache_config,
+            attn_backend=MistralSparseMQABackend,
+        )
+    layer.register_buffer("topk_indices_buffer", topk, persistent=False)
+    return layer, config
+
+
+@pytest.mark.parametrize("heads", [8, 16])
+def test_octave_sparse_mqa_mixed(heads):
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    torch.manual_seed(41)
+    lengths = [63, 64, 65, 2047, 2048, 2049]
+    # Six decodes followed by a prefill that crosses a workspace chunk boundary.
+    contexts = lengths + list(range(1985, 2050))
+    n = len(contexts)
+    topk = torch.full((n, 2048), -1, device="cuda", dtype=torch.int32)
+    for i, length in enumerate(contexts):
+        pos = torch.randperm(length, device="cuda", dtype=torch.int32)[:2048]
+        topk[i, : len(pos)] = pos
+    topk = topk.roll(19, dims=1)  # Include holes before live entries.
+    layer, config = _octave_layer(heads, topk)
+    spec = MistralSparseMQABackend.customize_spec(
+        layer.get_kv_cache_config(config).spec
+    )
+    assert spec.page_size_bytes == 64 * 196
+    table = torch.stack(
+        [torch.randperm(68, device="cuda", dtype=torch.int32)[:34] for _ in range(7)]
+    )[:, :33]
+    backing = torch.zeros(68, 1, 71, 196, device="cuda", dtype=torch.uint8)
+    cache = backing[:, :, :64]
+    kv = torch.randn(68 * 64 + 1, 2, 256, device="cuda", dtype=torch.bfloat16)
+    k, v = kv.split(1, 1)
+    slots = torch.arange(len(k), device="cuda")
+    slots[-1] = -1
+    layer.impl.do_kv_cache_update(layer, k, v, cache, slots)
+    packed = rocm_octave.reference_quantize(k[:64], v[:64], _COMPACT)
+    torch.testing.assert_close(cache[0, 0], packed[:, 0])
+    assert not backing[:, :, 64:].count_nonzero().item()
+
+    starts = torch.tensor([0, 1, 2, 3, 4, 5, 6, n], dtype=torch.int32)
+    cm = CommonAttentionMetadata(
+        query_start_loc=starts.cuda(),
+        query_start_loc_cpu=starts,
+        seq_lens=torch.tensor(lengths + [2049], device="cuda", dtype=torch.int32),
+        num_reqs=7,
+        num_actual_tokens=n,
+        max_query_len=65,
+        max_seq_len=2049,
+        block_table_tensor=table,
+        slot_mapping=slots[:n],
+    )
+    builder = SparseMQAMetadataBuilder(spec, [layer.layer_name], config, cache.device)
+    md = builder.build(0, cm)
+    assert md.num_decode_tokens == 6
+    q = torch.randn(n, heads + 2, 256, device="cuda", dtype=torch.bfloat16)[:, :heads]
+    out = layer.impl.forward(layer, q, k, v, cache, md, torch.empty_like(q))
+    req = torch.arange(n, device="cuda").clamp_max(6)
+    ref = _octave_reference(q, cache, table, req, topk)
+    err = (out.float() - ref).flatten(1).norm(dim=1) / ref.flatten(1).norm(dim=1)
+    assert err.max().item() < 0.02
+
+
+def test_octave_sparse_mqa_mtp_graph_replay():
+    torch.manual_seed(43)
+    cache = torch.zeros(3, 1, 64, 196, device="cuda", dtype=torch.uint8)
+    table = torch.tensor([[2, 0]], device="cuda", dtype=torch.int32)
+    q = torch.randn(4, 16, 256, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(4, 1, 256, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    req = torch.zeros(4, device="cuda", dtype=torch.int32)
+    slots = torch.full((4,), -1, device="cuda", dtype=torch.int64)
+    topk = torch.full((4, 2048), -1, device="cuda", dtype=torch.int32)
+    out = torch.empty_like(q)
+    layer, _ = _octave_layer(16, topk)
+    md = SparseMQAMetadata(
+        4,
+        table,
+        slots,
+        req,
+        torch.tensor([67], device="cuda", dtype=torch.int32),
+        torch.tensor([0, 4], device="cuda", dtype=torch.int32),
+        4,
+    )
+
+    def run():
+        layer.impl.do_kv_cache_update(layer, k, v, cache, slots)
+        layer.impl.forward(layer, q, k, v, cache, md, out)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for accepted in (3, 0, 2, 1):
+        length = accepted + 1
+        table[0, 1] = accepted % 2
+        pos = torch.arange(63, 63 + length, device="cuda")
+        slots.fill_(-1)
+        topk.fill_(-1)
+        slots[:length] = table[0, pos // 64] * 64 + pos % 64
+        for i in range(length):
+            topk[i, : i + 1] = pos[: i + 1]
+        v.normal_()
+        graph.replay()
+        packed = rocm_octave.reference_quantize(k[:length], v[:length], _COMPACT)
+        torch.testing.assert_close(cache.view(-1, 1, 196)[slots[:length]], packed)
+        ref = _octave_reference(q, cache, table, req, topk)
+        assert (out.float() - ref).norm() < 0.02 * ref.norm()
+        assert not out[length:].count_nonzero().item()
+
+
+def test_octave_sparse_mqa_wide_byte_offset():
+    torch.manual_seed(45)
+    page = 64
+    last = 2**31 // (196 * page) + 1
+    cache = torch.empty(last + 1, 1, page, 196, device="cuda", dtype=torch.uint8)
+    cache[0].zero_()
+    table = torch.tensor([[last]], device="cuda", dtype=torch.int32)
+    req = torch.zeros(2, device="cuda", dtype=torch.int32)
+    topk = torch.full((2, 2048), -1, device="cuda", dtype=torch.int32)
+    topk[:, 0] = 63
+    slots = torch.tensor([last * page + 63], device="cuda")
+    layer, _ = _octave_layer(8, topk)
+    q = torch.randn(2, 8, 256, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 1, 256, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    layer.impl.do_kv_cache_update(layer, k, v, cache, slots)
+    md = SparseMQAMetadata(
+        2,
+        table,
+        slots,
+        req,
+        torch.tensor([64], device="cuda", dtype=torch.int32),
+        torch.tensor([0, 2], device="cuda", dtype=torch.int32),
+        1,
+    )
+    out = layer.impl.forward(layer, q, k, v, cache, md, torch.empty_like(q))
+    ref = _octave_reference(q, cache, table, req, topk)
+    assert (out.float() - ref).norm() < 0.01 * ref.norm()
+    assert not cache[0].count_nonzero().item()

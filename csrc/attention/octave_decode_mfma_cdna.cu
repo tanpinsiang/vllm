@@ -30,7 +30,8 @@
 
   #include "octave_format.cuh"
 
-  #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx942__)
+  #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx942__) && \
+      !defined(__gfx950__)
     #define OCTAVE_MFMA_STUB
   #endif
 
@@ -515,7 +516,7 @@ __global__ __launch_bounds__(64 * NW) void decode_mfma(
   #endif  // OCTAVE_MFMA_STUB
 }
 
-// Split combine for gfx942: grid (num_q, num_q_heads), 16 waves. Thread t
+// Split combine for CDNA: grid (num_q, num_q_heads), 16 waves. Thread t
 // weighs split t; wave w sums splits w, w + 16, ... four at a time over
 // dims 4 lane .. + 3; wave 0 adds the 16 partials and undoes the 256-dim V
 // rotation in registers (two in-lane stages, six shuffle stages).
@@ -611,7 +612,7 @@ __global__ __launch_bounds__(1024) void reduce_mfma(
 
 }  // namespace octave_mfma
 
-// Split combine on gfx942; false when the shape is not covered.
+// Split combine on CDNA; false when the shape is not covered.
 bool octave_reduce_mfma(torch::stable::Tensor out, torch::stable::Tensor mid_o,
                         torch::stable::Tensor v_signs, int num_splits,
                         cudaStream_t stream) {

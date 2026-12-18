@@ -293,7 +293,7 @@ __global__ void __launch_bounds__(128)
                   int num_q, int block_size, int max_blocks, int num_reqs,
                   int num_phys_blocks, int num_splits, int64_t sq0, int64_t sq1,
                   int64_t scb, int64_t sch, int64_t sct, int64_t smo,
-                  int64_t smh, int64_t sms) {
+                  int64_t smh, int64_t sms, int topk, int64_t sidx) {
   using F = Format<VB, KC>;
   constexpr int ROWS = QG * G;
   constexpr int QW = D / 4;  // int8 query words per row
@@ -324,12 +324,15 @@ __global__ void __launch_bounds__(128)
     }
   }
   const int max_kv = max_blocks * block_size;
+  const bool sparse = QG == 1 && topk >= 0;
   int klen[QG];
   int kv_max = 0;
   #pragma unroll
   for (int j = 0; j < QG; ++j) {
-    int kl = (req_ok && j < nq) ? q_to_klen[qi + j] : 0;
-    kl = min(max(kl, 0), max_kv);
+    // In sparse mode q_to_klen holds a row of logical positions per query.
+    int kl = 0;
+    if (req_ok && j < nq)
+      kl = sparse ? topk : min(max(q_to_klen[qi + j], 0), max_kv);
     klen[j] = kl;
     kv_max = max(kv_max, kl);
   }
@@ -404,13 +407,14 @@ __global__ void __launch_bounds__(128)
   for (int base = start; base < end; base += CHUNK) {
     // ---- scores: lane = token ----
     const int tok = base + wave * 32 + lane;
-    const bool valid = tok < end;
-    if (valid) {
-      const int lb = tok / block_size;
-      int pb = block_table[req * max_blocks + lb];
-      if (pb < 0 || pb >= num_phys_blocks) pb = 0;
+    const int pos = sparse && tok < end ? q_to_klen[qi * sidx + tok] : tok;
+    const bool live = tok < end && pos >= 0 && pos < max_kv;
+    const int lb = live ? pos / block_size : 0;
+    int pb = live ? block_table[req * max_blocks + lb] : -1;
+    if (!sparse && (pb < 0 || pb >= num_phys_blocks)) pb = 0;
+    if (live && pb >= 0 && pb < num_phys_blocks) {
       const uint8_t* p =
-          cache + pb * scb + kvh * sch + (int64_t)(tok - lb * block_size) * sct;
+          cache + pb * scb + kvh * sch + (int64_t)(pos - lb * block_size) * sct;
       tok_ptr[wave * 32 + lane] = p;
 
       constexpr int KW = F::OFF_V / 4;  // K code words
@@ -486,6 +490,9 @@ __global__ void __launch_bounds__(128)
         S[r][wave * 32 + lane] = tok < kl ? sc : -INFINITY;
       }
     } else {
+      // PV still reads masked entries with zero probability.
+      tok_ptr[wave * 32 + lane] = cache;
+      tok_vs[wave * 32 + lane] = 0.f;
   #pragma unroll
       for (int r = 0; r < ROWS; ++r) S[r][wave * 32 + lane] = -INFINITY;
     }
@@ -930,7 +937,7 @@ static void launch_decode(torch::stable::Tensor& query,
                           torch::stable::Tensor& q_to_klen,
                           torch::stable::Tensor& mid_o,
                           torch::stable::Tensor& k_signs, float sm_scale_log2,
-                          int ns, hipStream_t stream) {
+                          int ns, hipStream_t stream, bool sparse) {
   const int num_q = query.size(0);
   dim3 grid(num_q, cache.size(1), ns);
   decode_kernel<VB, KC, G, QG, QT><<<grid, 128, 0, stream>>>(
@@ -940,20 +947,24 @@ static void launch_decode(torch::stable::Tensor& query,
       k_signs.const_data_ptr<int>(), sm_scale_log2, num_q, cache.size(2),
       block_table.size(1), block_table.size(0), cache.size(0), ns,
       query.stride(0), query.stride(1), cache.stride(0), cache.stride(1),
-      cache.stride(2), mid_o.stride(0), mid_o.stride(1), mid_o.stride(2));
+      cache.stride(2), mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
+      sparse ? q_to_klen.size(1) : -1, sparse ? q_to_klen.stride(0) : 0);
 }
 
 template <int VB, bool KC, typename QT>
-static void dispatch_decode(
-    int g, int qg, torch::stable::Tensor& query, torch::stable::Tensor& cache,
-    torch::stable::Tensor& block_table, torch::stable::Tensor& q_to_req,
-    torch::stable::Tensor& q_to_klen, torch::stable::Tensor& mid_o,
-    torch::stable::Tensor& k_signs, float sl2, int ns, hipStream_t stream) {
+static void dispatch_decode(int g, int qg, torch::stable::Tensor& query,
+                            torch::stable::Tensor& cache,
+                            torch::stable::Tensor& block_table,
+                            torch::stable::Tensor& q_to_req,
+                            torch::stable::Tensor& q_to_klen,
+                            torch::stable::Tensor& mid_o,
+                            torch::stable::Tensor& k_signs, float sl2, int ns,
+                            hipStream_t stream, bool sparse) {
   #define SQ_DEC(GG, QQ)                                                     \
     if (g == GG && qg == QQ) {                                               \
       launch_decode<VB, KC, GG, QQ, QT>(query, cache, block_table, q_to_req, \
                                         q_to_klen, mid_o, k_signs, sl2, ns,  \
-                                        stream);                             \
+                                        stream, sparse);                     \
       return;                                                                \
     }
   SQ_DEC(1, 1);
@@ -989,9 +1000,11 @@ static void launch_reduce(torch::stable::Tensor out,
                           torch::stable::Tensor mid_o,
                           torch::stable::Tensor v_signs, int num_splits,
                           cudaStream_t stream) {
-  static const bool cdna3 =
-      std::string(get_device_prop()->gcnArchName).rfind("gfx942", 0) == 0;
-  if (cdna3 && octave_reduce_mfma(out, mid_o, v_signs, num_splits, stream))
+  static const bool cdna = [] {
+    const std::string name = get_device_prop()->gcnArchName;
+    return name.rfind("gfx942", 0) == 0 || name.rfind("gfx950", 0) == 0;
+  }();
+  if (cdna && octave_reduce_mfma(out, mid_o, v_signs, num_splits, stream))
     return;
   dim3 grid(out.size(0), out.size(1));
   if (out.scalar_type() == ScalarType::BFloat16)
@@ -1004,6 +1017,36 @@ static void launch_reduce(torch::stable::Tensor out,
         mid_o.const_data_ptr<float>(), (half*)out.mutable_data_ptr(),
         v_signs.const_data_ptr<int>(), num_splits, mid_o.stride(0),
         mid_o.stride(1), mid_o.stride(2), out.stride(0), out.stride(1));
+}
+
+static void decode_portable(
+    torch::stable::Tensor query, torch::stable::Tensor cache,
+    torch::stable::Tensor block_table, torch::stable::Tensor q_to_req,
+    torch::stable::Tensor q_to_klen, torch::stable::Tensor mid_o,
+    torch::stable::Tensor k_signs, double sm_scale, int ns, int64_t fmt, int qg,
+    hipStream_t stream, bool sparse) {
+  STD_TORCH_CHECK(cache.size(1) > 0 && query.size(1) % cache.size(1) == 0,
+                  "octave_decode: query heads must be a multiple of KV heads");
+  const int g = query.size(1) / cache.size(1);
+  const float sl2 = (float)sm_scale * 1.4426950408889634f;
+  const bool bf = query.scalar_type() == ScalarType::BFloat16;
+  #define SQ_DISPATCH(B, KC)                                                   \
+    if (bf)                                                                    \
+      dispatch_decode<B, KC, __hip_bfloat16>(                                  \
+          g, qg, query, cache, block_table, q_to_req, q_to_klen, mid_o,        \
+          k_signs, sl2, ns, stream, sparse);                                   \
+    else                                                                       \
+      dispatch_decode<B, KC, half>(g, qg, query, cache, block_table, q_to_req, \
+                                   q_to_klen, mid_o, k_signs, sl2, ns, stream, \
+                                   sparse)
+  if (fmt == 4) {
+    SQ_DISPATCH(4, false);
+  } else if (fmt == 3) {
+    SQ_DISPATCH(3, false);
+  } else {
+    SQ_DISPATCH(3, true);
+  }
+  #undef SQ_DISPATCH
 }
 
 void octave_decode(torch::stable::Tensor out, torch::stable::Tensor query,
@@ -1032,13 +1075,10 @@ void octave_decode(torch::stable::Tensor out, torch::stable::Tensor query,
   const int hq = query.size(1), hkv = cache.size(1);
   STD_TORCH_CHECK(hq % hkv == 0, "octave_decode: ", hq,
                   " query heads are not a multiple of ", hkv, " KV heads");
-  const int g = hq / hkv;
   const int qg = query_group > 1 ? 4 : 1;
   int ns = (int)num_kv_splits;
-  const float sl2 = (float)sm_scale * 1.4426950408889634f;
   const torch::stable::accelerator::DeviceGuard guard(query.get_device_index());
   auto stream = get_current_cuda_stream(query.get_device_index());
-  const bool bf = query.scalar_type() == ScalarType::BFloat16;
   // Fast tier when the device and shapes allow it, else the portable kernel.
   const int wmma_splits =
       use_wmma ? octave_decode_wmma(query, cache, block_table, q_to_req,
@@ -1049,28 +1089,14 @@ void octave_decode(torch::stable::Tensor out, torch::stable::Tensor query,
   if (wmma_splits > 0) {
     ns = wmma_splits;
   } else {
-  #define SQ_DISPATCH(B, KC)                                                   \
-    if (bf)                                                                    \
-      dispatch_decode<B, KC, __hip_bfloat16>(g, qg, query, cache, block_table, \
-                                             q_to_req, q_to_klen, mid_o,       \
-                                             k_signs, sl2, ns, stream);        \
-    else                                                                       \
-      dispatch_decode<B, KC, half>(g, qg, query, cache, block_table, q_to_req, \
-                                   q_to_klen, mid_o, k_signs, sl2, ns, stream)
-    if (fmt == 4) {
-      SQ_DISPATCH(4, false);
-    } else if (fmt == 3) {
-      SQ_DISPATCH(3, false);
-    } else {
-      SQ_DISPATCH(3, true);
-    }
-  #undef SQ_DISPATCH
+    decode_portable(query, cache, block_table, q_to_req, q_to_klen, mid_o,
+                    k_signs, sm_scale, ns, fmt, qg, stream, false);
   }
   launch_reduce(out, mid_o, v_signs, ns, stream);
 }
 
 // Sparse decode: query row i attends to the logical positions indices[i, :]
-// of request q_to_req[i] (negative entries are skipped). WMMA tier only.
+// of request q_to_req[i] (negative entries are skipped).
 void octave_decode_sparse(
     torch::stable::Tensor out, torch::stable::Tensor query,
     torch::stable::Tensor cache, torch::stable::Tensor block_table,
@@ -1101,9 +1127,10 @@ void octave_decode_sparse(
                   "octave_decode_sparse: mid_o needs ", num_kv_splits,
                   " splits of ", D + 2, " floats, got ", mid_o.size(2), " of ",
                   mid_o.size(3));
-  STD_TORCH_CHECK(num_kv_splits <= 1024 && mid_o.stride(3) == 1,
-                  "octave_decode_sparse: at most 1024 splits and a contiguous "
-                  "last dim of mid_o");
+  STD_TORCH_CHECK(
+      num_kv_splits >= 1 && num_kv_splits <= 1024 && mid_o.stride(3) == 1,
+      "octave_decode_sparse: need 1-1024 splits and a contiguous "
+      "last dim of mid_o");
   const torch::stable::accelerator::DeviceGuard guard(query.get_device_index());
   auto stream = get_current_cuda_stream(query.get_device_index());
   // With the exact window, the packed-cache splits leave the last split of
@@ -1118,15 +1145,18 @@ void octave_decode_sparse(
   STD_TORCH_CHECK(
       !win || (((wmask + 1) & wmask) == 0 && ((smask + 1) & smask) == 0),
       "octave_decode_sparse: shadow tables must be powers of two");
-  const int ns = octave_decode_wmma(
+  int ns = octave_decode_wmma(
       query, cache, block_table, q_to_req, q_to_req, mid_o, k_signs, sm_scale,
       win ? num_kv_splits - 1 : num_kv_splits, fmt, indices,
       win ? positions->const_data_ptr<int>() : nullptr,
       win ? wtags->const_data_ptr<int>() : nullptr, wmask,
       win ? stags->const_data_ptr<int>() : nullptr, smask, 4);
-  STD_TORCH_CHECK(ns > 0,
-                  "octave_decode_sparse: needs the WMMA tier (gfx1100, gfx1150 "
-                  "or gfx1151, head size 256, GQA group <= 8)");
+  if (ns == 0) {
+    STD_TORCH_CHECK(!win, "octave_decode_sparse: exact window requires WMMA");
+    ns = num_kv_splits;
+    decode_portable(query, cache, block_table, q_to_req, indices, mid_o,
+                    k_signs, sm_scale, ns, fmt, 1, stream, true);
+  }
   if (!win) {
     launch_reduce(out, mid_o, v_signs, ns, stream);
     return;
