@@ -16,6 +16,7 @@ from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts import (
     _validate_pair,
     fused_mxfp4_experts,
 )
+from vllm.triton_utils import tl, triton
 
 
 @pytest.mark.parametrize("round_clamp", [False, True])
@@ -238,6 +239,20 @@ def nano_experts(gfx1151):
     return *packed(4096, 768), *packed(768, 4096)
 
 
+@triton.jit(do_not_specialize=["m"])
+def _dense_wmma_gate(x, w, out, m, N: tl.constexpr, K: tl.constexpr):
+    # One wave per tile. Keep the FP32 accumulator before the gate's BF16 cast.
+    rows = tl.program_id(0) * 16 + tl.arange(0, 16)
+    cols = tl.program_id(1) * 16 + tl.arange(0, 16)
+    acc = tl.zeros((16, 16), tl.float32)
+    for start in range(0, K, 16):
+        k = start + tl.arange(0, 16)
+        a = tl.load(x + rows[:, None] * K + k[None, :], rows[:, None] < m, 0)
+        b = tl.load(w + cols[:, None] * K + k[None, :])
+        acc = tl.dot(a, tl.trans(b), acc)
+    tl.store(out + rows[:, None] * N + cols[None, :], acc, rows[:, None] < m)
+
+
 @pytest.mark.parametrize("tokens", [1, 2, 4, 8, 16, 33, 256])
 def test_gfx1151_nano_mxfp4_experts(nano_experts, tokens):
     from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
@@ -249,7 +264,7 @@ def test_gfx1151_nano_mxfp4_experts(nano_experts, tokens):
     w1, s1, w2, s2 = nano_experts
     hidden = torch.randn(tokens, 3072, dtype=torch.bfloat16, device="cuda")
     proj = torch.randn(768, 3072, dtype=torch.bfloat16, device="cuda")
-    # Dyadic inputs keep the first FP32 reduction exact across GEMV and GEMM.
+    # Inputs are multiples of 2**-6 and the smallest weight step is 2**-9.
     x = (hidden @ proj.T).round() / 64
     # Exercise sparse IDs across the entire table and multiple blocks per expert.
     pool = torch.linspace(0, 511, 23, dtype=torch.int32)
@@ -266,8 +281,20 @@ def test_gfx1151_nano_mxfp4_experts(nano_experts, tokens):
             continue
         up = dequantize_mxfp4_e8m0(w1[e], s1[e], torch.float32)
         down = dequantize_mxfp4_e8m0(w2[e], s2[e], torch.float32)
-        gate = (x[rows].float() @ up.T).bfloat16()
-        act = clamped_relu2(gate, 16.0, round_clamp=True)
+        a = x[rows]
+        gate = a.float() @ up.T
+        if tokens > 16:
+            # Bound WMMA error by half a product step. Only use its rounding
+            # for FP32 gates exactly halfway between adjacent BF16 values.
+            m, n = gate.shape
+            wmma = torch.empty_like(gate)
+            _dense_wmma_gate[(triton.cdiv(m, 16), n // 16)](
+                a, up.bfloat16(), wmma, m, n, a.shape[1], num_warps=1
+            )
+            torch.testing.assert_close(wmma, gate, rtol=0, atol=2**-16)
+            halfway = (gate.view(torch.int32) & 0xFFFF) == 0x8000
+            gate = torch.where(halfway, wmma, gate)
+        act = clamped_relu2(gate.bfloat16(), 16.0, round_clamp=True)
         ref[rows, slots] = act.float() @ down.T
     expected = (ref * weights[..., None]).sum(1).bfloat16()
     torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.001)
