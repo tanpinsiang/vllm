@@ -23,6 +23,12 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
 
+if current_platform.is_rocm():
+    from vllm.model_executor.kernels.linear.mxfp8.rdna import (
+        rdna_gemv,
+        use_rdna_bf16_logits,
+    )
+
 logger = init_logger(__name__)
 
 
@@ -168,10 +174,14 @@ class LogitsProcessor(PluggableLayer):
             # materializing an fp32 copy of the lm_head weight on every step,
             # unlike casting both operands. `torch.mm(out_dtype=...)` only
             # supports fp32 output for fp16/bf16 inputs, and is only
-            # implemented for CUDA, ROCm (via the non-Lt GEMM path) and XPU;
-            # other platforms fall back to the cast path below.
+            # implemented for CUDA, ROCm and XPU. Other platforms use the
+            # cast path below.
             flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-            logits = torch.mm(flat, lm_head.weight.t(), out_dtype=self.head_dtype)
+            weight = lm_head.weight
+            if current_platform.is_rocm() and use_rdna_bf16_logits(flat, weight):
+                logits = rdna_gemv(flat, weight)
+            else:
+                logits = torch.mm(flat, weight.t(), out_dtype=self.head_dtype)
             if embedding_bias is not None:
                 logits = logits + embedding_bias.to(self.head_dtype)
             return logits.reshape(*hidden_states.shape[:-1], -1)

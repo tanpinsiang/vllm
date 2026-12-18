@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""gfx1151 packed MXFP8 linear and BF16 output projection."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.kernels.linear import (
+    RdnaMxfp8LinearKernel,
+    init_mxfp8_linear_kernel,
+)
+from vllm.model_executor.kernels.linear.mxfp8.rdna import rdna_gemv
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    dequant_mxfp8_to_bf16,
+)
+
+pytestmark = pytest.mark.skipif(
+    not RdnaMxfp8LinearKernel.is_supported()[0], reason="requires gfx1151"
+)
+
+
+def _linear(weight, scales):
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(scales, requires_grad=False)
+    with set_current_vllm_config(VllmConfig()):
+        kernel = init_mxfp8_linear_kernel(weight_shape=weight.shape)
+    kernel.process_weights_after_loading(layer)
+    assert layer.weight.dtype == torch.float8_e4m3fn
+    return layer, kernel
+
+
+def test_rdna_mxfp8_decode_codes():
+    # Select a single column to isolate dequantization from reduction order.
+    exponents = [0, 1, 2, 3, 110, 127, 245, 254]
+    n, k = len(exponents) * 256, 3072
+    q = torch.zeros(n, k, device="cuda", dtype=torch.uint8)
+    q[:, 0] = torch.arange(n, device="cuda").to(torch.uint8)
+    s = torch.full((n, k // 32), 127, device="cuda", dtype=torch.uint8)
+    s[:, 0] = torch.tensor(exponents, device="cuda").repeat_interleave(256)
+    w = q.view(torch.float8_e4m3fn)
+    x = torch.zeros(1, k, device="cuda", dtype=torch.bfloat16)
+    x[0, 0] = 1
+    expected = dequant_mxfp8_to_bf16(w, s)[:, 0]
+    actual = rdna_gemv(x, w, s)[0]
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("k", [3072, 4096, 6144, 12288])
+def test_rdna_mxfp8_linear(k):
+    torch.manual_seed(42)
+    # Binary fractions with small integer numerators keep every possible
+    # partial sum exact in FP32. Require identical BF16 rounding, including bias.
+    n = 512
+    w = torch.randint(-15, 16, (n, k), device="cuda") / 8
+    w = w.to(torch.float8_e4m3fn)
+    s = torch.randint(124, 128, (n, k // 32), device="cuda", dtype=torch.uint8)
+    expanded = dequant_mxfp8_to_bf16(w, s)
+    layer, kernel = _linear(w, s)
+    x = (torch.randint(-8, 9, (17, k + 1), device="cuda") / 8).bfloat16()
+    bias = (torch.randint(-8, 9, (n,), device="cuda") / 8).bfloat16()
+    # Avoid device GEMM rounding in the reference at BF16 halfway points.
+    reference = F.linear(x[:, :k].double(), expanded.double())
+    for m in (0, 1, 2, 3, 4, 5, 8, 16, 17):
+        a = x[None, :m, :k]
+        b = bias if m % 2 else None
+        actual = kernel.apply_weights(layer, a, b)
+        if 0 < m <= 16:
+            y = reference[None, :m]
+            expected = (y if b is None else y + b).bfloat16()
+        else:
+            expected = F.linear(a, expanded, b)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("k", [3072, 4096])
+def test_rdna_mxfp8_four_rows(k):
+    # Exercise the single-wave tiles with general BF16 inputs. Permit only
+    # FP32 reduction noise *before* the final BF16 rounding.
+    torch.manual_seed(42)
+    n = 3072
+    x = torch.randn(4, k, device="cuda", dtype=torch.bfloat16)
+    q = torch.randint(256, (n, k), device="cuda", dtype=torch.uint8)
+    q.masked_fill_((q & 127) == 127, 0)
+    w = q.view(torch.float8_e4m3fn)
+    s = torch.randint(110, 118, (n, k // 32), device="cuda", dtype=torch.uint8)
+    ref = F.linear(x.double(), dequant_mxfp8_to_bf16(w, s).double())
+    actual = rdna_gemv(x, w, s)
+    lower, upper = (ref - 4e-6).bfloat16(), (ref + 4e-6).bfloat16()
+    torch.testing.assert_close(actual, actual.clamp(lower, upper), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("m", [1, 2, 3, 4])
+def test_rdna_bf16_logits(m):
+    torch.manual_seed(42)
+    x = torch.randn(m, 3072, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(2048, 3072, device="cuda", dtype=torch.bfloat16)
+    expected = F.linear(x.double(), w.double()).float()
+    actual = rdna_gemv(x, w)
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-6)

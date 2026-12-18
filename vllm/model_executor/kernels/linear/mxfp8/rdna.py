@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""gfx1151 decode projections with BF16 inputs and FP32 accumulation."""
+
+import torch
+
+import vllm.envs as envs
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    MXFP8_BLOCK_SIZE,
+    MXFP8_VALUE_DTYPE,
+)
+from vllm.model_executor.utils import replace_parameter
+from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
+
+from .emulation import EmulationMxfp8LinearKernel
+from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
+
+_BLOCK_K = 1024
+_ON_GFX1151 = False
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx1151
+
+    _ON_GFX1151 = on_gfx1151()
+
+
+@triton.jit
+def _expand_mxfp8(q, s, BLOCK_K: tl.constexpr):
+    # Align E4M3's mantissa and sign in half. Correcting the exponent bias
+    # after widening also handles E4M3 subnormals.
+    b = q.to(tl.uint16)
+    bits = ((b & 127) << 7) | ((b & 128) << 8)
+    f = bits.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32) * 256.0
+    f = tl.where((b & 127) == 127, float("nan"), f)
+    # E8M0 zero denotes 2**-127, a subnormal in FP32.
+    scale = tl.where(s == 0, 0x00400000, s.to(tl.int32) << 23)
+    w = tl.reshape(f, (BLOCK_K // 32, 32)) * scale.to(tl.float32, bitcast=True)[:, None]
+    return tl.reshape(w, (BLOCK_K,)).to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def _gemv_kernel(
+    X,
+    W,
+    S,
+    Bias,
+    Out,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    WIDTH: tl.constexpr,
+):
+    n = tl.program_id(0)
+    if N * K >= 2**31:
+        n = n.to(tl.int64)
+    acc = ()
+    for _ in tl.static_range(M):
+        acc += (tl.full((BLOCK_K // WIDTH,), 0.0, tl.float32),)
+
+    for t in range(K // BLOCK_K):
+        start = t * BLOCK_K
+        if K % 2048 == 0 and (M <= 4 or K == 4096):
+            # Stagger 2 KiB-aligned rows across memory channels.
+            start = ((t + n) % (K // BLOCK_K)) * BLOCK_K
+        k = start + tl.arange(0, BLOCK_K)
+        w = tl.load(W + n * K + k)
+        if S is not None:
+            s = tl.load(S + n * (K // 32) + start // 32 + tl.arange(0, BLOCK_K // 32))
+            weight = _expand_mxfp8(w, s, BLOCK_K)
+        else:
+            weight = w.to(tl.float32)
+
+        next_acc = ()
+        for i in tl.static_range(M):
+            x = tl.load(X + i * K + k).to(tl.float32)
+            prod = tl.reshape(x * weight, (BLOCK_K // WIDTH, WIDTH))
+            next_acc += (acc[i] + tl.sum(prod, 1),)
+        acc = next_acc
+
+    for i in tl.static_range(M):
+        y = tl.sum(acc[i], 0)
+        if Bias is not None:
+            y += tl.load(Bias + n).to(tl.float32)
+        tl.store(Out + i * N + n, y)
+
+
+def use_rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    return (
+        _ON_GFX1151
+        and not envs.VLLM_BATCH_INVARIANT
+        and 0 < x.shape[0] <= 4
+        and x.shape[1] == weight.shape[1] == 3072
+        and x.dtype == weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+    )
+
+
+def rdna_gemv(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scales: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Packed MXFP8 linear or unscaled BF16 projection to FP32 logits."""
+    n, k = weight.shape
+    m = x.numel() // k
+    block_k = _BLOCK_K
+    if scales is None:
+        dtype, warps, width = torch.float32, 4, 8
+    else:
+        weight = weight.view(torch.uint8)
+        dtype, warps, width = torch.bfloat16, 2, 16
+        # One wave avoids a cross-wave reduction on the large four-row tiles.
+        if m == 4 and n >= 3072 and k in (3072, 4096):
+            warps = 1
+            width = 8 if k == 3072 else 16
+        elif m > 4:
+            # Fit all rows in one wave without spilling the accumulators.
+            block_k = 512 if m <= 8 else 256
+            warps, width = 1, 8
+    out = torch.empty((*x.shape[:-1], n), dtype=dtype, device=x.device)
+    _gemv_kernel[(n,)](
+        x.contiguous(),
+        weight,
+        scales,
+        bias,
+        out,
+        m,
+        n,
+        k,
+        block_k,
+        width,
+        num_warps=warps,
+    )
+    return out
+
+
+class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
+    """Keep E4M3 weights packed for decode. Expand on demand for prefill."""
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if _ON_GFX1151 and not envs.VLLM_BATCH_INVARIANT:
+            return True, None
+        return False, "requires gfx1151 without batch invariance"
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return False
+
+    @classmethod
+    def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+        n, k = c.weight_shape
+        if c.bmm_batch_size is not None or not n or not k or k % _BLOCK_K:
+            return False, "requires a linear with K divisible by 1024"
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        n, k = layer.weight.shape
+        scales = layer.weight_scale.data[:n, : k // MXFP8_BLOCK_SIZE]
+        replace_parameter(layer, "weight", layer.weight.data.contiguous())
+        replace_parameter(layer, "weight_scale", scales.contiguous())
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        n, k = layer.weight.shape
+        if (
+            x.dtype == torch.bfloat16
+            and x.shape[-1] == k
+            and 0 < x.numel() <= 16 * k
+            and layer.weight.dtype == MXFP8_VALUE_DTYPE
+            and (bias is None or (bias.shape == (n,) and bias.is_contiguous()))
+        ):
+            return rdna_gemv(x, layer.weight, layer.weight_scale, bias)
+        return super().apply_weights(layer, x, bias)
