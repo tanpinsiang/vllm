@@ -365,8 +365,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         if (
             rdna_decode.USE_FUSED_DECODE
             and out is not None
-            and 0 < mixed_qkv.shape[0] <= 16
-            and slots.shape == (mixed_qkv.shape[0], 1)
+            and 0 < mixed_qkv.shape[0] <= rdna_decode.MAX_DECODE_TOKENS
+            and (
+                (accepted is None and slots.shape == (mixed_qkv.shape[0], 1))
+                or (accepted is not None and rdna_decode.GFX950)
+            )
             and self.local_k_heads == self.local_v_heads
             and (self.head_k_dim, self.head_v_dim, self.num_householder) == (128, 64, 3)
             and self.decay_lower_bound is None
@@ -377,15 +380,18 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 self.A_log,
                 self.dt_bias,
                 self.kv_cache[1],
-                slots[:, 0],
+                slots,
                 out,
+                starts,
+                accepted,
             )
             return out
         q, k, v = self._split_qkv(mixed_qkv)
         g, beta = self._gates(gate_logits)
-        return gated_delta_net_decode(
+        result = gated_delta_net_decode(
             q, k, v, g, beta, self.kv_cache[1], slots, starts, accepted
         )
+        return result if out is None else out.copy_(result)
 
     def _forward_non_spec(
         self,
@@ -398,11 +404,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         starts = metadata.non_spec_query_start_loc
         assert slots is not None and starts is not None
         if not metadata.num_prefills:
-            result = self._decode(
-                mixed_qkv, gate_logits, slots[:, None], starts, out=output
-            )
-            if result is not output:
-                output.copy_(result)
+            self._decode(mixed_qkv, gate_logits, slots[:, None], starts, out=output)
             return
 
         prefill_slots = metadata.prefill_state_indices
@@ -487,7 +489,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         assert slots is not None and starts is not None and accepted is not None
         if not has_non_spec:
             # Keep full padded shapes for graph replay; offsets bound real work.
-            output.copy_(self._decode(mixed_qkv, gate_logits, slots, starts, accepted))
+            self._decode(mixed_qkv, gate_logits, slots, starts, accepted, out=output)
             return
 
         spec_rows = metadata.spec_token_indx

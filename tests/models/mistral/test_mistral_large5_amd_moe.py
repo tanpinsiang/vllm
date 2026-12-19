@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-from vllm.models.mistral.mistral_large5.amd import mlp
+from vllm.models.mistral.mistral_large5.amd import mlp, rdna_decode
 from vllm.models.mistral.mistral_large5.amd.mlp import clamped_relu2
 from vllm.models.mistral.mistral_large5.amd.moe import sigmoid_bias_routing
 from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts import (
@@ -157,7 +157,7 @@ def test_packed_loader_keeps_e8m0_codes_and_rejects_short_scale():
 
 
 @pytest.mark.parametrize("tp", [2, 4])
-@pytest.mark.parametrize("tokens", [3, 73])
+@pytest.mark.parametrize("tokens", [3, 73, 129])
 def test_native_mxfp4_gfx950_matches_tp_sharded_reference(tp, tokens):
     if not MistralMxfp4TritonExperts._supports_current_device():
         pytest.skip("native MXFP4 experts require ROCm gfx950")
@@ -317,18 +317,24 @@ def test_rdna_routed_activation_rounds_before_square(rdna, tokens):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("tokens", [1, 4, 16])
-def test_rdna_expert_sum_matches_torch(rdna, tokens):
-    from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import _sum_top10
+@pytest.mark.skipif(
+    not rdna_decode.USE_FUSED_DECODE, reason="requires fused ROCm decode"
+)
+@pytest.mark.parametrize("tokens", [1, 4, 16, 128])
+def test_expert_sum_matches_torch(tokens):
+    from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import reduce_experts
 
     torch.manual_seed(123)
     down = torch.randn(tokens, 10, 768, device="cuda")
     out = torch.empty(tokens, 768, device="cuda", dtype=torch.bfloat16)
-    _sum_top10[(24, tokens)](down, out, 768, 32, num_warps=1)
+    reduce_experts(down, torch.empty_like(out), 10, out, fuse=True)
     torch.testing.assert_close(out, down.sum(1).bfloat16(), rtol=0, atol=0)
 
 
-def test_rdna_nano_router(rdna):
+@pytest.mark.skipif(
+    not rdna_decode.USE_FUSED_DECODE, reason="requires fused ROCm decode"
+)
+def test_nano_router():
     from vllm.model_executor.layers.fused_moe.router.gate_linear import (
         fp32_router_gemm_dispatch_impl,
     )

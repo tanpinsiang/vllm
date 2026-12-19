@@ -52,7 +52,12 @@ from vllm.model_executor.model_loader.reload.layerwise import (
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.models.mistral.mistral_large5.amd import is_rdna
 from vllm.models.mistral.mistral_large5.amd.mlp import clamped_relu2
-from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import rdna_mxfp4_experts
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import MAX_DECODE_TOKENS
+from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import (
+    _activate,
+    rdna_mxfp4_experts,
+    reduce_experts,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -72,6 +77,7 @@ def _expert_gemm(
     ROUTE_IDS,
     ROUTE_WEIGHTS,
     NUM_ROUTES,
+    CLAMP,
     STRIDE_ASM,
     STRIDE_ASK,
     N: tl.constexpr,
@@ -83,11 +89,16 @@ def _expert_gemm(
     BK: tl.constexpr,
 ):
     pm, pn = tl.program_id(0), tl.program_id(1)
-    if pm * BM >= tl.load(NUM_PADDED):
-        return
-    r = tl.load(SORTED_IDS + pm * BM + tl.arange(0, BM)).to(tl.int64)
+    if SORTED_IDS is None:
+        # At low occupancy almost every route needs its own expert tile.
+        r = tl.where(tl.arange(0, BM) == 0, pm, NUM_ROUTES).to(tl.int64)
+        e = tl.maximum(tl.load(ROUTE_IDS + pm), 0).to(tl.int64)
+    else:
+        if pm * BM >= tl.load(NUM_PADDED):
+            return
+        r = tl.load(SORTED_IDS + pm * BM + tl.arange(0, BM)).to(tl.int64)
+        e = tl.load(EXPERT_IDS + pm).to(tl.int64)
     live = r < NUM_ROUTES
-    e = tl.load(EXPERT_IDS + pm).to(tl.int64)
     n = pn * BN + tl.arange(0, BN)
     ak = tl.arange(0, BK)
     wk = tl.arange(0, BK // 2)
@@ -125,6 +136,8 @@ def _expert_gemm(
         p = tl.load(ROUTE_WEIGHTS + r, live, other=0.0)
         route = tl.load(ROUTE_IDS + r, live, other=-1)
         acc = tl.where(route[:, None] >= 0, acc * p[:, None], 0.0)
+    elif CLAMP is not None:
+        acc = _activate(acc, CLAMP)
     tl.store(OUT + r[:, None] * N + n[None, :], acc, live[:, None] & (n[None, :] < N))
 
 
@@ -209,17 +222,22 @@ def fused_mxfp4_experts(
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
     block_m = 16 if tokens <= 64 else 32
-    # The aligner expects valid expert IDs. Send masked routes to expert zero,
-    # but emit an explicit zero for them in GEMM2, even if its accumulator is NaN.
-    sorted_ids, expert_ids, num_padded = moe_align_block_size(
-        topk_ids.clamp_min(0), block_m, num_experts, pad_sorted_ids=True
-    )
+    decode = tokens <= MAX_DECODE_TOKENS and x.dtype == torch.bfloat16
+    if decode and routes <= 40:
+        sorted_ids = expert_ids = num_padded = None
+        blocks = routes
+    else:
+        # Map masked routes to expert zero and emit explicit zeros in GEMM2.
+        sorted_ids, expert_ids, num_padded = moe_align_block_size(
+            topk_ids.clamp_min(0), block_m, num_experts, pad_sorted_ids=True
+        )
+        blocks = expert_ids.numel()
 
     def gemm(a, w, scale, n, k, a_div, apply_weights, out_dtype):
         q, a_scale = mxfp8_e4m3_quantize(a.contiguous())
         out = torch.empty((routes, n), dtype=out_dtype, device=a.device)
         block_n, block_k = 64, 128
-        _expert_gemm[(expert_ids.numel(), triton.cdiv(n, block_n))](
+        _expert_gemm[(blocks, triton.cdiv(n, block_n))](
             q.view(torch.uint8),
             a_scale.view(torch.uint8),
             w,
@@ -231,6 +249,7 @@ def fused_mxfp4_experts(
             topk_ids,
             topk_weights,
             routes,
+            clamp_scale if decode and not apply_weights else None,
             *a_scale.stride(),
             n,
             k,
@@ -243,11 +262,11 @@ def fused_mxfp4_experts(
         )
         return out
 
-    gate = gemm(x, w1, s1, intermediate, hidden, topk, False, x.dtype)
-    act = clamped_relu2(gate, clamp_scale, round_clamp=True)
+    act = gemm(x, w1, s1, intermediate, hidden, topk, False, x.dtype)
+    if not decode:
+        act = clamped_relu2(act, clamp_scale, round_clamp=True)
     down = gemm(act, w2, s2, hidden, intermediate, 1, True, torch.float32)
-    result = down.view(tokens, topk, hidden).sum(dim=1).to(x.dtype)
-    return result if output is None else output.copy_(result)
+    return reduce_experts(down, x, topk, output, decode)
 
 
 class MistralMxfp4TritonExperts(TritonExperts):

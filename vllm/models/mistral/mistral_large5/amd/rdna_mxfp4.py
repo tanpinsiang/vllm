@@ -269,6 +269,21 @@ def _sum_top10(Down, Out, H: tl.constexpr, BLOCK: tl.constexpr):
     tl.store(Out + t * H + col, acc)
 
 
+def reduce_experts(down, x, topk, output, fuse):
+    tokens, hidden = x.shape
+    if fuse and topk == 10 and hidden == 768:
+        if output is None:
+            output = x.new_empty(x.shape)
+        if output.is_contiguous() and output.dtype == x.dtype:
+            block = 32 if GFX1151 else 64
+            _sum_top10[(hidden // block, tokens)](
+                down, output, hidden, block, num_warps=1
+            )
+            return output
+    result = down.view(tokens, topk, hidden).sum(dim=1).to(x.dtype)
+    return result if output is None else output.copy_(result)
+
+
 def rdna_mxfp4_experts(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -337,11 +352,4 @@ def rdna_mxfp4_experts(
 
     act = matmul(x.contiguous(), w1, s1, False)
     down = matmul(act, w2, s2, True)
-    if GFX1151 and decode and topk == 10 and hidden == 768:
-        if output is None:
-            output = x.new_empty(x.shape)
-        if output.is_contiguous() and output.dtype == x.dtype:
-            _sum_top10[(hidden // 32, tokens)](down, output, hidden, 32, num_warps=1)
-            return output
-    result = down.view(tokens, topk, hidden).sum(dim=1).to(x.dtype)
-    return result if output is None else output.copy_(result)
+    return reduce_experts(down, x, topk, output, GFX1151 and decode)

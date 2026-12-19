@@ -174,32 +174,45 @@ def test_decode_updates_padded_pool(
 
 
 @pytest.mark.skipif(
-    not gdp.rdna_decode.USE_FUSED_DECODE, reason="requires gfx1151 or gfx120x"
+    not gdp.rdna_decode.USE_FUSED_DECODE, reason="requires fused ROCm decode"
 )
-def test_rdna_decode_step():
+@pytest.mark.parametrize("spec", [False, True] if gdp.rdna_decode.GFX950 else [False])
+def test_fused_decode_step(spec):
     torch.manual_seed(123)
-    h = 24
+    h = 12 if spec else 24
+    tokens = 8 if spec else 3
     columns = [h * 128, h * 384, h * 192]
-    qkv = torch.randn(3, sum(columns), device="cuda", dtype=torch.bfloat16)
+    qkv = torch.randn(tokens, sum(columns), device="cuda", dtype=torch.bfloat16)
     q, k, v = qkv.split(columns, dim=-1)
-    gates = torch.randn(3, 4 * h, device="cuda", dtype=torch.bfloat16)
+    gates = torch.randn(tokens, 4 * h, device="cuda", dtype=torch.bfloat16)
     a_log, bias = torch.randn(2, h, device="cuda")
-    state = 0.05 * torch.randn(6, h, 64, 128, device="cuda")
-    slots = torch.tensor([2, 1, 0], device="cuda", dtype=torch.int32)
-    starts = torch.tensor([0, 1, 2, 2], device="cuda", dtype=torch.int32)
+    state = 0.05 * torch.randn(18, h, 64, 128, device="cuda")
+    if spec:
+        slots = [[4, 1, 6, 2], [3, 7, 8, 5], [0, 0, 0, 0]]
+        starts = [0, 4, 6, 6]
+        accepted = torch.tensor([3, 2, 1], device="cuda", dtype=torch.int32)
+    else:
+        slots = [[2], [1], [0]]
+        starts = [0, 1, 2, 2]
+        accepted = None
+    slots = torch.tensor(slots, device="cuda", dtype=torch.int32)
+    starts = torch.tensor(starts, device="cuda", dtype=torch.int32)
     ref_state = state.clone()
     ref = gdp.gated_delta_net_decode(
-        q.view(3, h, 128),
-        k.view(3, h, 3, 128),
-        v.view(3, h, 3, 64),
+        q.view(tokens, h, 128),
+        k.view(tokens, h, 3, 128),
+        v.view(tokens, h, 3, 64),
         gdp.compute_log_decay(a_log, gates[:, :h], bias, None),
-        gates[:, h:].float().sigmoid().view(3, h, 3),
+        gates[:, h:].float().sigmoid().view(tokens, h, 3),
         ref_state[::2],
-        slots[:, None],
+        slots,
         starts,
+        accepted,
     )
     out = torch.empty_like(ref)
-    gdp.rdna_decode.gdp_step(qkv, gates, a_log, bias, state[::2], slots, out)
+    gdp.rdna_decode.gdp_step(
+        qkv, gates, a_log, bias, state[::2], slots, out, starts, accepted
+    )
     torch.testing.assert_close(state, ref_state, rtol=1e-6, atol=3e-7)
     torch.testing.assert_close(out, ref, rtol=0, atol=4e-6)
     assert out[-1].count_nonzero() == 0
