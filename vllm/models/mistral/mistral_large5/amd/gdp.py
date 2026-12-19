@@ -130,6 +130,15 @@ def _flydsl_pack_qkv():
 
 
 @functools.cache
+def _gfx1201_flydsl_chunk():
+    try:
+        from .gfx1201_gdp import gdp_prefill_flydsl
+    except ImportError:
+        return None
+    return gdp_prefill_flydsl
+
+
+@functools.cache
 def _flydsl_chunk():
     try:
         from .rdna_gdp_chunk import gdp_prefill_flydsl
@@ -183,6 +192,15 @@ def gated_delta_net_prefill(
     tokens, heads, updates, value_dim = v.shape
     if not tokens:
         return q.new_empty(0, heads, value_dim), initial_state.float()
+    if (
+        rdna_decode.GFX1201
+        and heads == 12
+        and cu_seqlens.ndim == 1
+        and _can_chunk(q, k, v, g, beta, initial_state, cu_seqlens)
+    ):
+        chunk = _gfx1201_flydsl_chunk()
+        if chunk is not None:
+            return chunk(q, k, v, g, beta, initial_state, cu_seqlens)
     if rdna_decode.GFX1151 and _can_chunk(q, k, v, g, beta, initial_state, cu_seqlens):
         chunk = _flydsl_chunk()
         if chunk is not None:
