@@ -321,6 +321,15 @@ def reduce_experts(down, x, topk, output, fuse):
     return result if output is None else output.copy_(result)
 
 
+@functools.cache
+def _gfx1201_prefill():
+    try:
+        from . import gfx1201_experts
+    except ImportError:
+        return None
+    return gfx1201_experts
+
+
 def rdna_mxfp4_experts(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -358,6 +367,7 @@ def rdna_mxfp4_experts(
             topk_ids, groups, routes, triton.next_power_of_2(routes), num_warps=1
         )
     decode = tokens <= 16 or groups is not None
+    prefill = None
     if not decode:
         bm, bn, bk = 16, 64, 64
         if GFX1151:
@@ -369,6 +379,20 @@ def rdna_mxfp4_experts(
             bm, bn, bk = 64, 128, 64
         elif nano:
             bn, bk = (16 if tokens <= 512 else 64), 128
+        if (
+            nano
+            and width == 2048
+            and tokens >= 64
+            and w1.shape == (512, 2048, 384)
+            and s1.shape == (512, 2048, 24)
+            and w2.shape == (512, 768, 1024)
+            and s2.shape == (512, 768, 64)
+            and x.dtype == torch.bfloat16
+            and clamp_scale > 0
+        ):
+            prefill = _gfx1201_prefill()
+            if prefill is not None:
+                bm = 64
         sorted_ids, expert_ids, num_padded = moe_align_block_size(
             topk_ids.clamp_min(0), bm, w1.shape[0], pad_sorted_ids=True
         )
@@ -390,6 +414,20 @@ def rdna_mxfp4_experts(
                 down,
                 groups=groups,
             )
+            return out
+        if prefill is not None and prefill.flydsl_prefill_matmul(
+            a,
+            w,
+            scales,
+            out,
+            topk_ids,
+            topk_weights,
+            sorted_ids,
+            expert_ids,
+            num_padded,
+            clamp_scale,
+            down,
+        ):
             return out
         n_tiles = triton.cdiv(n, bn)
         n_first = (GFX1151 or nano) and blocks <= 65535
@@ -421,4 +459,11 @@ def rdna_mxfp4_experts(
 
     act = matmul(x.contiguous(), w1, s1, False)
     down = matmul(act, w2, s2, True)
+    if prefill is not None:
+        if output is None:
+            output = torch.empty_like(x)
+        if output.shape == x.shape and prefill.flydsl_sum_top10(
+            down, tokens, hidden, output
+        ):
+            return output
     return reduce_experts(down, x, topk, output, (GFX1151 or GFX1201) and decode)

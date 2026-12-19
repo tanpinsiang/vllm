@@ -455,3 +455,39 @@ def test_nano_router():
     expected = selected / selected.sum(-1, keepdim=True) * 2.5
     torch.testing.assert_close(ids, ref.int().masked_fill(pad[:, None], -1))
     torch.testing.assert_close(weights, expected.masked_fill(pad[:, None], 0))
+
+
+def test_gfx1201_expert_prefill(nano_experts, monkeypatch):
+    from vllm.models.mistral.mistral_large5.amd import rdna_mxfp4 as ops
+
+    if not ops.GFX1201 or nano_experts[0].shape[1] != 2048:
+        pytest.skip("requires gfx1201 TP2")
+    pytest.importorskip("flydsl")
+    torch.manual_seed(44)
+    impl = ops._gfx1201_prefill()
+    assert impl is not None
+    called = []
+    mm = impl.flydsl_prefill_matmul
+
+    def record(*args):
+        ok = mm(*args)
+        called.append(ok)
+        return ok
+
+    monkeypatch.setattr(impl, "flydsl_prefill_matmul", record)
+    x = (torch.randint(-32, 33, (4096, 768), device="cuda") / 64).bfloat16()
+    ids = torch.randint(0, 512, (4096, 10), device="cuda", dtype=torch.int32)
+    ids[0, -1] = -1
+    weights = torch.rand(4096, 10, device="cuda").softmax(-1)
+
+    def run(m):
+        return ops.rdna_mxfp4_experts(x[:m], *nano_experts, ids[:m], weights[:m], 16.0)
+
+    run(48)
+    assert called == []
+    small = run(64)
+    actual = run(4096)
+    assert called == [True, True] * 2
+    monkeypatch.setattr(ops, "_gfx1201_prefill", lambda: None)
+    assert torch.equal(small, run(64))
+    assert torch.equal(actual, run(4096))
