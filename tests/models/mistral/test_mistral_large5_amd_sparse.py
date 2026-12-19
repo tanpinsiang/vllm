@@ -51,6 +51,44 @@ def _fp8_reference(x: torch.Tensor, floor: float) -> tuple[torch.Tensor, torch.T
     return fp8, scale
 
 
+@pytest.mark.parametrize("prefill", [False, True])
+def test_rdna_stable_indexer_ties_and_replay(prefill: bool):
+    from vllm.platforms.rocm import on_gfx1201
+
+    if not on_gfx1201():
+        pytest.skip("requires gfx1201")
+    pytest.importorskip("flydsl")
+    k = 2048
+    ops = rocm_aiter_mla_sparse._indexer_topk_ops(True, k, 1)
+    scores = torch.zeros((3, 4112), device="cuda")
+    result = torch.empty((3, k + 4), device="cuda", dtype=torch.int32)
+    start = 7 if prefill else 0
+    starts = torch.full((3,), start, device="cuda", dtype=torch.int32)
+    lengths = torch.tensor([k - 1, k, k + 1], device="cuda", dtype=torch.int32)
+    ends = starts + lengths
+    args = (result[:, :k], 3, *scores.stride(), k)
+
+    def select():
+        if prefill:
+            ops.top_k_per_row_prefill(scores, starts, ends, *args)
+        else:
+            ops.top_k_per_row_decode(scores, 3, ends[-1:], *args)
+
+    select()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        select()
+    expected = torch.arange(k, device="cuda", dtype=torch.int32).repeat(3, 1)
+    expected[0, -1] = -1
+    for value in (0, 1, 0):
+        scores[2, start + k] = value
+        expected[2, -1] = k - 1 + value
+        result.fill_(-2)
+        graph.replay()
+        assert torch.equal(result[:, :k], expected)
+        assert (result[:, k:] == -2).all()
+
+
 def test_fp8_indexer_decode_uses_wide_logits_offsets(monkeypatch):
     from vllm.platforms.rocm import on_gfx1151
 
@@ -838,4 +876,3 @@ def test_gfx1201_prefill_wide_cache():
     ref = run(compact, idx)
     for a, b in zip(actual, ref):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
-
