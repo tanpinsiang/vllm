@@ -242,6 +242,7 @@ def merge_16x16_to_64x64_inverse_kernel(
     USE_TMA: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    INTERLEAVE: tl.constexpr = False,
 ):
     i_t, i_bh = chunk_channel_ids(0)
     i_b, i_h = i_bh // H, i_bh % H
@@ -294,22 +295,47 @@ def merge_16x16_to_64x64_inverse_kernel(
     b_Ai_33 = -tl.where(m_A, b_Ai_33, 0)
     b_Ai_44 = -tl.where(m_A, b_Ai_44, 0)
 
-    for i in range(2, min(16, T - i_t * BT)):
-        b_a_11 = -tl.load(A + (i_t * BT + i).to(tl.int64) * H * BT + o_i)
-        b_a_11 += tl.sum(b_a_11[:, None] * b_Ai_11, 0)
-        b_Ai_11 = tl.where((o_i == i)[:, None], b_a_11, b_Ai_11)
-    for i in range(16 + 2, min(32, T - i_t * BT)):
-        b_a_22 = -tl.load(A + (i_t * BT + i).to(tl.int64) * H * BT + o_i + 16)
-        b_a_22 += tl.sum(b_a_22[:, None] * b_Ai_22, 0)
-        b_Ai_22 = tl.where((o_i == i - 16)[:, None], b_a_22, b_Ai_22)
-    for i in range(32 + 2, min(48, T - i_t * BT)):
-        b_a_33 = -tl.load(A + (i_t * BT + i).to(tl.int64) * H * BT + o_i + 32)
-        b_a_33 += tl.sum(b_a_33[:, None] * b_Ai_33, 0)
-        b_Ai_33 = tl.where((o_i == i - 32)[:, None], b_a_33, b_Ai_33)
-    for i in range(48 + 2, min(64, T - i_t * BT)):
-        b_a_44 = -tl.load(A + (i_t * BT + i).to(tl.int64) * H * BT + o_i + 48)
-        b_a_44 += tl.sum(b_a_44[:, None] * b_Ai_44, 0)
-        b_Ai_44 = tl.where((o_i == i - 48)[:, None], b_a_44, b_Ai_44)
+    if INTERLEAVE:
+        # Forward substitution in the four diagonal blocks. The blocks are
+        # independent, so their row steps are interleaved (and unrolled) to
+        # overlap the four dependency chains; each block's arithmetic is
+        # unchanged. Rows at or past the sequence end are skipped as before.
+        n_rows = T - i_t * BT
+        p_r = A + (i_t * BT).to(tl.int64) * H * BT + o_i
+        for i in tl.static_range(2, 16):
+            m_1 = i < n_rows
+            m_2 = 16 + i < n_rows
+            m_3 = 32 + i < n_rows
+            m_4 = 48 + i < n_rows
+            b_a_11 = -tl.load(p_r + i * H * BT, mask=m_1, other=0.0)
+            b_a_22 = -tl.load(p_r + (16 + i) * H * BT + 16, mask=m_2, other=0.0)
+            b_a_33 = -tl.load(p_r + (32 + i) * H * BT + 32, mask=m_3, other=0.0)
+            b_a_44 = -tl.load(p_r + (48 + i) * H * BT + 48, mask=m_4, other=0.0)
+            b_a_11 += tl.sum(b_a_11[:, None] * b_Ai_11, 0)
+            b_a_22 += tl.sum(b_a_22[:, None] * b_Ai_22, 0)
+            b_a_33 += tl.sum(b_a_33[:, None] * b_Ai_33, 0)
+            b_a_44 += tl.sum(b_a_44[:, None] * b_Ai_44, 0)
+            b_Ai_11 = tl.where(((o_i == i) & m_1)[:, None], b_a_11, b_Ai_11)
+            b_Ai_22 = tl.where(((o_i == i) & m_2)[:, None], b_a_22, b_Ai_22)
+            b_Ai_33 = tl.where(((o_i == i) & m_3)[:, None], b_a_33, b_Ai_33)
+            b_Ai_44 = tl.where(((o_i == i) & m_4)[:, None], b_a_44, b_Ai_44)
+    else:
+        for i in range(2, min(16, T - i_t * BT)):
+            b_a_11 = -tl.load(A + (i_t * BT + i).to(tl.int64) * H * BT + o_i)
+            b_a_11 += tl.sum(b_a_11[:, None] * b_Ai_11, 0)
+            b_Ai_11 = tl.where((o_i == i)[:, None], b_a_11, b_Ai_11)
+        for i in range(16 + 2, min(32, T - i_t * BT)):
+            b_a_22 = -tl.load(A + (i_t * BT + i).to(tl.int64) * H * BT + o_i + 16)
+            b_a_22 += tl.sum(b_a_22[:, None] * b_Ai_22, 0)
+            b_Ai_22 = tl.where((o_i == i - 16)[:, None], b_a_22, b_Ai_22)
+        for i in range(32 + 2, min(48, T - i_t * BT)):
+            b_a_33 = -tl.load(A + (i_t * BT + i).to(tl.int64) * H * BT + o_i + 32)
+            b_a_33 += tl.sum(b_a_33[:, None] * b_Ai_33, 0)
+            b_Ai_33 = tl.where((o_i == i - 32)[:, None], b_a_33, b_Ai_33)
+        for i in range(48 + 2, min(64, T - i_t * BT)):
+            b_a_44 = -tl.load(A + (i_t * BT + i).to(tl.int64) * H * BT + o_i + 48)
+            b_a_44 += tl.sum(b_a_44[:, None] * b_Ai_44, 0)
+            b_Ai_44 = tl.where((o_i == i - 48)[:, None], b_a_44, b_Ai_44)
     b_Ai_11 += m_I
     b_Ai_22 += m_I
     b_Ai_33 += m_I
@@ -472,6 +498,7 @@ def solve_tril(
     cu_seqlens: torch.Tensor | None = None,
     chunk_indices: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.float,
+    interleave: bool = False,
 ) -> torch.Tensor:
     """
     Compute the inverse of the matrix I + A
@@ -517,5 +544,6 @@ def solve_tril(
         BT=BT,
         USE_TMA=is_tma_supported,
         DOT_PRECISION=FLA_TRIL_PRECISION,
+        **({"INTERLEAVE": True} if interleave and BT == 64 else {}),
     )
     return Ai

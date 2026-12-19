@@ -8,11 +8,14 @@
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 # ruff: noqa: E501
 
+from typing import Any
+
 import torch
 
 from vllm import envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.platform_utils import num_compute_units
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, exp2
@@ -23,11 +26,30 @@ NUM_WARPS = [2, 4, 8, 16]
 # gfx1250 needs num_stages=1 on top of that: any deeper pipeline corrupts the
 # recurrent state and accuracy drops to zero. Root cause not established.
 if torch.version.hip:
-    from vllm.platforms.rocm import on_gfx1250
+    from vllm.platforms.rocm import on_gfx950, on_gfx1250
 
     _CHUNK_DELTA_H_NUM_STAGES = [1] if on_gfx1250() else [2, 3]
+    _ON_GFX950 = on_gfx950()
 else:
     _CHUNK_DELTA_H_NUM_STAGES = [2, 3, 4]
+    _ON_GFX950 = False
+
+# gfx950, K=128/V=64 (Mistral GDP): the recurrence is latency bound (one
+# program per sequence, head and V block walks every chunk serially), so a
+# narrow V block that spreads the state over more CUs wins while the grid fits
+# the GPU; with many sequences the full V block wins. The autotuner keys only
+# on (H, K, V, BT) and keeps whatever it picked at its first call (e.g. BV=64
+# with 2 stages, ~1.8x slower on 8K-token prompts), so pick per launch. The
+# config does not change the arithmetic (bit-exact).
+_FWD_H_GFX950_PICKS = ((16, 4), (32, 2))  # (BV, num_warps) by preference
+
+
+def _fwd_h_gfx950_config(V: int, num_seq_heads: int, device: int) -> dict:
+    budget = num_compute_units(device) * 5 // 4
+    for bv, nw in _FWD_H_GFX950_PICKS:
+        if triton.cdiv(V, bv) * num_seq_heads <= budget:
+            return {"BV": bv, "num_warps": nw, "num_stages": 3}
+    return {"BV": 64, "num_warps": 4, "num_stages": 3}
 
 
 def _prune_configs(configs, named_args, **kwargs):
@@ -68,7 +90,11 @@ def _prune_configs(configs, named_args, **kwargs):
 )
 @triton.jit(
     do_not_specialize=["T"],
-    do_not_specialize_on_alignment=["cu_seqlens", "chunk_offsets", "checkpoint_offsets"],
+    do_not_specialize_on_alignment=[
+        "cu_seqlens",
+        "chunk_offsets",
+        "checkpoint_offsets",
+    ],
 )
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
@@ -99,8 +125,18 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     IS_VARLEN: tl.constexpr,
     STORE_CHECKPOINT: tl.constexpr,
     USE_EXP2: tl.constexpr,
+    XCD_REMAP: tl.constexpr = False,
+    PREFETCH_UG: tl.constexpr = False,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    if XCD_REMAP:
+        # Workgroups are dealt round-robin over the 8 XCDs by linear id. Put
+        # the V blocks of one (sequence, head) on the same XCD so they share
+        # its L2 for the w/k tiles they all read. Needs N * H % 8 == 0.
+        NV = tl.num_programs(0)
+        lin = i_v + NV * i_nh
+        i_v = (lin // 8) % NV
+        i_nh = (lin // 8 // NV) * 8 + lin % 8
     i_n, i_h = i_nh // H, i_nh % H
     if IS_VARLEN:
         bos, eos = (
@@ -175,10 +211,39 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             m_h0_4 = m_v[:, None] & m_k4[None, :]
             b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
+    if PREFETCH_UG:
+        # u and g are not dot operands, so the pipeliner does not prefetch
+        # them; load chunk i_t + 1's tiles while chunk i_t is processed.
+        o_tn = tl.arange(0, BT).to(tl.int64)
+        m_tn = o_tn < T
+        b_u_nx = tl.load(
+            v + o_tn[:, None] * stride_v + o_v[None, :],
+            mask=m_tn[:, None] & m_v[None, :],
+            other=0.0,
+        )
+        b_g_nx = tl.load(g + bos * H + i_h + o_tn * H, mask=m_tn, other=0.0)
+        b_gl_nx = tl.load(
+            g + bos * H + (min(BT, T) - 1) * H + i_h, mask=T > 0, other=0.0
+        )
+
     # main recurrence
     for i_t in range(NT):
         o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
         m_t = o_t < T
+        if PREFETCH_UG:
+            b_u_cur = b_u_nx
+            b_g_cur = b_g_nx
+            b_gl_cur = b_gl_nx
+            o_tn = o_t + BT
+            m_tn = o_tn < T
+            b_u_nx = tl.load(
+                v + o_tn[:, None] * stride_v + o_v[None, :],
+                mask=m_tn[:, None] & m_v[None, :],
+                other=0.0,
+            )
+            b_g_nx = tl.load(g + bos * H + i_h + o_tn * H, mask=m_tn, other=0.0)
+            last_nx = min((i_t.to(tl.int64) + 2) * BT, T) - 1
+            b_gl_nx = tl.load(g + bos * H + last_nx * H + i_h)
         p_h1 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k1[None, :]
         m_h1 = m_v[:, None] & m_k1[None, :]
         tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
@@ -224,8 +289,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_w = w + o_t[:, None] * stride_w + o_k4[None, :]
             b_w = tl.load(p_w, mask=m_t[:, None] & m_k4[None, :], other=0.0)
             b_v += tl.dot(b_w, tl.trans(b_h4).to(b_w.dtype))
-        p_v = v + o_t[:, None] * stride_v + o_v[None, :]
-        b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v
+        if PREFETCH_UG:
+            b_v = b_u_cur - b_v
+        else:
+            p_v = v + o_t[:, None] * stride_v + o_v[None, :]
+            b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v
 
         if SAVE_NEW_VALUE:
             p_v = v_new + o_t[:, None] * stride_v + o_v[None, :]
@@ -235,9 +303,13 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
         last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
         if USE_G:
-            b_g_last = tl.load(g + bos * H + last_idx * H + i_h)
-            p_g = g + bos * H + i_h + o_t * H
-            b_g = tl.load(p_g, mask=m_t, other=0.0)
+            if PREFETCH_UG:
+                b_g_last = b_gl_cur
+                b_g = b_g_cur
+            else:
+                b_g_last = tl.load(g + bos * H + last_idx * H + i_h)
+                p_g = g + bos * H + i_h + o_t * H
+                b_g = tl.load(p_g, mask=m_t, other=0.0)
             if USE_EXP2:
                 b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
                 b_g_last = exp2(b_g_last)
@@ -329,6 +401,46 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_ht)
 
 
+# heuristics(autotune(jit)) -> heuristics(jit) for the fixed gfx950 launch
+if _ON_GFX950:
+    _fwd_h_kernel_gfx950 = triton.heuristics(
+        chunk_gated_delta_rule_fwd_kernel_h_blockdim64.values
+    )(chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn.fn)
+
+
+_FWD_H_GFX950_WARM: set[tuple] = set()
+
+
+def _fwd_h_gfx950_warmup(grid: Any, args: dict, prefetch: bool) -> None:
+    # Compile every config the picker can choose at the first call per key,
+    # as the stock autotuner did, so later batch shapes do not JIT mid-serving.
+    key = (
+        args["H"],
+        args["K"],
+        args["V"],
+        args["BT"],
+        args["k"].dtype,
+        args["h0"] is None,
+        args["ht"] is None,
+        args["cu_seqlens"] is None,
+        prefetch,
+    )
+    if key in _FWD_H_GFX950_WARM:
+        return
+    _FWD_H_GFX950_WARM.add(key)
+    for bv, nw in (*_FWD_H_GFX950_PICKS, (64, 4)):
+        for remap in (False, True):
+            _fwd_h_kernel_gfx950.warmup(
+                grid=grid,
+                **args,
+                BV=bv,
+                num_warps=nw,
+                num_stages=3,
+                XCD_REMAP=remap,
+                PREFETCH_UG=prefetch,
+            )
+
+
 def chunk_gated_delta_rule_fwd_h(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -345,6 +457,7 @@ def chunk_gated_delta_rule_fwd_h(
     use_exp2: bool = False,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    tune_gfx950: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Run the chunk-state recurrence.
 
@@ -412,6 +525,20 @@ def chunk_gated_delta_rule_fwd_h(
         from .cdna3 import chunk_gated_delta_rule_fwd_h_cdna3
 
         chunk_gated_delta_rule_fwd_h_cdna3(grid, args, num_seq_heads=N * H)
+    elif (
+        tune_gfx950
+        and _ON_GFX950
+        and not envs.VLLM_BATCH_INVARIANT
+        and (K, V) == (128, 64)
+    ):
+        prefetch = g is not None
+        _fwd_h_gfx950_warmup(grid, args, prefetch)
+        _fwd_h_kernel_gfx950[grid](
+            **args,
+            **_fwd_h_gfx950_config(V, N * H, k.device.index),
+            XCD_REMAP=(N * H) % 8 == 0,
+            PREFETCH_UG=prefetch,
+        )
     else:
         chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](**args)
     return h, v_new, final_state

@@ -129,6 +129,62 @@ def test_prefill_packed_householder(updates: int, qk_heads: int) -> None:
     torch.testing.assert_close(final, torch.stack(ref_state), atol=5e-3, rtol=3e-2)
 
 
+@pytest.mark.skipif(not gdp.rdna_decode.GFX950, reason="requires gfx950")
+@torch.inference_mode()
+def test_gfx950_compact_prefill_strided_slots():
+    """A block table column can have a stride of one speculative window."""
+    torch.manual_seed(42)
+    h, tokens = 12, 69
+    dim = h * (128 + 384 + 192)
+    options = dict(dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(tokens, dim + 64, **options)[:, :dim]
+    w = torch.randn(dim, 4, **options)
+    state = torch.randn(6, 6, dim, **options).transpose(1, 2)
+    ref_state = state.clone()
+    slots = torch.tensor(
+        [[2, 1, 4, 5], [3, 4, 1, 2]], device="cuda", dtype=torch.int32
+    )[:, 0]
+    starts = torch.tensor([0, 2, tokens], device="cuda", dtype=torch.int32)
+    has = torch.tensor([True, True], device="cuda")
+    ref = gdp.causal_conv1d_fn(
+        x.T, w, None, ref_state, starts, slots.contiguous(), has
+    ).T
+    q, k, v = gdp.gdp_conv_prep(
+        x,
+        w,
+        state,
+        slots,
+        has,
+        starts,
+        num_k_heads=h,
+        num_v_heads=h,
+        updates=3,
+        k_dim=128,
+        v_dim=64,
+    )
+    assert torch.equal(state, ref_state)
+    q0, k0, v0 = ref.split([h * 128, h * 384, h * 192], -1)
+    g = -torch.rand(tokens, h, device="cuda")
+    beta = torch.rand(tokens, h, 3, device="cuda")
+    initial = torch.randn(2, h, 64, 128, device="cuda")
+    expected, final = gdp.gated_delta_net_prefill(
+        q0.view(tokens, h, 128),
+        k0.view(tokens, h, 3, 128),
+        v0.view(tokens, h, 3, 64),
+        g,
+        beta,
+        initial,
+        starts,
+    )
+    output = torch.empty_like(expected, memory_format=torch.contiguous_format)
+    new_state = gdp.gated_delta_net_prefill_compact(
+        q, k, v, g, beta, initial, starts, 3, output
+    )
+    # Stock FLA may autotune a different K reduction tile.
+    torch.testing.assert_close(output, expected, rtol=2**-7, atol=4e-6)
+    assert torch.equal(new_state, final)
+
+
 @needs_rocm
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("speculative", [False, True])

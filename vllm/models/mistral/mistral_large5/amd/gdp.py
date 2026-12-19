@@ -33,14 +33,28 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.mistral.mistral_large5.amd import rdna_decode
+from vllm.models.mistral.mistral_large5.amd.gdp_chunk_o import gdp_chunk_fwd_o
+from vllm.models.mistral.mistral_large5.amd.gdp_conv_prep import (
+    gdp_conv_prep,
+    gdp_conv_prep_supported,
+)
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
     fused_recurrent_gated_delta_rule,
 )
+from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
+    chunk_gated_delta_rule_fwd_h,
+)
+from vllm.third_party.flash_linear_attention.ops.chunk_scaled_dot_kkt import (
+    chunk_scaled_dot_kkt_fwd,
+)
+from vllm.third_party.flash_linear_attention.ops.cumsum import chunk_local_cumsum
+from vllm.third_party.flash_linear_attention.ops.solve_tril import solve_tril
 from vllm.third_party.flash_linear_attention.ops.utils import (
     FLA_CHUNK_SIZE,
     tensor_cache,
 )
+from vllm.third_party.flash_linear_attention.ops.wy_fast import recompute_w_u_fwd
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
@@ -213,6 +227,48 @@ def gated_delta_net_prefill(
     )
     assert final_state is not None
     return output[0, updates - 1 :: updates], final_state
+
+
+def gated_delta_net_prefill_compact(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    updates: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """gated_delta_net_prefill for normalized operands from gdp_conv_prep:
+    q [token, qk_head, K] (one row per token), k/v already expanded to GDN
+    steps. Writes the token outputs into `out` [token, head, V] and returns
+    the FP32 final states. Same FLA stages as chunk_gated_delta_rule, with
+    the output stage evaluated only at the read (last) step of each token."""
+    g, beta = _expand_gates(g, beta)
+    step_starts, chunk_indices = _prefill_chunks(cu_seqlens, updates)
+    chunks = dict(cu_seqlens=step_starts, chunk_indices=chunk_indices)
+    g = chunk_local_cumsum(g, chunk_size=FLA_CHUNK_SIZE, **chunks)
+    A = chunk_scaled_dot_kkt_fwd(
+        k=k, beta=beta, g=g, output_dtype=torch.float32, **chunks
+    )
+    A = solve_tril(A=A, interleave=True, output_dtype=k.dtype, **chunks)
+    w, u = recompute_w_u_fwd(k=k, v=v, beta=beta, A=A, g_cumsum=g, **chunks)
+    h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+        k=k,
+        w=w,
+        u=u,
+        g=g,
+        initial_state=initial_state,
+        output_final_state=True,
+        tune_gfx950=True,
+        **chunks,
+    )
+    assert final_state is not None and v_new is not None
+    gdp_chunk_fwd_o(
+        q, k, v_new, h, g, k.shape[-1] ** -0.5, step_starts, chunk_indices, out, updates
+    )
+    return final_state
 
 
 def gated_delta_net_decode(
@@ -494,6 +550,20 @@ class MistralGDPAttention(GatedDeltaNetAttention):
 
         conv_state, conv_weight = self._conv_state_and_weight()
         num_decodes = metadata.num_decode_tokens
+        if (
+            rdna_decode.GFX950
+            and not num_decodes
+            and (self.head_k_dim, self.head_v_dim, self.num_householder) == (128, 64, 3)
+            and self.local_k_heads == self.local_v_heads
+            and mixed_qkv.dtype == torch.bfloat16
+            and output.is_contiguous()
+            and FLA_CHUNK_SIZE == 64
+            and gdp_conv_prep_supported(mixed_qkv, conv_weight, conv_state)
+        ):
+            self._prefill_fused(
+                metadata, mixed_qkv, gate_logits, output, conv_state, conv_weight
+            )
+            return
         separate_conv = metadata.convolve_decodes_separately
         first_conv = num_decodes if separate_conv else 0
         mixed_conv = causal_conv1d_fn(
@@ -536,6 +606,61 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             q, k, v, g, beta, initial_state, prefill_starts
         )
         output[num_decodes:prefill_end] = result
+        ssm_state[prefill_slots] = final_state.to(ssm_state.dtype)
+        output[prefill_end:].zero_()
+
+    def _prefill_fused(
+        self,
+        metadata: GDNAttentionMetadata,
+        mixed_qkv: torch.Tensor,
+        gate_logits: torch.Tensor,
+        output: torch.Tensor,
+        conv_state: torch.Tensor,
+        conv_weight: torch.Tensor,
+    ) -> None:
+        """Prefill-only batch: conv1d, GDN-step expansion and the QK L2 norm in
+        one pass (gdp_conv_prep), then the chunked GDN with the output stage
+        at the read steps only. Same results, bit for bit, as the conv1d +
+        gated_delta_net_prefill path."""
+        prefill_slots = metadata.prefill_state_indices
+        prefill_starts = metadata.prefill_query_start_loc
+        has_state = metadata.prefill_has_initial_state
+        assert prefill_slots is not None and prefill_starts is not None
+        assert has_state is not None
+        # Trailing zero-length graph padding owns no state pool slot.
+        if prefill_slots.size(0) != metadata.num_prefills:
+            prefill_slots = prefill_slots[: metadata.num_prefills]
+            prefill_starts = prefill_starts[: metadata.num_prefills + 1]
+            has_state = has_state[: metadata.num_prefills]
+        prefill_end = metadata.num_prefill_tokens
+        q, k, v = gdp_conv_prep(
+            mixed_qkv[:prefill_end],
+            conv_weight,
+            conv_state,
+            prefill_slots,
+            has_state,
+            prefill_starts,
+            num_k_heads=self.local_k_heads,
+            num_v_heads=self.local_v_heads,
+            updates=self.num_householder,
+            k_dim=self.head_k_dim,
+            v_dim=self.head_v_dim,
+        )
+        ssm_state = self.kv_cache[1]
+        initial_state = ssm_state[prefill_slots]
+        initial_state.masked_fill_(~has_state[:, None, None, None], 0)
+        g, beta = self._gates(gate_logits[:prefill_end])
+        final_state = gated_delta_net_prefill_compact(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state,
+            prefill_starts,
+            self.num_householder,
+            out=output[:prefill_end],
+        )
         ssm_state[prefill_slots] = final_state.to(ssm_state.dtype)
         output[prefill_end:].zero_()
 
