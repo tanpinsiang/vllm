@@ -20,17 +20,19 @@ from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
 
 _BLOCK_K = 1024
 _ON_GFX1151 = False
+_ON_GFX1201 = False
 _RDNA4 = False
 if current_platform.is_rocm():
-    from vllm.platforms.rocm import on_gfx1151, on_rdna4
+    from vllm.platforms.rocm import on_gfx1151, on_gfx1201, on_rdna4
 
     _ON_GFX1151 = on_gfx1151()
+    _ON_GFX1201 = on_gfx1201()
     _RDNA4 = on_rdna4()
 
 
 @functools.cache
 def _flydsl_gemv():
-    if not _ON_GFX1151:
+    if not (_ON_GFX1151 or _ON_GFX1201):
         return None
     try:
         from .rdna_flydsl import flydsl_gemv
@@ -129,6 +131,7 @@ def rdna_gemv(
     """Packed MXFP8 linear or unscaled BF16 projection to FP32 logits."""
     if (
         use_flydsl
+        and (not _ON_GFX1201 or x.numel() <= 4 * weight.shape[1])
         and (fn := _flydsl_gemv()) is not None
         and (out := fn(x, weight, scales, bias)) is not None
     ):

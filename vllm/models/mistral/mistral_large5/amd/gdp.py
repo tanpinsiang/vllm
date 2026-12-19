@@ -369,6 +369,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             and (
                 (accepted is None and slots.shape == (mixed_qkv.shape[0], 1))
                 or (accepted is not None and rdna_decode.GFX950)
+                or (
+                    accepted is not None
+                    and rdna_decode.GFX1201
+                    and slots.stride(1) == 1
+                )
             )
             and self.local_k_heads == self.local_v_heads
             and (self.head_k_dim, self.head_v_dim, self.num_householder) == (128, 64, 3)

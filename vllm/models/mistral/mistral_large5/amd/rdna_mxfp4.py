@@ -12,13 +12,13 @@ from vllm.model_executor.layers.fused_moe.experts.ocp_mx_routed_dequant import (
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
-from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, RDNA4
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, GFX1201, RDNA4
 from vllm.triton_utils import tl, tldevice, triton
 
 
 @functools.cache
 def _flydsl_decode():
-    if not GFX1151:
+    if not (GFX1151 or GFX1201):
         return None
     try:
         from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4_flydsl import (
@@ -157,6 +157,7 @@ def _decode_matmul(
 ):
     if (
         use_flydsl
+        and (not GFX1201 or ids.shape[0] <= 4)
         and (fn := _flydsl_decode()) is not None
         and fn(a, w, scales, out, ids, weights, clamp, down)
     ):

@@ -176,21 +176,27 @@ def test_decode_updates_padded_pool(
 @pytest.mark.skipif(
     not gdp.rdna_decode.USE_FUSED_DECODE, reason="requires fused ROCm decode"
 )
-@pytest.mark.parametrize("spec", [False, True] if gdp.rdna_decode.GFX950 else [False])
+@pytest.mark.parametrize(
+    "spec", [None, "rdna"] + (["gfx950"] if gdp.rdna_decode.GFX950 else [])
+)
 def test_fused_decode_step(spec):
     torch.manual_seed(123)
-    h = 12 if spec else 24
-    tokens = 8 if spec else 3
+    h = 12 if spec == "gfx950" else 24
+    tokens = {None: 3, "rdna": 6, "gfx950": 8}[spec]
     columns = [h * 128, h * 384, h * 192]
     qkv = torch.randn(tokens, sum(columns), device="cuda", dtype=torch.bfloat16)
     q, k, v = qkv.split(columns, dim=-1)
     gates = torch.randn(tokens, 4 * h, device="cuda", dtype=torch.bfloat16)
     a_log, bias = torch.randn(2, h, device="cuda")
     state = 0.05 * torch.randn(18, h, 64, 128, device="cuda")
-    if spec:
+    if spec == "gfx950":
         slots = [[4, 1, 6, 2], [3, 7, 8, 5], [0, 0, 0, 0]]
         starts = [0, 4, 6, 6]
         accepted = torch.tensor([3, 2, 1], device="cuda", dtype=torch.int32)
+    elif spec == "rdna":
+        slots = [[1, 4, 5], [2, 3, 6], [0, 0, 0]]
+        starts = [0, 3, 5, 5]
+        accepted = torch.tensor([2, 3, 1], device="cuda", dtype=torch.int32)
     else:
         slots = [[2], [1], [0]]
         starts = [0, 1, 2, 2]

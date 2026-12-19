@@ -11,12 +11,14 @@ from vllm.triton_utils import tl, tldevice, triton
 RDNA4 = False
 GFX1151 = False
 GFX950 = False
+GFX1201 = False
 if current_platform.is_rocm():
-    from vllm.platforms.rocm import on_gfx950, on_gfx1151, on_rdna4
+    from vllm.platforms.rocm import on_gfx950, on_gfx1151, on_gfx1201, on_rdna4
 
     GFX950 = on_gfx950()
     RDNA4 = on_rdna4()
     GFX1151 = on_gfx1151()
+    GFX1201 = on_gfx1201()
 
 USE_FUSED_DECODE = RDNA4 or GFX1151 or GFX950
 MAX_DECODE_TOKENS = 128 if GFX950 else 16
@@ -103,7 +105,10 @@ def _gdp_step(
 def gdp_step(qkv, gates, a_log, dt_bias, state, slots, output, starts, accepted=None):
     heads = a_log.numel()
     # Smaller V tiles expose more independent waves without splitting K.
-    bv = 2 if GFX1151 or (GFX950 and qkv.shape[0] <= 8) else 8
+    if GFX1151 or (GFX950 and qkv.shape[0] <= 8):
+        bv = 2
+    else:
+        bv = 4 if RDNA4 and accepted is not None else 8
     _gdp_step[(heads * (64 // bv), slots.size(0))](
         qkv,
         gates,

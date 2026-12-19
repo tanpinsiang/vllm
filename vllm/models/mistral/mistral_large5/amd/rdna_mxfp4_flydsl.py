@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FlyDSL gfx1151 W4A16 routed-expert decode GEMV for Mistral Large 5."""
+"""FlyDSL RDNA W4A16 routed-expert decode GEMV for Mistral Large 5."""
 
 import functools
 
@@ -12,11 +12,14 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import math as fmath
 
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1201
+from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
+
 _SIGN_MASK = 0x80808080 - (1 << 32)
 _HI16_MASK = 0xFFFF0000 - (1 << 32)
 _LO_TAB0 = 0xC0804000 - (1 << 32)
 _LO_TAB1 = 0xC0800000 - (1 << 32)
-_NT_LOAD_AUX = 6  # gfx11 slc | dlc
+_NT_LOAD_AUX = 1 if GFX1201 else 6  # gfx12 TH_LOAD_NT, gfx11 slc | dlc
 
 
 def _load_u8(ptr, off):
@@ -88,7 +91,7 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool):
         if lanes <= max_lanes and GROUPS % lanes == 0
     )
     SUB = 32 // LANES
-    NR = 2 if (DOWN and LANES == 32 and N % 8 == 0) else 1
+    NR = 2 if (not GFX1201 and DOWN and LANES == 32 and N % 8 == 0) else 1
     BN_WAVE = SUB * NR
     WAVES = 4 if (N >= 4 * BN_WAVE and N % (4 * BN_WAVE) == 0) else 1
     BN_WG = WAVES * BN_WAVE
@@ -217,7 +220,7 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool):
             grid=(GRID_X, routes), block=(32 * WAVES,), stream=stream
         )
 
-    return run
+    return functools.partial(_run_compiled, run) if GFX1201 else run
 
 
 def flydsl_decode_matmul(
