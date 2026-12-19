@@ -78,6 +78,21 @@ def _make_layer(n: int, k: int, device: str) -> torch.nn.Module:
     return layer
 
 
+@torch.inference_mode()
+def test_rocm_mxfp8_prefill_and_decode_share_dynamic_graph():
+    """A prefill trace must allow the same linear to select decode tiles."""
+    torch.manual_seed(42)
+    n, k = 4096, 3072
+    layer = _make_layer(n, k, "cuda")
+    kernel = RocmDotScaledMxfp8LinearKernel(Mxfp8LinearLayerConfig(weight_shape=(n, k)))
+    kernel.process_weights_after_loading(layer)
+    x = torch.randn(2048, k, device="cuda", dtype=torch.bfloat16)
+    torch._dynamo.mark_dynamic(x, 0, min=2, max=8192)
+    compiled = torch.compile(kernel.apply_weights, backend="eager", fullgraph=True)
+    for batch in (x, x[:4]):
+        assert torch.equal(compiled(layer, batch), kernel.apply_weights(layer, batch))
+
+
 @pytest.mark.parametrize(
     "n,k,tiles",
     [

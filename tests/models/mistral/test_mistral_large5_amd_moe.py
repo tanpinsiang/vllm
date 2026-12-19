@@ -55,6 +55,23 @@ def test_router_bias_selects_but_does_not_weight(bias_space):
     assert weights[-1].tolist() == [0.0, 0.0]
 
 
+@pytest.mark.skipif(not rdna_decode.GFX950, reason="requires gfx950")
+@pytest.mark.parametrize("shape", [(4, 2048), (3, 384)])
+def test_gfx950_mxfp8_relu2_matches_separate_quantization(shape):
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+    from vllm.models.mistral.mistral_large5.amd.mlp import _quantized_relu2
+
+    torch.manual_seed(42)
+    x = torch.randn(*shape, dtype=torch.bfloat16, device="cuda") * 10
+    x[0, :32] = 0
+    expected, scale = mxfp8_e4m3_quantize(clamped_relu2(x, 16.0))
+    got = _quantized_relu2(x, 16.0)
+    assert torch.equal(got.data.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(got.scale, scale)
+
+
 @pytest.mark.parametrize("tp", [2, 4])
 def test_packed_tp_slices_keep_weight_and_scale_aligned(tp):
     # Use the same non-gated checkpoint loader routines as the AMD quant method.
@@ -157,7 +174,7 @@ def test_packed_loader_keeps_e8m0_codes_and_rejects_short_scale():
 
 
 @pytest.mark.parametrize("tp", [2, 4])
-@pytest.mark.parametrize("tokens", [3, 73, 129])
+@pytest.mark.parametrize("tokens", [3, 40, 41, 73, 160, 161])
 def test_native_mxfp4_gfx950_matches_tp_sharded_reference(tp, tokens):
     if not MistralMxfp4TritonExperts._supports_current_device():
         pytest.skip("native MXFP4 experts require ROCm gfx950")

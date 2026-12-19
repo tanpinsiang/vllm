@@ -9,6 +9,11 @@ from weakref import WeakMethod
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
+    _FP8_MAX,
+    _TINY,
+    _quant_mxfp8_tile,
+)
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -80,6 +85,8 @@ def _expert_gemm(
     CLAMP,
     STRIDE_ASM,
     STRIDE_ASK,
+    FP8_MAX: tl.constexpr,
+    TINY: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
     A_DIV: tl.constexpr,
@@ -110,16 +117,23 @@ def _expert_gemm(
         ka = k * BK + ak
         kw = k * (BK // 2) + wk
         ks = k * (BK // 32) + sk
-        a = tl.load(
-            A + ar[:, None] * K + ka[None, :],
-            live[:, None] & (ka[None, :] < K),
-            other=0,
-        )
-        a_s = tl.load(
-            A_SCALE + ar[:, None] * STRIDE_ASM + ks[None, :] * STRIDE_ASK,
-            live[:, None] & (ks[None, :] < K // 32),
-            other=127,
-        )
+        if A_SCALE is None:
+            # One route per tile. Quantize its single row before broadcasting.
+            x = tl.load(A + (pm // A_DIV) * K + ka, ka < K, other=0)
+            q, s = _quant_mxfp8_tile(x[None, :], FP8_MAX, TINY)
+            a = tl.broadcast_to(q, (BM, BK))
+            a_s = tl.broadcast_to(s, (BM, BK // 32))
+        else:
+            a = tl.load(
+                A + ar[:, None] * K + ka[None, :],
+                live[:, None] & (ka[None, :] < K),
+                other=0,
+            )
+            a_s = tl.load(
+                A_SCALE + ar[:, None] * STRIDE_ASM + ks[None, :] * STRIDE_ASK,
+                live[:, None] & (ks[None, :] < K // 32),
+                other=127,
+            )
         w = tl.load(
             W + wr[:, None] * (K // 2) + kw[None, :],
             (n[:, None] < N) & (kw[None, :] < K // 2),
@@ -223,7 +237,7 @@ def fused_mxfp4_experts(
     topk_weights = topk_weights.contiguous()
     block_m = 16 if tokens <= 64 else 32
     decode = tokens <= MAX_DECODE_TOKENS and x.dtype == torch.bfloat16
-    if decode and routes <= 40:
+    if decode and routes <= 80:
         sorted_ids = expert_ids = num_padded = None
         blocks = routes
     else:
@@ -234,12 +248,17 @@ def fused_mxfp4_experts(
         blocks = expert_ids.numel()
 
     def gemm(a, w, scale, n, k, a_div, apply_weights, out_dtype):
-        q, a_scale = mxfp8_e4m3_quantize(a.contiguous())
+        if sorted_ids is None:
+            q, a_scale = a.contiguous(), None
+        else:
+            q, s = mxfp8_e4m3_quantize(a.contiguous())
+            q, a_scale = q.view(torch.uint8), s.view(torch.uint8)
         out = torch.empty((routes, n), dtype=out_dtype, device=a.device)
-        block_n, block_k = 64, 128
+        block_n = 128 if decode and routes >= 80 else 64
+        block_k = 256 if decode else 128
         _expert_gemm[(blocks, triton.cdiv(n, block_n))](
-            q.view(torch.uint8),
-            a_scale.view(torch.uint8),
+            q,
+            a_scale,
             w,
             scale,
             out,
@@ -250,7 +269,9 @@ def fused_mxfp4_experts(
             topk_weights,
             routes,
             clamp_scale if decode and not apply_weights else None,
-            *a_scale.stride(),
+            *(a_scale.stride() if a_scale is not None else (0, 0)),
+            _FP8_MAX,
+            _TINY,
             n,
             k,
             a_div,
