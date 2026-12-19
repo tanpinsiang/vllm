@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ROCm small-batch decode for NemoChonk-Nano."""
 
+import functools
+
 import torch
 
 from vllm.platforms import current_platform
@@ -102,7 +104,25 @@ def _gdp_step(
         tl.store(dst + t * H * 64, tl.sum(state * (q * (128.0**-0.5))[None, :], 1))
 
 
+@functools.cache
+def _flydsl_window():
+    try:
+        from vllm.models.mistral.mistral_large5.amd import gdp_flydsl
+    except ImportError:
+        return None
+    return gdp_flydsl
+
+
 def gdp_step(qkv, gates, a_log, dt_bias, state, slots, output, starts, accepted=None):
+    if GFX950 and accepted is not None and slots.size(1) <= 4:
+        window = _flydsl_window()
+        if window is not None and window.supported(
+            qkv, gates, state, slots, output, accepted
+        ):
+            window.gdp_step_window(
+                qkv, gates, a_log, dt_bias, state, slots, output, starts, accepted
+            )
+            return
     heads = a_log.numel()
     # Smaller V tiles expose more independent waves without splitting K.
     if GFX1151 and accepted is not None:
