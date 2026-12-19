@@ -82,7 +82,6 @@ def try_gemm(
 
 def _batch_kernels(w: torch.Tensor, head: bool) -> dict[int, Callable]:
     from .flydsl_wmma import flydsl_wmma
-    from .wmma import wmma
 
     shape = (*w.shape, w.stride(0))
     if head:
@@ -90,11 +89,11 @@ def _batch_kernels(w: torch.Tensor, head: bool) -> dict[int, Callable]:
             return dict.fromkeys(range(5, 49), flydsl_wmma)
     elif shape == (18432, 3072, 3136):
         # Only used when the skinny GEMM guard selected hipBLASLt.
-        return dict.fromkeys(range(2, 33), flydsl_wmma)
+        return dict.fromkeys(range(2, 49), flydsl_wmma)
     elif shape == (3072, 1536, 1536):
-        return {6: flydsl_wmma, **dict.fromkeys(range(7, 33), wmma)}
+        return dict.fromkeys(range(6, 33), flydsl_wmma)
     elif shape == (3072, 768, 768):
-        return {6: flydsl_wmma}
+        return dict.fromkeys(range(6, 17), flydsl_wmma)
     return {}
 
 

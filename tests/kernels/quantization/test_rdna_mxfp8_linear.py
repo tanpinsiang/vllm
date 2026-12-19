@@ -172,12 +172,11 @@ def test_rdna_bf16x12_same_bits(k, head):
 @pytest.mark.parametrize(
     "n,k,head,rows",
     [
-        (18432, 3072, False, (2, 3, 5, 6, 12, 16, 17, 24, 32)),
-        (3072, 1536, False, (6, 7, 8, 16, 24, 32)),
+        (18432, 3072, False, range(2, 49)),
+        (3072, 1536, False, range(6, 33)),
         (768, 3072, False, (6, 16, 24, 32, 48)),
-        (3072, 768, False, (6, 7, 8, 16, 24, 32, 48)),
-        # Use fewer vocabulary rows to test the FP32 head without a 1.6 GB weight.
-        (3072, 3072, True, (5, 8, 16, 24, 32, 33, 47, 48)),
+        (3072, 768, False, (*range(6, 17), 24, 32, 48)),
+        (262144, 3072, True, range(5, 49)),
     ],
 )
 def test_rdna_bf16x12_wmma_same_bits(n, k, head, rows):
@@ -193,7 +192,7 @@ def test_rdna_bf16x12_wmma_same_bits(n, k, head, rows):
 
     torch.manual_seed(345)
     w = maybe_pad_weight_avoid_cache_aliasing(
-        torch.randn(n, k, device="cuda").bfloat16()
+        torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
     )
     # Force escapes in the staggered prologue and epilogue as well as full tiles.
     w[::3, ::64] = 0
@@ -209,7 +208,6 @@ def test_rdna_bf16x12_wmma_dispatch():
     pytest.importorskip("flydsl")
     from vllm.model_executor.layers.lossless_pack import _batch_kernels
     from vllm.model_executor.layers.lossless_pack.flydsl_wmma import flydsl_wmma
-    from vllm.model_executor.layers.lossless_pack.wmma import wmma
 
     def kernels(n, k, stride, head=False):
         w = torch.empty_strided(
@@ -217,14 +215,12 @@ def test_rdna_bf16x12_wmma_dispatch():
         )
         return _batch_kernels(w, head)
 
-    head = kernels(262144, 3072, 3136, head=True)
-    assert 4 not in head and head[5] is head[48] is flydsl_wmma
-    assert 49 not in head
+    def expected(start, stop):
+        return dict.fromkeys(range(start, stop), flydsl_wmma)
+
+    assert kernels(262144, 3072, 3136, head=True) == expected(5, 49)
     assert not kernels(262144, 3072, 3072, head=True)
-    gdp = kernels(18432, 3072, 3136)
-    assert 1 not in gdp and gdp[2] is gdp[32] is flydsl_wmma
-    assert 33 not in gdp
-    out = kernels(3072, 1536, 1536)
-    assert out[6] is flydsl_wmma and out[7] is out[32] is wmma
+    assert kernels(18432, 3072, 3136) == expected(2, 49)
+    assert kernels(3072, 1536, 1536) == expected(6, 33)
     assert not kernels(768, 3072, 3136)
-    assert kernels(3072, 768, 768) == {6: flydsl_wmma}
+    assert kernels(3072, 768, 768) == expected(6, 17)
