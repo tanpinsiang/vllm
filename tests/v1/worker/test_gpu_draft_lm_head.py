@@ -235,3 +235,20 @@ def test_layerwise_reload_of_drafter_keeps_copy(
     assert after.keys() == before.keys()
     for name, tensor in before.items():
         assert torch.equal(after[name], tensor), name
+
+
+@requires_cuda
+def test_draft_head_prefix_reload(default_vllm_config, dist_init, monkeypatch):
+    target = _target_head(monkeypatch)
+    spec = QuantizationConfigArgs(lm_head="int4_per_group_32_asym").lm_head
+    assert spec is not None
+    full = quantized_lm_head_copy(target, spec)
+    prefix = quantized_lm_head_copy(target, spec, prefix_size=2048)
+    assert prefix.output_size_per_partition == 2048
+    x = torch.randn(4, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    logits = LogitsProcessor(VOCAB)
+    expected = logits(full, x)[:, :2048]
+    torch.testing.assert_close(logits(prefix, x), expected, atol=0, rtol=0)
+    target.weight.data.zero_()
+    refresh_quantized_lm_heads(prefix)
+    assert logits(prefix, x).count_nonzero() == 0

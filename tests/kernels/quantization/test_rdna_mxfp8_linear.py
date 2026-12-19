@@ -21,13 +21,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _linear(weight, scales):
+def _linear(weight, scales, panels=False):
     layer = torch.nn.Module()
     layer.weight = torch.nn.Parameter(weight, requires_grad=False)
     layer.weight_scale = torch.nn.Parameter(scales, requires_grad=False)
-    with set_current_vllm_config(VllmConfig()):
+    with set_current_vllm_config(
+        VllmConfig(additional_config={"rdna_mxfp8_panels": panels})
+    ):
         kernel = init_mxfp8_linear_kernel(weight_shape=weight.shape)
-    kernel.process_weights_after_loading(layer)
+        kernel.process_weights_after_loading(layer)
     assert layer.weight.dtype == torch.float8_e4m3fn
     return layer, kernel
 
@@ -112,3 +114,42 @@ def test_rdna_bf16_logits(m):
     expected = F.linear(x.double(), w.double()).float()
     actual = rdna_gemv(x, w)
     torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-6)
+
+
+@pytest.mark.parametrize("n,k", [(512, 3072), (3072, 4096), (4096, 3072)])
+@pytest.mark.parametrize("panels", [False, True])
+def test_rdna_batched_projections(n, k, panels):
+    from vllm.model_executor.kernels.linear.mxfp8.rdna import use_rdna_bf16_logits
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151")
+    torch.manual_seed(12)
+    # Select a different column per row to isolate dequantization and indexing.
+    x = torch.zeros(48, k + 1, device="cuda", dtype=torch.bfloat16)
+    cols = torch.linspace(0, k - 1, 48, device="cuda").long()
+    x[torch.arange(48, device="cuda"), cols] = 1
+    w = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
+    s = torch.randint(120, 129, (n, k // 32), device="cuda", dtype=torch.uint8)
+    layer, kernel = _linear(w, s, panels)
+    dense = dequant_mxfp8_to_bf16(w, s)
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+    padded = F.pad(dense, (0, 64))[:, :k]
+    for m in (5, 8, 9, 16, 17, 24, 32, 48):
+        a = x[:m, :k]
+        # Use the same WMMA rounding before adding the bias at BF16 ties.
+        expected = torch.mm(a, padded.T, out_dtype=torch.float32)
+        if n == 512:
+            if m > 16:
+                actual = kernel.apply_weights(layer, a)
+                torch.testing.assert_close(actual, expected.bfloat16(), atol=0, rtol=0)
+            continue
+        if m > 8 or (m == 8 and panels):
+            actual = kernel.apply_weights(layer, a, bias)
+            torch.testing.assert_close(
+                actual, (expected + bias).bfloat16(), atol=0, rtol=0
+            )
+        if k == 3072:
+            assert use_rdna_bf16_logits(a, padded)
+            logits = rdna_gemv(a, padded)
+            torch.testing.assert_close(logits, expected, atol=0, rtol=0)

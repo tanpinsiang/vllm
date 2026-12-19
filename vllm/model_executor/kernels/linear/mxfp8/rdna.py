@@ -7,6 +7,7 @@ import functools
 import torch
 
 import vllm.envs as envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_VALUE_DTYPE,
@@ -52,12 +53,14 @@ def rdna_e4m3_to_float(q):
 
 
 @triton.jit
-def _expand_mxfp8(q, s, BLOCK_K: tl.constexpr):
+def _expand_mxfp8(q, s):
     f = rdna_e4m3_to_float(q)
     # E8M0 zero denotes 2**-127, a subnormal in FP32.
     scale = tl.where(s == 0, 0x00400000, s.to(tl.int32) << 23)
-    w = tl.reshape(f, (BLOCK_K // 32, 32)) * scale.to(tl.float32, bitcast=True)[:, None]
-    return tl.reshape(w, (BLOCK_K,)).to(tl.bfloat16).to(tl.float32)
+    w = tl.reshape(f, (s.numel, 32)) * tl.reshape(
+        scale.to(tl.float32, bitcast=True), (s.numel, 1)
+    )
+    return tl.reshape(w, q.shape).to(tl.bfloat16)
 
 
 @triton.jit
@@ -90,7 +93,7 @@ def _gemv_kernel(
         w = tl.load(W + n * STRIDE_W + k)
         if S is not None:
             s = tl.load(S + n * (K // 32) + start // 32 + tl.arange(0, BLOCK_K // 32))
-            weight = _expand_mxfp8(w, s, BLOCK_K)
+            weight = _expand_mxfp8(w, s).to(tl.float32)
         else:
             weight = w.to(tl.float32)
 
@@ -108,11 +111,79 @@ def _gemv_kernel(
         tl.store(Out + i * N + n, y)
 
 
+@triton.jit
+def _skinny_gemm(
+    X,
+    W,
+    S,
+    Bias,
+    Out,
+    m,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    STRIDE_W: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    PANEL: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    rows = tl.arange(0, BM)
+    cols = pid * BN + tl.arange(0, BN)
+    if N * STRIDE_W >= 2**31:
+        cols = cols.to(tl.int64)
+        pid = pid.to(tl.int64)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for i in range(K // BK // SPLIT_K):
+        # Stagger packed rows across memory channels. BF16 rows are padded.
+        if SPLIT_K > 1:
+            start = (i * SPLIT_K + tl.program_id(1)) * BK
+        else:
+            start = i * BK if S is None else ((i + pid) % (K // BK)) * BK
+        k = start + tl.arange(0, BK)
+        x = tl.load(X + rows[:, None] * K + k[None, :], rows[:, None] < m, 0)
+        if PANEL:
+            base = (pid * K + start) * BN
+            packed = tl.load(W + base + tl.arange(0, BN * BK))
+            s = tl.load(S + base // 32 + tl.arange(0, BN * BK // 32))
+            tile = tl.reshape(_expand_mxfp8(packed, s), (BK // 32, BN, 32))
+            w = tl.reshape(tl.permute(tile, 1, 0, 2), (BN, BK))
+        else:
+            w = tl.load(W + cols[:, None] * STRIDE_W + k[None, :])
+            if S is not None:
+                groups = start // 32 + tl.arange(0, BK // 32)
+                s = tl.load(S + cols[:, None] * (K // 32) + groups[None, :])
+                w = _expand_mxfp8(w, s)
+        acc = tl.dot(x, tl.trans(w), acc)
+    if SPLIT_K > 1:
+        Out += tl.program_id(1) * m * N
+    elif Bias is not None:
+        acc += tl.load(Bias + cols)[None, :]
+    tl.store(Out + rows[:, None] * N + cols[None, :], acc, rows[:, None] < m)
+
+
+def _use_skinny_gemm(m: int, n: int, k: int, *, head: bool) -> bool:
+    # The narrow indexer projection needs additional K parallelism.
+    if not head and (n, k) == (512, 3072):
+        return _ON_GFX1151 and 16 < m <= 48
+    return (
+        _ON_GFX1151
+        and (4 if head else 8) < m <= 48
+        and n >= 3072
+        and n % 16 == 0
+        and k % 128 == 0
+    )
+
+
 def use_rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> bool:
     return (
         (_ON_GFX1151 or _RDNA4)
         and not envs.VLLM_BATCH_INVARIANT
-        and 0 < x.shape[0] <= 4
+        and (
+            0 < x.shape[0] <= 4
+            or _use_skinny_gemm(x.shape[0], *weight.shape, head=True)
+        )
         and x.shape[1] == weight.shape[1] == 3072
         and x.dtype == weight.dtype == torch.bfloat16
         # gfx11 pads the lm_head row stride against cache aliasing.
@@ -127,8 +198,46 @@ def rdna_gemv(
     bias: torch.Tensor | None = None,
     *,
     use_flydsl: bool = True,
+    panel: bool = False,
 ) -> torch.Tensor:
     """Packed MXFP8 linear or unscaled BF16 projection to FP32 logits."""
+    n, k = weight.shape
+    m = x.numel() // k
+    if panel or (
+        x.dtype == torch.bfloat16 and _use_skinny_gemm(m, n, k, head=scales is None)
+    ):
+        bm = max(16, triton.next_power_of_2(m))
+        bn = 32 if not panel and n % 32 == 0 and n >= 4096 and bm == 16 else 16
+        bk = 128 if bm == 16 or (scales is None and bm == 32) else 64
+        if panel and n >= 12288 and bm <= 32:
+            bk = 32
+        split_k = 8 if n == 512 else 1
+        dtype = torch.float32 if scales is None or split_k > 1 else torch.bfloat16
+        out = x.new_empty((split_k, *x.shape[:-1], n), dtype=dtype)
+        _skinny_gemm[(n // bn, split_k)](
+            x.contiguous(),
+            weight if scales is None else weight.view(torch.uint8),
+            scales,
+            bias,
+            out,
+            m,
+            n,
+            k,
+            weight.stride(0),
+            bm,
+            bn,
+            bk,
+            panel,
+            split_k,
+            num_warps=bn // 16,
+            num_stages=2,
+        )
+        if split_k > 1:
+            result = out.sum(0)
+            if bias is not None:
+                result.add_(bias)
+            return result.bfloat16()
+        return out[0]
     if (
         use_flydsl
         and (not _ON_GFX1201 or x.numel() <= 4 * weight.shape[1])
@@ -136,8 +245,6 @@ def rdna_gemv(
         and (out := fn(x, weight, scales, bias)) is not None
     ):
         return out
-    n, k = weight.shape
-    m = x.numel() // k
     block_k = _BLOCK_K
     if scales is None:
         dtype, warps, width = torch.float32, 4, 8
@@ -176,7 +283,7 @@ def _expand_weights(W, S, Out, BLOCK_K: tl.constexpr):
     block = tl.program_id(0).to(tl.int64)
     k = block * BLOCK_K + tl.arange(0, BLOCK_K)
     s = block * (BLOCK_K // 32) + tl.arange(0, BLOCK_K // 32)
-    tl.store(Out + k, _expand_mxfp8(tl.load(W + k), tl.load(S + s), BLOCK_K))
+    tl.store(Out + k, _expand_mxfp8(tl.load(W + k), tl.load(S + s)))
 
 
 def _rdna_mxfp8_linear(
@@ -184,10 +291,18 @@ def _rdna_mxfp8_linear(
     weight: torch.Tensor,
     scales: torch.Tensor,
     bias: torch.Tensor | None,
+    panel_weight: torch.Tensor | None = None,
+    panel_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     # The model compiler traces with a prefill-sized input. Dispatch on the
     # actual token count inside the op, including during HIP graph capture.
-    if 0 < x.numel() <= 16 * weight.shape[1]:
+    n, k = weight.shape
+    m = x.numel() // k
+    if panel_weight is not None and panel_scale is not None and 8 <= m <= 48:
+        return rdna_gemv(x, panel_weight, panel_scale, bias, panel=True)
+    if 0 < m <= 16 or (
+        _use_skinny_gemm(m, n, k, head=False) and (n != 512 or bias is None)
+    ):
         return rdna_gemv(x, weight, scales, bias)
     expanded = torch.empty_like(weight, dtype=torch.bfloat16)
     _expand_weights[(weight.numel() // _BLOCK_K,)](
@@ -201,6 +316,8 @@ def _rdna_mxfp8_linear_fake(
     weight: torch.Tensor,
     scales: torch.Tensor,
     bias: torch.Tensor | None,
+    panel_weight: torch.Tensor | None = None,
+    panel_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
@@ -242,6 +359,21 @@ class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
         scales = layer.weight_scale.data[:n, : k // MXFP8_BLOCK_SIZE]
         replace_parameter(layer, "weight", layer.weight.data.contiguous())
         replace_parameter(layer, "weight_scale", scales.contiguous())
+        config = get_current_vllm_config_or_none()
+        extra = config.additional_config if config is not None else None
+        if (
+            _use_skinny_gemm(16, n, k, head=False)
+            and isinstance(extra, dict)
+            and extra.get("rdna_mxfp8_panels")
+        ):
+            # Small GEMVs and prefill still use row-major weights.
+            for name, data in (
+                ("panel_weight", layer.weight),
+                ("panel_scale", layer.weight_scale),
+            ):
+                tile = data.detach().reshape(n // 16, 16, k // 32, -1)
+                packed = tile.transpose(1, 2).contiguous().view_as(data)
+                layer.register_buffer(name, packed, persistent=False)
 
     def apply_weights(
         self,
@@ -257,6 +389,11 @@ class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
             and (bias is None or (bias.shape == (n,) and bias.is_contiguous()))
         ):
             return torch.ops.vllm.rdna_mxfp8_linear(
-                x, layer.weight, layer.weight_scale, bias
+                x,
+                layer.weight,
+                layer.weight_scale,
+                bias,
+                getattr(layer, "panel_weight", None),
+                getattr(layer, "panel_scale", None),
             )
         return super().apply_weights(layer, x, bias)

@@ -289,11 +289,12 @@ def _run_sparse_mqa(
         return out, max_logits, lse
     topk = indices.shape[-1]
     groups = triton.cdiv(heads, _BLOCK_H)
+    fast_fp8 = GFX1151 and fp8
     if num_splits is None:
-        # Increase parallelism for few query rows; keep prefill scratch bounded.
-        target = min(
-            num_compute_units(q.device.index) // (tokens * groups), topk // 128
-        )
+        # Small wave32 workgroups need multiple resident splits per CU.
+        units = num_compute_units(q.device.index)
+        target = units * (4 if fast_fp8 else 1) // (tokens * groups)
+        target = min(target, topk // 128)
         num_splits = max(s for s in (1, 2, 4, 8, 16) if s <= max(target, 1))
     assert num_splits in (1, 2, 4, 8, 16)
     dst, dst_max, dst_lse = out, max_logits, lse
@@ -306,7 +307,9 @@ def _run_sparse_mqa(
         )
         dst_max = torch.empty_like(dst_lse)
     rdna = is_rdna()
-    fast_fp8 = GFX1151 and fp8 and tokens > 16
+    warps = 8 if rdna else 4
+    if fast_fp8:
+        warps = 4 if tokens <= 4 else 2
     _sparse_mqa[(tokens, groups, num_splits)](
         q,
         kv,
@@ -339,7 +342,7 @@ def _run_sparse_mqa(
         BLOCK_N=16 if rdna else _BLOCK_N,
         RDNA=rdna,
         FAST_FP8=fast_fp8,
-        num_warps=2 if fast_fp8 else (8 if rdna else 4),
+        num_warps=warps,
         num_stages=1,
         matrix_instr_nonkdim=16,
     )

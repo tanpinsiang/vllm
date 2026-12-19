@@ -362,16 +362,19 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 max_query_len=slots.size(1),
                 out=torch.empty_like(mixed_qkv),
             )
+        max_tokens = rdna_decode.MAX_DECODE_TOKENS
+        if accepted is not None and rdna_decode.GFX1151:
+            max_tokens = 80
         if (
             rdna_decode.USE_FUSED_DECODE
             and out is not None
-            and 0 < mixed_qkv.shape[0] <= rdna_decode.MAX_DECODE_TOKENS
+            and 0 < mixed_qkv.shape[0] <= max_tokens
             and (
                 (accepted is None and slots.shape == (mixed_qkv.shape[0], 1))
                 or (accepted is not None and rdna_decode.GFX950)
                 or (
                     accepted is not None
-                    and rdna_decode.GFX1201
+                    and (rdna_decode.GFX1201 or rdna_decode.GFX1151)
                     and slots.stride(1) == 1
                 )
             )

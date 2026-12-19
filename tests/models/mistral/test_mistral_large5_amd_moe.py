@@ -283,12 +283,16 @@ def _dense_wmma_gate(x, w, out, m, N: tl.constexpr, K: tl.constexpr):
     tl.store(out + rows[:, None] * N + cols[None, :], acc, rows[:, None] < m)
 
 
-@pytest.mark.parametrize("tokens", [1, 2, 4, 8, 16, 33, 256, 1024, 2048])
+@pytest.mark.parametrize("tokens", [1, 2, 4, 8, 16, 33, 48, 49, 256, 1024, 2048])
 def test_rdna_nano_mxfp4_experts(nano_experts, tokens):
     from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
         dequantize_mxfp4_e8m0,
     )
-    from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import rdna_mxfp4_experts
+    from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import (
+        GFX1151,
+        _flydsl_decode,
+        rdna_mxfp4_experts,
+    )
 
     torch.manual_seed(123)
     w1, s1, w2, s2 = nano_experts
@@ -314,7 +318,7 @@ def test_rdna_nano_mxfp4_experts(nano_experts, tokens):
         down = dequantize_mxfp4_e8m0(w2[e], s2[e], torch.float32)
         a = x[rows]
         gate = a.float() @ up.T
-        if tokens > 16:
+        if tokens > (48 if GFX1151 and _flydsl_decode() is not None else 16):
             # Bound WMMA error by half a product step. Only use its rounding
             # for FP32 gates exactly halfway between adjacent BF16 values.
             m, n = gate.shape
@@ -329,6 +333,38 @@ def test_rdna_nano_mxfp4_experts(nano_experts, tokens):
         ref[rows, slots] = act.float() @ down.T
     expected = (ref * weights[..., None]).sum(1).bfloat16()
     torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.001)
+
+
+def test_rdna_grouped_experts_replay(nano_experts):
+    from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import (
+        GFX1151,
+        _flydsl_decode,
+        rdna_mxfp4_experts,
+    )
+
+    if not GFX1151 or _flydsl_decode() is None:
+        pytest.skip("requires gfx1151 and FlyDSL")
+    torch.manual_seed(42)
+    x = torch.randn(16, 768, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(16, 10, device="cuda").softmax(-1)
+    ids = torch.arange(160, device="cuda", dtype=torch.int32).view(16, 10)
+
+    def run(rows):
+        return rdna_mxfp4_experts(
+            x[rows], *nano_experts, ids[rows], weights[rows], 16.0
+        )
+
+    run(slice(0, 2))
+    run(slice(None))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run(slice(None))
+    for shared in (0, 5, 10):
+        ids[:, :shared] = torch.arange(shared, device="cuda")
+        ids[-1].fill_(-1)
+        graph.replay()
+        ref = torch.cat([run(slice(i, i + 1)) for i in range(16)])
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("tokens", [1, 17])
