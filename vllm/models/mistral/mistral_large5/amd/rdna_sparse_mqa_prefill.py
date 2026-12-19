@@ -23,20 +23,20 @@ Key architectural elements:
      - `Q[16, 128]` (64 VGPRs) and `acc[16, 128]` (64 VGPRs) stay permanently
        in VGPRs (eliminating Triton's 128x global Q reloads on RDNA).
      - Half the redundant softmax, half the scale loads, 1-add `smem_dot`
-       reduction, lightweight 2-wave workgroup barrier, and 0 scratch spills.
+       reduction, lightweight 2-wave workgroup barrier and load overlap.
   3. Zero-unpack-perm E4M3 -> BF16 decoder (3.25 ops/byte):
      Uses direct bit alignment into FP16 pairs + `v_fma_mix_f32` (`* scale*256`)
      + 1-op `v_perm_b32` BF16 packing (exact for power-of-two `write_fp8_rows`
      scales since E4M3 has <= 3 mantissa bits so FP32 bits[19:0] == 0).
-  4. Two specialized zero-spill kernels:
+  4. Two specialized kernels:
      - `flydsl_wd2_bn32_1bar` (TP1 `H=16` / general `H>8`): `BLOCK_N=32`
        unified 32-row softmax (2x fewer rescales, 32-lane non-duplicated
        index/scale loads), double-buffered `smem_dot` (**1 `s_barrier` per 32
-       KV rows**, 10 KiB LDS, 233 VGPRs, 0 scratch), V0/V1 + `idx_next` +
+       KV rows**, 10 KiB LDS), V0/V1 + `idx_next` +
        `scales_next` async overlap, longest-job-first reverse grid.
      - `flydsl_wd2_bq2_tp2` (TP2 `H<=8`): pairs 2 adjacent query tokens x 8
-       heads into 16 WMMA columns (6 KiB LDS, 226 VGPRs, 0 scratch, 99.92%
-       bit-exact) with 1-cycle ballot shared-index fast path (1.7x-1.9x faster
+       heads into 16 WMMA columns (6 KiB LDS) with shared-index fast path
+       (1.7x-1.9x faster
        when indices match, e.g. ctx <= 2K or shared prefixes) and V-pipelined
        lossless divergent fallback.
 
@@ -52,12 +52,15 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu, llvm
 from flydsl.expr import const_expr, range_constexpr
 
+from vllm.logger import init_logger
 from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, GFX1201
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     HEAD_SIZE,
 )
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
+
+logger = init_logger(__name__)
 
 _LOG2E = math.log2(math.e)
 _LOGE2 = math.log(2.0)
@@ -144,6 +147,15 @@ def _raw_load_v4i32(ptr, voff_bytes, imm_bytes=0, aux=0):
         [],
     )
     return fx.Vector(res, shape=4, dtype=fx.Int32)
+
+
+def _kv_load(base, stride, row, offset):
+    # The interleaved KV cache can span multiple GiB even for a short prompt.
+    # Extend the row number before multiplication, and use a global load.
+    addr = base + fx.Int64(row) * fx.Int64(stride) + fx.Int64(offset)
+    ptr = llvm.inttoptr(ir.Type.parse("!llvm.ptr<1>"), addr.ir_value())
+    ty = ir.VectorType.get([4], ir.IntegerType.get_signless(32))
+    return fx.Vector(llvm.load(ty, ptr, alignment=1), shape=4, dtype=fx.Int32)
 
 
 def _raw_load_i32(ptr, voff_bytes, imm_bytes=0, aux=0):
@@ -259,7 +271,7 @@ def _build_wd2_bn32_1bar(HAS_COUNTS: bool = True):
     @flyc.kernel
     def flydsl_sparse_mqa_wd2_bn32_kernel(
         q_t: fx.Tensor,
-        kv_t: fx.Tensor,
+        kv_addr: fx.Int64,
         idx_t: fx.Tensor,
         cnt_t: fx.Tensor,
         out_t: fx.Tensor,
@@ -277,9 +289,9 @@ def _build_wd2_bn32_1bar(HAS_COUNTS: bool = True):
         topk: fx.Int32,
         scale_log2: fx.Float32,
     ):
-        qp, kvp, idxp, cntp, op, maxp, lsep = [
+        qp, idxp, cntp, op, maxp, lsep = [
             fx.get_iter(fx.rocdl.make_buffer_tensor(t))
-            for t in (q_t, kv_t, idx_t, cnt_t, out_t, max_t, lse_t)
+            for t in (q_t, idx_t, cnt_t, out_t, max_t, lse_t)
         ]
         shared = fx.SharedAllocator()
         lds_spaces = ir.ArrayAttr.get(
@@ -360,11 +372,10 @@ def _build_wd2_bn32_1bar(HAS_COUNTS: bool = True):
             val = in_r & (raw >= fx.Int32(0)) & (raw < num_rows)
             safe = val.select(raw, fx.Int32(0))
             vm32 = _ballot32(val)
-            rb32 = safe * kv_row_stride
-            return val, vm32, rb32
+            return val, vm32, safe
 
         def issue_scales(val32, rb32):
-            sc_v4 = _raw_load_v4i32(kvp, rb32, 2 * HEAD_SIZE, 0)
+            sc_v4 = _kv_load(kv_addr, kv_row_stride, rb32, 2 * HEAD_SIZE)
             sk_my = val32.select(
                 (scale_grp == 0).select(sc_v4[0], sc_v4[1]).bitcast(fx.Float32)
                 * fx.Float32(256.0),
@@ -388,10 +399,10 @@ def _build_wd2_bn32_1bar(HAS_COUNTS: bool = True):
 
         def compute_dot(rb, sk):
             dot = fx.Vector.from_elements([fx.Float32(0.0)] * 8, fx.Float32)
-            k_a = _raw_load_v4i32(kvp, rb + k_off, 0, 0)
-            k_b = _raw_load_v4i32(kvp, rb + k_off, 16, 0)
-            k_c = _raw_load_v4i32(kvp, rb + k_off, 32, 0)
-            k_d = _raw_load_v4i32(kvp, rb + k_off, 48, 0)
+            k_a = _kv_load(kv_addr, kv_row_stride, rb, k_off)
+            k_b = _kv_load(kv_addr, kv_row_stride, rb, k_off + 16)
+            k_c = _kv_load(kv_addr, kv_row_stride, rb, k_off + 32)
+            k_d = _kv_load(kv_addr, kv_row_stride, rb, k_off + 48)
             fx.rocdl.sched_barrier(0)
             for vi, kv4 in ((0, k_a), (1, k_b), (2, k_c), (3, k_d)):
                 k_bf = []
@@ -473,8 +484,8 @@ def _build_wd2_bn32_1bar(HAS_COUNTS: bool = True):
                 for j in range_constexpr(8):
                     smem_dot[dot_stage_off + (wk * 8 + j) * 32 + lane] = dot0[j]
 
-                v0_c0 = _raw_load_v4i32(kvp, rb0 + v_off, 0, 0)
-                v0_c1 = _raw_load_v4i32(kvp, rb0 + v_off, 32, 0)
+                v0_c0 = _kv_load(kv_addr, kv_row_stride, rb0, v_off)
+                v0_c1 = _kv_load(kv_addr, kv_row_stride, rb0, v_off + 32)
 
                 dot1 = compute_dot(rb1, sk1)
                 for j in range_constexpr(8):
@@ -518,19 +529,19 @@ def _build_wd2_bn32_1bar(HAS_COUNTS: bool = True):
                 tsum0 = lsum0 + lsum0.shuffle_xor(16, 32)
                 p_b0 = _pack_probs_fast(probs0, sel_p)
 
-                v0_c2 = _raw_load_v4i32(kvp, rb0 + v_off, 64, 0)
-                v0_c3 = _raw_load_v4i32(kvp, rb0 + v_off, 96, 0)
+                v0_c2 = _kv_load(kv_addr, kv_row_stride, rb0, v_off + 64)
+                v0_c3 = _kv_load(kv_addr, kv_row_stride, rb0, v_off + 96)
                 fx.rocdl.sched_barrier(0)
                 run_pv_chunk(0, v0_c0, sv0, p_b0, True, rescale)
                 run_pv_chunk(1, v0_c1, sv0, p_b0, True, rescale)
 
-                v1_c0 = _raw_load_v4i32(kvp, rb1 + v_off, 0, 0)
-                v1_c1 = _raw_load_v4i32(kvp, rb1 + v_off, 32, 0)
+                v1_c0 = _kv_load(kv_addr, kv_row_stride, rb1, v_off)
+                v1_c1 = _kv_load(kv_addr, kv_row_stride, rb1, v_off + 32)
                 fx.rocdl.sched_barrier(0)
                 run_pv_chunk(2, v0_c2, sv0, p_b0, True, rescale)
                 run_pv_chunk(3, v0_c3, sv0, p_b0, True, rescale)
 
-                sc_v4_n = _raw_load_v4i32(kvp, rb32_n, 2 * HEAD_SIZE, 0)
+                sc_v4_n = _kv_load(kv_addr, kv_row_stride, rb32_n, 2 * HEAD_SIZE)
 
                 if vmask1 != fx.Int32(0):
                     probs1 = []
@@ -551,8 +562,8 @@ def _build_wd2_bn32_1bar(HAS_COUNTS: bool = True):
                     tsum1 = lsum1 + lsum1.shuffle_xor(16, 32)
                     total[0] = total[0] * rescale + (tsum0 + tsum1)
                     p_b1 = _pack_probs_fast(probs1, sel_p)
-                    v1_c2 = _raw_load_v4i32(kvp, rb1 + v_off, 64, 0)
-                    v1_c3 = _raw_load_v4i32(kvp, rb1 + v_off, 96, 0)
+                    v1_c2 = _kv_load(kv_addr, kv_row_stride, rb1, v_off + 64)
+                    v1_c3 = _kv_load(kv_addr, kv_row_stride, rb1, v_off + 96)
                     fx.rocdl.sched_barrier(0)
                     run_pv_chunk(0, v1_c0, sv1, p_b1, False, fx.Float32(1.0))
                     run_pv_chunk(1, v1_c1, sv1, p_b1, False, fx.Float32(1.0))
@@ -612,7 +623,7 @@ def _build_wd2_bn32_1bar(HAS_COUNTS: bool = True):
     @flyc.jit
     def go(
         q_t: fx.Tensor,
-        kv_t: fx.Tensor,
+        kv_addr: fx.Int64,
         idx_t: fx.Tensor,
         cnt_t: fx.Tensor,
         out_t: fx.Tensor,
@@ -635,7 +646,7 @@ def _build_wd2_bn32_1bar(HAS_COUNTS: bool = True):
     ):
         flydsl_sparse_mqa_wd2_bn32_kernel(
             q_t,
-            kv_t,
+            kv_addr,
             idx_t,
             cnt_t,
             out_t,
@@ -676,7 +687,7 @@ def _build_wd2_bq2_tp2(HAS_COUNTS: bool = True):
     @flyc.kernel
     def flydsl_sparse_mqa_wd2_bq2_tp2_kernel(
         q_t: fx.Tensor,
-        kv_t: fx.Tensor,
+        kv_addr: fx.Int64,
         idx_t: fx.Tensor,
         cnt_t: fx.Tensor,
         out_t: fx.Tensor,
@@ -694,9 +705,9 @@ def _build_wd2_bq2_tp2(HAS_COUNTS: bool = True):
         topk: fx.Int32,
         scale_log2: fx.Float32,
     ):
-        qp, kvp, idxp, cntp, op, maxp, lsep = [
+        qp, idxp, cntp, op, maxp, lsep = [
             fx.get_iter(fx.rocdl.make_buffer_tensor(t))
-            for t in (q_t, kv_t, idx_t, cnt_t, out_t, max_t, lse_t)
+            for t in (q_t, idx_t, cnt_t, out_t, max_t, lse_t)
         ]
         shared = fx.SharedAllocator()
         lds_spaces = ir.ArrayAttr.get(
@@ -782,8 +793,8 @@ def _build_wd2_bq2_tp2(HAS_COUNTS: bool = True):
 
         def process_tile16(row_safe, row_valid, vmask_col, col_active, stage_bit):
             dot_stage_off = stage_bit * fx.Int32(DOT_STAGE_ELEMS)
-            rb = row_safe * kv_row_stride
-            sc_v4 = _raw_load_v4i32(kvp, rb, 2 * HEAD_SIZE, 0)
+            rb = row_safe
+            sc_v4 = _kv_load(kv_addr, kv_row_stride, rb, 2 * HEAD_SIZE)
             sk256 = row_valid.select(
                 (scale_grp == 0).select(sc_v4[0], sc_v4[1]).bitcast(fx.Float32)
                 * fx.Float32(256.0),
@@ -795,12 +806,12 @@ def _build_wd2_bq2_tp2(HAS_COUNTS: bool = True):
                 fx.Float32(0.0),
             )
 
-            k_a = _raw_load_v4i32(kvp, rb + k_off, 0, 0)
-            k_b = _raw_load_v4i32(kvp, rb + k_off, 16, 0)
-            k_c = _raw_load_v4i32(kvp, rb + k_off, 32, 0)
-            k_d = _raw_load_v4i32(kvp, rb + k_off, 48, 0)
-            v_c0 = _raw_load_v4i32(kvp, rb + v_off, 0, 0)
-            v_c1 = _raw_load_v4i32(kvp, rb + v_off, 32, 0)
+            k_a = _kv_load(kv_addr, kv_row_stride, rb, k_off)
+            k_b = _kv_load(kv_addr, kv_row_stride, rb, k_off + 16)
+            k_c = _kv_load(kv_addr, kv_row_stride, rb, k_off + 32)
+            k_d = _kv_load(kv_addr, kv_row_stride, rb, k_off + 48)
+            v_c0 = _kv_load(kv_addr, kv_row_stride, rb, v_off)
+            v_c1 = _kv_load(kv_addr, kv_row_stride, rb, v_off + 32)
             fx.rocdl.sched_barrier(0)
 
             dot_t = fx.Vector.from_elements([fx.Float32(0.0)] * 8, fx.Float32)
@@ -853,8 +864,8 @@ def _build_wd2_bq2_tp2(HAS_COUNTS: bool = True):
             max_logit[0] = col_active.select(next_max, cur_max)
             p_b = _pack_probs_fast(probs, sel_p)
 
-            v_c2 = _raw_load_v4i32(kvp, rb + v_off, 64, 0)
-            v_c3 = _raw_load_v4i32(kvp, rb + v_off, 96, 0)
+            v_c2 = _kv_load(kv_addr, kv_row_stride, rb, v_off + 64)
+            v_c3 = _kv_load(kv_addr, kv_row_stride, rb, v_off + 96)
             fx.rocdl.sched_barrier(0)
             for ch, vv4 in ((0, v_c0), (1, v_c1), (2, v_c2), (3, v_c3)):
                 for wj in range_constexpr(4):
@@ -958,7 +969,7 @@ def _build_wd2_bq2_tp2(HAS_COUNTS: bool = True):
     @flyc.jit
     def go(
         q_t: fx.Tensor,
-        kv_t: fx.Tensor,
+        kv_addr: fx.Int64,
         idx_t: fx.Tensor,
         cnt_t: fx.Tensor,
         out_t: fx.Tensor,
@@ -980,7 +991,7 @@ def _build_wd2_bq2_tp2(HAS_COUNTS: bool = True):
     ):
         flydsl_sparse_mqa_wd2_bq2_tp2_kernel(
             q_t,
-            kv_t,
+            kv_addr,
             idx_t,
             cnt_t,
             out_t,
@@ -1022,7 +1033,8 @@ def _can_use_flydsl_prefill(
     ):
         return False
     if (
-        kv.dtype != torch.uint8
+        kv.device != q.device
+        or kv.dtype != torch.uint8
         or kv.shape[1:] != (1, FP8_ROW_BYTES)
         or kv.stride(-1) != 1
     ):
@@ -1049,18 +1061,17 @@ def _can_use_flydsl_prefill(
         or topk_length.dtype != torch.int32
     ):
         return False
-    # 32-bit raw buffer byte-offset safety bounds
+    # The KV cache uses global loads. Other tensors use 32-bit raw buffers.
     q_max_bytes = (
         (tokens - 1) * q.stride(0) + (heads - 1) * q.stride(1) + HEAD_SIZE
     ) * 2
     out_max_bytes = (
         (tokens - 1) * out.stride(0) + (heads - 1) * out.stride(1) + HEAD_SIZE
     ) * 2
-    kv_max_bytes = (kv.shape[0] - 1) * kv.stride(0) + FP8_ROW_BYTES
+    if max(kv.shape[0], kv.stride(0)) >= (1 << 31):
+        return False
     idx_max_bytes = ((tokens - 1) * indices.stride(0) + indices.shape[-1]) * 4
-    return (
-        max(q_max_bytes, out_max_bytes, kv_max_bytes, idx_max_bytes) <= _MAX_BUF_BYTES
-    )
+    return max(q_max_bytes, out_max_bytes, idx_max_bytes) <= _MAX_BUF_BYTES
 
 
 def _flat_span_view(t: torch.Tensor, span_elems: int) -> torch.Tensor:
@@ -1087,11 +1098,15 @@ def flydsl_sparse_mqa_fp8_fwd(
     has_counts = topk_length is not None
     q_span = (tokens - 1) * q.stride(0) + (heads - 1) * q.stride(1) + HEAD_SIZE
     out_span = (tokens - 1) * out.stride(0) + (heads - 1) * out.stride(1) + HEAD_SIZE
-    kv_span = (kv.shape[0] - 1) * kv.stride(0) + FP8_ROW_BYTES
     idx_span = (tokens - 1) * indices.stride(0) + indices.shape[-1]
     q_arg = _flat_span_view(q, q_span)
     out_arg = _flat_span_view(out, out_span)
-    kv_arg = _flat_span_view(kv, kv_span)
+    logger.info_once(
+        "Using FlyDSL sparse MQA prefill on gfx1151 (%d KV rows, %d-byte stride)",
+        kv.shape[0],
+        kv.stride(0),
+    )
+    kv_arg = kv.data_ptr()
     idx_arg = _flat_span_view(indices, idx_span)
     cnt_arg = topk_length if has_counts else idx_arg
 

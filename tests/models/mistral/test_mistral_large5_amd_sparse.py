@@ -692,3 +692,51 @@ def test_rdna_fp8_prefill_dispatch(monkeypatch, tokens, heads):
     torch.testing.assert_close(actual[0], ref[0], atol=0.032, rtol=0)
     for x, y in zip(actual[1:], ref[1:]):
         torch.testing.assert_close(x, y, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("heads", [8, 16])
+def test_rdna_prefill_wide_cache(heads):
+    from vllm.models.mistral.mistral_large5.amd import sparse_mqa as ops
+
+    if not ops.GFX1151:
+        pytest.skip("requires gfx1151")
+    pytest.importorskip("flydsl")
+    fn = ops._flydsl_prefill()
+    assert fn is not None
+    torch.manual_seed(405)
+    tokens = 65
+    q = torch.randn(tokens, heads, 256, device="cuda", dtype=torch.bfloat16)
+    cache = torch.empty(2, 64, FP8_ROW_BYTES, device="cuda", dtype=torch.uint8)
+    k = torch.randn(128, 256, device="cuda", dtype=q.dtype)
+    write_fp8_rows(
+        k, torch.randn_like(k), cache, torch.arange(128, device="cuda"), scale_floor=0.0
+    )
+    compact = cache.view(128, 1, FP8_ROW_BYTES)
+    # Interleave compact rows on either side of both the signed and unsigned
+    # 32-bit byte limits. Only these rows of the large cache need initialization.
+    gap = (1 << 31) // FP8_ROW_BYTES + 1
+    large = torch.empty(
+        2 * gap + 128, 1, FP8_ROW_BYTES, device="cuda", dtype=torch.uint8
+    )
+    rows = torch.arange(128, device="cuda")
+    dest = rows + (rows % 3) * gap
+    large[dest] = compact
+    idx = torch.randint(0, 128, (tokens, 1, 128), device="cuda", dtype=torch.int32)
+    wide_idx = dest[idx.long()].int()
+
+    def run(kv, ids):
+        out = fn(q, kv, ids, 0.0625, None, torch.empty_like(q), None)
+        assert out is not None
+        return out
+
+    run(large, wide_idx)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run(large, wide_idx)
+    for x in actual:
+        x.fill_(torch.nan)
+    q.normal_()
+    graph.replay()
+    ref = run(compact, idx)
+    for a, b in zip(actual, ref):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
