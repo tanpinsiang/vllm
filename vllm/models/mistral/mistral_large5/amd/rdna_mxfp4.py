@@ -332,6 +332,15 @@ def reduce_experts(down, x, topk, output, fuse):
     return result if output is None else output.copy_(result)
 
 
+@functools.cache
+def _gfx1201_prefill():
+    try:
+        from . import gfx1201_experts
+    except ImportError:
+        return None
+    return gfx1201_experts
+
+
 def rdna_mxfp4_experts(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -390,6 +399,20 @@ def rdna_mxfp4_experts(
             bm, bn, bk = 64, 128, 64
         elif nano:
             bn, bk = (16 if tokens <= 512 else 64), 128
+        if (
+            nano
+            and width == 2048
+            and tokens >= 64
+            and w1.shape == (512, 2048, 384)
+            and s1.shape == (512, 2048, 24)
+            and w2.shape == (512, 768, 1024)
+            and s2.shape == (512, 768, 64)
+            and x.dtype == torch.bfloat16
+            and clamp_scale > 0
+        ):
+            prefill = _gfx1201_prefill()
+            if prefill is not None:
+                bm = 64
         sorted_ids, expert_ids, num_padded = moe_align_block_size(
             topk_ids.clamp_min(0), bm, w1.shape[0], pad_sorted_ids=True
         )
@@ -459,6 +482,8 @@ def rdna_mxfp4_experts(
     if prefill is not None and topk == 10 and x.dtype == torch.bfloat16:
         if output is None:
             output = x.new_empty(x.shape)
-        if prefill.flydsl_sum_top10(down, tokens, hidden, output):
+        if output.shape == x.shape and prefill.flydsl_sum_top10(
+            down, tokens, hidden, output
+        ):
             return output
     return reduce_experts(down, x, topk, output, (GFX1151 or GFX1201) and decode)
