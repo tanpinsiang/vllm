@@ -62,8 +62,10 @@ def test_rdna_mxfp8_decode_codes():
         torch.testing.assert_close(expanded, expected, atol=0, rtol=0, equal_nan=True)
 
 
-@pytest.mark.parametrize("k", [3072, 4096, 6144, 12288])
+@pytest.mark.parametrize("k", [2048, 3072, 4096, 6144, 12288])
 def test_rdna_mxfp8_linear(k):
+    from vllm.platforms.rocm import on_gfx1201
+
     torch.manual_seed(42)
     # Binary fractions with small integer numerators keep every possible
     # partial sum exact in FP32. Require identical BF16 rounding, including bias.
@@ -73,15 +75,15 @@ def test_rdna_mxfp8_linear(k):
     s = torch.randint(124, 128, (n, k // 32), device="cuda", dtype=torch.uint8)
     expanded = dequant_mxfp8_to_bf16(w, s)
     layer, kernel = _linear(w, s)
-    x = (torch.randint(-8, 9, (17, k + 1), device="cuda") / 8).bfloat16()
+    x = (torch.randint(-8, 9, (48, k + 1), device="cuda") / 8).bfloat16()
     bias = (torch.randint(-8, 9, (n,), device="cuda") / 8).bfloat16()
     # Avoid device GEMM rounding in the reference at BF16 halfway points.
     reference = F.linear(x[:, :k].double(), expanded.double())
-    for m in (0, 1, 2, 3, 4, 5, 8, 16, 17):
+    for m in (0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 24, 33, 48):
         a = x[None, :m, :k]
         b = bias if m % 2 else None
         actual = kernel.apply_weights(layer, a, b)
-        if 0 < m <= 16:
+        if m and (m <= 16 or on_gfx1201()):
             y = reference[None, :m]
             expected = (y if b is None else y + b).bfloat16()
         else:
@@ -89,24 +91,26 @@ def test_rdna_mxfp8_linear(k):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("k", [3072, 4096])
-def test_rdna_mxfp8_four_rows(k):
-    # Exercise the four-row tiles with general BF16 inputs. Permit only
+@pytest.mark.parametrize("k", [2048, 3072, 4096])
+@pytest.mark.parametrize("m", [4, 8, 12, 24, 48])
+def test_rdna_mxfp8_decode_rows(k, m):
+    # Exercise decode tiles with general BF16 inputs. Permit only
     # FP32 reduction noise *before* the final BF16 rounding.
     torch.manual_seed(42)
     n = 3072
-    x = torch.randn(4, k, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     q = torch.randint(256, (n, k), device="cuda", dtype=torch.uint8)
     q.masked_fill_((q & 127) == 127, 0)
     w = q.view(torch.float8_e4m3fn)
     s = torch.randint(110, 118, (n, k // 32), device="cuda", dtype=torch.uint8)
     ref = F.linear(x.double(), dequant_mxfp8_to_bf16(w, s).double())
-    actual = rdna_gemv(x, w, s)
+    layer, kernel = _linear(w, s)
+    actual = kernel.apply_weights(layer, x)
     lower, upper = (ref - 4e-6).bfloat16(), (ref + 4e-6).bfloat16()
     torch.testing.assert_close(actual, actual.clamp(lower, upper), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("m", [1, 2, 3, 4])
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 6, 8])
 def test_rdna_bf16_logits(m):
     torch.manual_seed(42)
     x = torch.randn(m, 3072, device="cuda", dtype=torch.bfloat16)

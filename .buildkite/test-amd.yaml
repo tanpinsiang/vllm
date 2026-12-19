@@ -6628,6 +6628,21 @@ steps:
   - pytest -v -s tests/kernels/attention/test_triton_unified_attention.py
   - pytest -v -s tests/quantization/test_per_token_kv_cache.py tests/kernels/ultraquant
 
+- label: ":amd: (R9700) TP2 all-reduce"
+  timeout_in_minutes: 10
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  num_gpus: 2
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/distributed/device_communicators/
+  - vllm/platforms/rocm.py
+  - tests/distributed/test_rdna_all_reduce.py
+  commands:
+  - pytest -v -s tests/distributed/test_rdna_all_reduce.py
+
 - label: ":amd: (R9700) Attention Kernels"
   timeout_in_minutes: 60
   mirror_hardwares: [amdexperimental, amdproduction, amddevlab]

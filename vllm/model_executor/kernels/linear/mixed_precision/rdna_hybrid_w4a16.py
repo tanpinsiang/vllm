@@ -780,6 +780,27 @@ def _rdna_hybrid_w4a16_apply_impl(
         with _profile_scope(f"wvsplitk_int4 {M}x{N}x{K} g={group_size} {symmetry}"):
             return ops.wvSplitK_int4_g(w_q, x_2d, w_s, cu_count, group_size, w_zp, bias)
 
+    # Narrow HIP launches beat the Triton fallback for the INT4 draft head.
+    if (
+        MAX_SKINNY_BATCH_SIZE < M <= (3 if N == 131072 else 2) * MAX_SKINNY_BATCH_SIZE
+        and N in (131072, 262144)
+        and (K, group_size) == (3072, 32)
+        and w_zp is not None
+        and x_2d.dtype == torch.bfloat16
+        and current_platform.is_rocm()
+    ):
+        from vllm.platforms.rocm import on_gfx1201
+
+        if on_gfx1201():
+            return torch.cat(
+                [
+                    ops.wvSplitK_int4_g(
+                        w_q, part, w_s, cu_count, group_size, w_zp, bias
+                    )
+                    for part in x_2d.split(MAX_SKINNY_BATCH_SIZE)
+                ]
+            )
+
     if w_dequant is not None and MIN_DENSE_M[x_2d.dtype] <= M:
         with _profile_scope(f"hybrid_dequant_w4a16 {M}x{N}x{K}"):
             return rocm_unquantized_gemm_impl(x_2d, w_dequant, bias)

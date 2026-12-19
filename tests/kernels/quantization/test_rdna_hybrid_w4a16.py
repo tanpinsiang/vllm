@@ -19,7 +19,7 @@ if not current_platform.is_rocm():
 
 pytest.importorskip("triton")
 
-from vllm.platforms.rocm import on_gfx1x, on_gfx115x, on_gfx1151  # noqa: E402
+from vllm.platforms.rocm import on_gfx1x, on_gfx115x, on_gfx1151, on_gfx1201  # noqa: E402
 
 device = "cuda"
 
@@ -1272,6 +1272,27 @@ def test_process_weights_pads_cliff_rows(K, expected_weight_stride, layout, dist
     )
     # Metadata is untouched by this change.
     assert layer.weight_scale.is_contiguous()
+
+
+@pytest.mark.skipif(not on_gfx1201(), reason="Split draft head requires gfx1201")
+@pytest.mark.parametrize("n,m", [(262144, 8), (131072, 8), (131072, 12)])
+def test_rdna_split_draft_head_matches_triton(n, m):
+    from vllm.utils.platform_utils import num_compute_units
+
+    set_random_seed(42)
+    k, group = 3072, 32
+    # Binary fractions keep the partial sums exact across the HIP row split.
+    x = (torch.randint(-8, 9, (m, k), device=device) / 16).bfloat16()
+    packed = torch.randint(-128, 128, (n, k // 2), dtype=torch.int8, device=device)
+    zp = torch.randint(
+        -(2**31), 2**31, (n // 8, k // group), dtype=torch.int32, device=device
+    )
+    s = (torch.randint(1, 17, (n, k // group), device=device) / 1024).bfloat16()
+    actual = torch.ops.vllm.rdna_hybrid_w4a16_apply(
+        x, packed, s, zp, None, num_compute_units(), group
+    )
+    ref = triton_w4a16_skinny_fmt_gemm(x, packed.view(torch.int32), s, group, zp=zp)
+    torch.testing.assert_close(actual, ref, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")

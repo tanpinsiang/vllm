@@ -257,8 +257,23 @@ def rdna():
         pytest.skip("requires gfx1151 or gfx120x")
 
 
-@pytest.fixture(scope="module")
-def nano_experts(rdna):
+@pytest.mark.skipif(not rdna_decode.GFX1201, reason="requires gfx1201")
+def test_nano_router_matches_single_token():
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import (
+        fp32_router_gemm_dispatch_impl as router,
+    )
+
+    torch.manual_seed(150)
+    x = torch.randn(4, 3072, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(512, 3072, device="cuda", dtype=torch.float32)
+    expected = torch.cat([router(row, w, False) for row in x.split(1)])
+    for rows in (2, 3, 4, 8, 24, 48, 92, 4096):
+        batch = x.repeat((rows + 3) // 4, 1)[:rows]
+        assert torch.equal(router(batch, w, False)[:4], expected[:rows])
+
+
+@pytest.fixture(scope="module", params=[2048, 4096])
+def nano_experts(rdna, request):
     torch.manual_seed(42)
 
     def packed(n, k):
@@ -266,7 +281,7 @@ def nano_experts(rdna):
         s = torch.randint(119, 124, (512, n, k // 32), dtype=torch.uint8, device="cuda")
         return w, s
 
-    return *packed(4096, 768), *packed(768, 4096)
+    return *packed(request.param, 768), *packed(768, request.param)
 
 
 @triton.jit(do_not_specialize=["m"])
@@ -283,13 +298,14 @@ def _dense_wmma_gate(x, w, out, m, N: tl.constexpr, K: tl.constexpr):
     tl.store(out + rows[:, None] * N + cols[None, :], acc, rows[:, None] < m)
 
 
-@pytest.mark.parametrize("tokens", [1, 2, 4, 8, 16, 33, 48, 49, 256, 1024, 2048])
+@pytest.mark.parametrize("tokens", [1, 2, 3, 4, 8, 16, 24, 33, 48, 49, 256, 1024, 2048])
 def test_rdna_nano_mxfp4_experts(nano_experts, tokens):
     from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
         dequantize_mxfp4_e8m0,
     )
     from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import (
         GFX1151,
+        GFX1201,
         _flydsl_decode,
         rdna_mxfp4_experts,
     )
@@ -308,6 +324,9 @@ def test_rdna_nano_mxfp4_experts(nano_experts, tokens):
     actual = torch.empty_like(x)
     rdna_mxfp4_experts(x, w1, s1, w2, s2, ids.cuda(), weights, 16.0, output=actual)
 
+    grouped = (
+        GFX1201 or (GFX1151 and w1.shape[1] == 4096)
+    ) and _flydsl_decode() is not None
     # Dequantize one routed expert at a time to bound reference memory.
     ref = torch.zeros(tokens, 10, 768, device="cuda")
     for e in pool.tolist():
@@ -318,7 +337,7 @@ def test_rdna_nano_mxfp4_experts(nano_experts, tokens):
         down = dequantize_mxfp4_e8m0(w2[e], s2[e], torch.float32)
         a = x[rows]
         gate = a.float() @ up.T
-        if tokens > (48 if GFX1151 and _flydsl_decode() is not None else 16):
+        if tokens > (48 if grouped else 16):
             # Bound WMMA error by half a product step. Only use its rounding
             # for FP32 gates exactly halfway between adjacent BF16 values.
             m, n = gate.shape
@@ -338,12 +357,16 @@ def test_rdna_nano_mxfp4_experts(nano_experts, tokens):
 def test_rdna_grouped_experts_replay(nano_experts):
     from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import (
         GFX1151,
+        GFX1201,
         _flydsl_decode,
         rdna_mxfp4_experts,
     )
 
-    if not GFX1151 or _flydsl_decode() is None:
-        pytest.skip("requires gfx1151 and FlyDSL")
+    if (
+        not (GFX1201 or (GFX1151 and nano_experts[0].shape[1] == 4096))
+        or _flydsl_decode() is None
+    ):
+        pytest.skip("requires grouped FlyDSL")
     torch.manual_seed(42)
     x = torch.randn(16, 768, device="cuda", dtype=torch.bfloat16)
     weights = torch.rand(16, 10, device="cuda").softmax(-1)
