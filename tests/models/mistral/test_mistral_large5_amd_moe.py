@@ -253,7 +253,7 @@ def _dense_wmma_gate(x, w, out, m, N: tl.constexpr, K: tl.constexpr):
     tl.store(out + rows[:, None] * N + cols[None, :], acc, rows[:, None] < m)
 
 
-@pytest.mark.parametrize("tokens", [1, 2, 4, 8, 16, 33, 256])
+@pytest.mark.parametrize("tokens", [1, 2, 4, 8, 16, 33, 256, 1024, 2048])
 def test_rdna_nano_mxfp4_experts(nano_experts, tokens):
     from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
         dequantize_mxfp4_e8m0,

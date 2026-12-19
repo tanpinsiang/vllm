@@ -3,9 +3,30 @@
 
 from typing import Any
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx1151
+
+    _CHANNEL_FIRST = tl.constexpr(on_gfx1151())
+else:
+    _CHANNEL_FIRST = tl.constexpr(False)
+
 _autotuned_configs: dict[tuple, Any] = {}
+
+
+@triton.jit
+def chunk_channel_ids(AXIS: tl.constexpr):
+    """Schedule adjacent heads or channels together on Strix Halo."""
+    chunk = tl.program_id(AXIS)
+    channel = tl.program_id(AXIS + 1)
+    if _CHANNEL_FIRST:
+        # Consecutive time chunks otherwise stride across the same memory
+        # channels. Keep the original grid limits for long sequences.
+        n = tl.num_programs(AXIS + 1)
+        chunk, channel = tl.swizzle2d(chunk, channel, tl.num_programs(AXIS), n, n)
+    return chunk, channel
 
 
 def launch_autotuned(kernel: Any, grid: Any, **kwargs) -> None:

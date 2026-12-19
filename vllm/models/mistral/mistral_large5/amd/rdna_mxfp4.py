@@ -37,17 +37,6 @@ def _scale(scales):
 
 
 @triton.jit
-def _unpack(packed, scales, BN: tl.constexpr, BK: tl.constexpr):
-    scale = _scale(scales)
-    scale = tl.reshape(
-        tl.broadcast_to(scale[:, :, None], (BN, BK // 32, 16)), (BN, BK // 2)
-    )
-    lo = _e2m1_to_f32(packed & 15) * scale
-    hi = _e2m1_to_f32(packed >> 4) * scale
-    return tl.reshape(tl.join(lo, hi), (BN, BK))
-
-
-@triton.jit
 def _perm(hi, lo, selectors):
     return tl.inline_asm_elementwise(
         "v_perm_b32 $0, $1, $2, $3",
@@ -57,6 +46,27 @@ def _perm(hi, lo, selectors):
         is_pure=True,
         pack=1,
     )
+
+
+@triton.jit
+def _unpack(packed, scales, BN: tl.constexpr, BK: tl.constexpr, USE_PERM: tl.constexpr):
+    scale = _scale(scales)
+    scale = tl.reshape(
+        tl.broadcast_to(scale[:, :, None], (BN, BK // 32, 16)), (BN, BK // 2)
+    )
+    if USE_PERM:
+        # Spread both nibbles into the low bits of separate halfwords.
+        pair = packed * 0x1001
+        mag = pair & 0x00070007
+        hi = _perm(0x40404040, 0x3F3F3F00, mag)
+        lo = _perm(0xC0804000, 0xC0800000, mag)
+        bits = _perm(hi, lo, 0x06020400) | ((pair & 0x00080008) << 12)
+        even = (bits << 16).to(tl.float32, bitcast=True)
+        odd = (bits & 0xFFFF0000).to(tl.float32, bitcast=True)
+    else:
+        even = _e2m1_to_f32(packed & 15)
+        odd = _e2m1_to_f32(packed >> 4)
+    return tl.reshape(tl.join(even * scale, odd * scale), (BN, BK))
 
 
 @triton.jit
@@ -198,15 +208,17 @@ def _expert_matmul(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    PREFILL_1151: tl.constexpr,
 ):
-    block = tl.program_id(0)
+    # Neighboring N tiles share the same gathered activation rows.
+    block = tl.program_id(1 if PREFILL_1151 else 0)
     if block * BM >= tl.load(num_padded):
         return
     routes = tl.load(sorted_ids + block * BM + tl.arange(0, BM)).to(tl.int64)
     expert = tl.load(expert_ids + block)
     live = routes < num_routes
     rows = routes if DOWN else routes // TOPK
-    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    n = tl.program_id(0 if PREFILL_1151 else 1) * BN + tl.arange(0, BN)
     wr = expert.to(tl.int64) * N + n
     acc = tl.zeros((BM, BN), tl.float32)
     for start in range(0, K, BK):
@@ -228,7 +240,7 @@ def _expert_matmul(
             (n[:, None] < N) & (ks[None, :] < K // 32),
             other=127,
         ).to(tl.int32)
-        tile = _unpack(packed, s, BN, BK)
+        tile = _unpack(packed, s, BN, BK, PREFILL_1151)
         acc = tl.dot(x, tl.trans(tile.to(tl.bfloat16)), acc)
 
     if DOWN:
@@ -279,6 +291,11 @@ def rdna_mxfp4_experts(
     decode = tokens <= 16
     if not decode:
         bm, bn, bk = 16, 64, 64
+        if GFX1151:
+            if routes >= 32 * w1.shape[0]:
+                bm = 64
+            elif routes >= 16 * w1.shape[0]:
+                bm = 32
         sorted_ids, expert_ids, num_padded = moe_align_block_size(
             topk_ids.clamp_min(0), bm, w1.shape[0], pad_sorted_ids=True
         )
@@ -291,7 +308,10 @@ def rdna_mxfp4_experts(
         if decode:
             _decode_matmul(a, w, scales, out, topk_ids, topk_weights, clamp_scale, down)
             return out
-        _expert_matmul[(blocks, triton.cdiv(n, bn))](
+        n_tiles = triton.cdiv(n, bn)
+        n_first = GFX1151 and blocks <= 65535
+        grid = (n_tiles, blocks) if n_first else (blocks, n_tiles)
+        _expert_matmul[grid](
             a,
             w,
             scales,
@@ -310,6 +330,7 @@ def rdna_mxfp4_experts(
             bm,
             bn,
             bk,
+            n_first,
             num_warps=4,
         )
         return out

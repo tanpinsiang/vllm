@@ -4,7 +4,9 @@
 
 import torch
 
+from vllm.model_executor.kernels.linear.mxfp8.rdna import rdna_e4m3_to_float
 from vllm.models.mistral.mistral_large5.amd import is_rdna
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     GROUP_SIZE,
@@ -71,6 +73,7 @@ def _read_half(
     V: tl.constexpr,
     FP8: tl.constexpr,
     K4V4: tl.constexpr,
+    FAST_FP8: tl.constexpr = False,
 ):
     part = _D if V else 0
     addr = cache + row[:, None] + part + cols[None, :]
@@ -82,11 +85,11 @@ def _read_half(
         scale = tl.load(scales + V, valid, 0).to(tl.float32) * _INV_LUT_ONE
         result = (code * scale[:, None]).to(tl.bfloat16)
     elif FP8:
-        x = (
-            tl.load(addr, valid[:, None], 0)
-            .to(tl.float8e4nv, bitcast=True)
-            .to(tl.float32)
-        )
+        q = tl.load(addr, valid[:, None], 0)
+        if FAST_FP8:
+            x = rdna_e4m3_to_float(q)
+        else:
+            x = q.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         scale = tl.load(
             scale_ptr.to(tl.pointer_type(tl.float32))
             + row[:, None] // 4
@@ -133,6 +136,7 @@ def _sparse_mqa(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     RDNA: tl.constexpr,
+    FAST_FP8: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     heads = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
@@ -177,7 +181,9 @@ def _sparse_mqa(
             for start in range(0, _D, 32):
                 d = start + tl.arange(0, 32)
                 query = tl.load(q_rows + d[None, :], head_mask[:, None], 0)
-                k = _read_half(cache, scale_ptr, row, d, valid, False, FP8, K4V4)
+                k = _read_half(
+                    cache, scale_ptr, row, d, valid, False, FP8, K4V4, FAST_FP8
+                )
                 dot = tl.dot(query, tl.trans(k), dot)
             logits = dot * scale_log2
         else:
@@ -189,7 +195,7 @@ def _sparse_mqa(
         safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
         rescale = tl.exp2(max_logit - safe_max)
         probs = tl.where(mask, tl.exp2(logits - safe_max[:, None]), 0.0)
-        v = _read_half(cache, scale_ptr, row, cols, valid, True, FP8, K4V4)
+        v = _read_half(cache, scale_ptr, row, cols, valid, True, FP8, K4V4, FAST_FP8)
         acc = acc * rescale[:, None] + tl.dot(probs.to(tl.bfloat16), v)
         total = total * rescale + tl.sum(probs, 1)
         max_logit = next_max
@@ -298,6 +304,7 @@ def _run_sparse_mqa(
         )
         dst_max = torch.empty_like(dst_lse)
     rdna = is_rdna()
+    fast_fp8 = GFX1151 and fp8 and tokens > 16
     _sparse_mqa[(tokens, groups, num_splits)](
         q,
         kv,
@@ -329,7 +336,8 @@ def _run_sparse_mqa(
         BLOCK_H=_BLOCK_H,
         BLOCK_N=16 if rdna else _BLOCK_N,
         RDNA=rdna,
-        num_warps=8 if rdna else 4,
+        FAST_FP8=fast_fp8,
+        num_warps=2 if fast_fp8 else (8 if rdna else 4),
         num_stages=1,
         matrix_instr_nonkdim=16,
     )

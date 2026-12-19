@@ -40,13 +40,18 @@ def _flydsl_gemv():
 
 
 @triton.jit
-def _expand_mxfp8(q, s, BLOCK_K: tl.constexpr):
+def rdna_e4m3_to_float(q):
     # Align E4M3's mantissa and sign in half. Correcting the exponent bias
     # after widening also handles E4M3 subnormals.
     b = q.to(tl.uint16)
     bits = ((b & 127) << 7) | ((b & 128) << 8)
     f = bits.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32) * 256.0
-    f = tl.where((b & 127) == 127, float("nan"), f)
+    return tl.where((b & 127) == 127, float("nan"), f)
+
+
+@triton.jit
+def _expand_mxfp8(q, s, BLOCK_K: tl.constexpr):
+    f = rdna_e4m3_to_float(q)
     # E8M0 zero denotes 2**-127, a subnormal in FP32.
     scale = tl.where(s == 0, 0x00400000, s.to(tl.int32) << 23)
     w = tl.reshape(f, (BLOCK_K // 32, 32)) * scale.to(tl.float32, bitcast=True)[:, None]

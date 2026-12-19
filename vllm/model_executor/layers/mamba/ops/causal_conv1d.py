@@ -8,6 +8,7 @@
 import numpy as np
 import torch
 
+from vllm.model_executor.layers.mamba.ops.triton_helpers import chunk_channel_ids
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
@@ -69,11 +70,12 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     # rather than mixing sequences - to make updating initial_states across sequences efficiently
 
     # single-sequence id
-    idx_seq = tl.load(batch_ptr + tl.program_id(0)).to(tl.int64)
-    chunk_offset = tl.load(token_chunk_offset_ptr + tl.program_id(0))
+    chunk, channel = chunk_channel_ids(0)
+    idx_seq = tl.load(batch_ptr + chunk).to(tl.int64)
+    chunk_offset = tl.load(token_chunk_offset_ptr + chunk)
 
     # BLOCK_N elements along the feature-dimension (channel)
-    idx_feats = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    idx_feats = channel * BLOCK_N + tl.arange(0, BLOCK_N)
 
     if idx_seq == pad_slot_id:
         if launch_pdl:

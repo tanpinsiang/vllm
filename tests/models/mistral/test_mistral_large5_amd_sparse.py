@@ -150,6 +150,21 @@ def test_sparse_mqa_packed_rows(heads: int, splits: int, fp8: bool):
     assert torch.isposinf(lse[2]).all()
     assert torch.isneginf(maxima[2]).all()
 
+    if fp8 and splits == 1:
+        # Cross the prefill dispatch boundary with the same packed rows.
+        prefill = fn(
+            q.repeat(6, 1, 1),
+            rows.unsqueeze(1),
+            indices.repeat(6, 1).unsqueeze(1),
+            256**-0.5,
+            topk_length=counts.repeat(6),
+            num_splits=1,
+        )
+        for actual, expected in zip(prefill, (out, maxima, lse), strict=True):
+            torch.testing.assert_close(
+                actual.view(6, *expected.shape), expected.expand(6, *expected.shape)
+            )
+
 
 def test_fp8_indexer_block_flat_q_weight_scale_and_padding():
     torch.manual_seed(12)

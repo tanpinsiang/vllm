@@ -12,6 +12,7 @@
 
 import torch
 
+from vllm.model_executor.layers.mamba.ops.triton_helpers import chunk_channel_ids
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -81,11 +82,9 @@ def chunk_fwd_kernel_o(
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_v, i_t, i_bh = (
-        tl.program_id(0),
-        tl.program_id(1).to(tl.int64),
-        tl.program_id(2).to(tl.int64),
-    )
+    i_v = tl.program_id(0)
+    i_t, i_bh = chunk_channel_ids(1)
+    i_t, i_bh = i_t.to(tl.int64), i_bh.to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
 
     if IS_VARLEN:

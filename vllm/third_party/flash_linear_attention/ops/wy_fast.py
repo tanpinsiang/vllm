@@ -11,6 +11,7 @@
 
 import torch
 
+from vllm.model_executor.layers.mamba.ops.triton_helpers import chunk_channel_ids
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
@@ -47,7 +48,8 @@ def recompute_w_u_fwd_kernel(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    i_t, i_bh = chunk_channel_ids(0)
+    i_t, i_bh = i_t.to(tl.int64), i_bh.to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
