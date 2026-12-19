@@ -796,3 +796,100 @@ def test_rdna_sparse_decode_replay(rows, monkeypatch):
                 ]
             )
             assert torch.equal(single, out)
+
+
+@pytest.mark.parametrize("rows", [1, 4])
+def test_rdna_indexer_replay_and_rollback(monkeypatch, rows):
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.utils.torch_utils import _encode_layer_name
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepSeekV32IndexerDecodeMetadata,
+        DeepseekV32IndexerMetadata,
+    )
+
+    if not rocm_aiter_mla_sparse._ON_GFX1151:
+        pytest.skip("requires gfx1151")
+    pytest.importorskip("flydsl")
+    from vllm.v1.attention.ops.flydsl_kernels import rdna_indexer
+
+    width = 8192
+    torch.manual_seed(42)
+    with torch.device("cuda"):
+        x = torch.randn(rows, 3072, dtype=torch.bfloat16)
+        cache = torch.empty(width // 64, 128, 132, dtype=torch.uint8)[:, :64]
+        _write_indexer_k(
+            torch.randn(width, 128, dtype=x.dtype), cache, torch.arange(width), 1e-10
+        )
+        q, weights = _indexer_q_quant_scale(
+            torch.randn(rows, 4, 128, dtype=x.dtype),
+            torch.randn(rows, 4, dtype=x.dtype),
+            4,
+            0.125,
+            1e-10,
+        )
+        scores = torch.empty(rows, width)
+        topk = torch.empty(rows, 2048, dtype=torch.int32)
+        lengths = torch.ones(rows, dtype=torch.int32)
+        slots = torch.zeros(rows, dtype=torch.long)
+        table = torch.arange(width // 64, dtype=torch.int32).repeat(rows, 1)
+        decode = DeepSeekV32IndexerDecodeMetadata(
+            table, lengths, torch.ones_like(lengths), False, torch.empty(0)
+        )
+    meta = DeepseekV32IndexerMetadata(lengths, width, slots, rows, rows, 0, 0, decode)
+    ctx = ForwardContext({}, {"index": meta}, {})
+    prefix = _encode_layer_name("index")
+    monkeypatch.setattr(
+        rocm_aiter_mla_sparse, "_decode_logits_workspace", lambda *_: scores
+    )
+
+    def run():
+        rocm_aiter_mla_sparse.rocm_aiter_sparse_attn_indexer(
+            x,
+            prefix,
+            cache,
+            q,
+            None,
+            weights,
+            128,
+            "ue8m0",
+            2048,
+            128,
+            width,
+            width,
+            topk,
+            skip_k_cache_insert=True,
+            cache_layout="NORMAL",
+            stable_topk=True,
+        )
+
+    rdna_indexer.warmup(q.device, 2048, True)
+    with override_forward_context(ctx):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+    original = weights.clone()
+    for end in (0, 2047, 2048, 2049, width, 2047, 2049, width):
+        weights.copy_(original)
+        lengths.copy_(torch.arange(end - rows + 1, end + 1).clamp_min(0))
+        if end == 2049:
+            weights.zero_()  # Force a tie across the selection boundary.
+        scores.fill_(torch.nan)
+        topk.fill_(-2)
+        graph.replay()
+        first = topk.clone()
+        topk.fill_(-3)
+        graph.replay()
+        assert torch.equal(topk, first)
+        for i, length in enumerate(lengths.tolist()):
+            if length <= 2048:
+                assert scores[i].isnan().all()
+                assert torch.equal(
+                    topk[i, :length], torch.arange(length, device="cuda")
+                )
+                assert (topk[i, length:] == -1).all()
+            else:
+                row = scores[i, :length]
+                assert row.isfinite().all()
+                winners = row.argsort(descending=True, stable=True)[:2048]
+                assert torch.equal(topk[i], winners.sort().values)

@@ -61,6 +61,15 @@ FP8_DTYPE = current_platform.fp8_dtype()
 _USE_FUSED_PAGED_MQA_LOGITS = _ON_GFX942 or _ON_GFX950 or _ON_RDNA
 
 
+@functools.cache
+def _rdna_indexer():
+    try:
+        from vllm.v1.attention.ops.flydsl_kernels import rdna_indexer
+    except ImportError:
+        return None
+    return rdna_indexer
+
+
 def _decode_logits_workspace(num_rows: int, max_model_len: int) -> torch.Tensor:
     from vllm.model_executor.layers.indexer_topk import RADIX_TOPK_WORKSPACE_SIZE
 
@@ -1603,8 +1612,27 @@ def rocm_aiter_sparse_attn_indexer(
     from vllm.utils.torch_utils import _resolve_layer_name
 
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
-    # assert isinstance(attn_metadata, dict)
+    rdna = None
+    if (
+        _ON_GFX1151
+        and cache_layout == "NORMAL"
+        and q_fp8.shape[1:] == (4, 128)
+        and q_fp8.dtype == torch.float8_e4m3fn
+        and q_fp8.stride(-1) == 1
+        and weights.dtype == torch.float32
+        and weights.shape[1:] == (4,)
+        and weights.stride(-1) == 1
+        and 0 < topk_tokens <= 2048
+        and topk_tokens % 4 == 0
+        and topk_indices_buffer is not None
+        and topk_indices_buffer.dtype == torch.int32
+        and topk_indices_buffer.stride(-1) == 1
+    ):
+        rdna = _rdna_indexer()
+    skip_short = candidate_blocks is None and dcp_world_size == 1
     if not isinstance(attn_metadata, dict):
+        if rdna is not None:
+            rdna.warmup(q_fp8.device, topk_tokens, skip_short)
         # Profiling early-exit: reserve memory to account for runtime
         # allocations. Must be in the real impl, not the fake impl —
         # torch.compile calls the fake impl under FakeTensor mode where
@@ -1696,7 +1724,24 @@ def rocm_aiter_sparse_attn_indexer(
     has_prefill = layer_attn_metadata.num_prefills > 0
     num_decode_tokens = layer_attn_metadata.num_decode_tokens
     pcp_partitioned = layer_attn_metadata.pcp_partitioned
-    topk_indices_buffer[: hidden_states.shape[0]] = -1
+    decode = layer_attn_metadata.decode
+    if rdna is not None and not (
+        has_decode
+        and decode is not None
+        and kv_cache.shape[1:] == (64, 132)
+        and kv_cache.dtype == torch.uint8
+        and kv_cache.stride(0) % 16 == 0
+        and kv_cache.storage_offset() % 16 == 0
+        and kv_cache.stride(1) == 132
+        and kv_cache.stride(-1) == 1
+        and decode.seq_lens.dtype == torch.int32
+        and decode.block_table.dtype == torch.int32
+        and decode.block_table.stride(-1) == 1
+    ):
+        rdna = None
+    # The stable decoder also writes the -1 tail of each row.
+    if rdna is None or has_prefill or num_decode_tokens != hidden_states.shape[0]:
+        topk_indices_buffer[: hidden_states.shape[0]] = -1
     # The unstable top-k kernels emit in atomic order and pick among tied
     # scores at random. The sparse attention sums in index order, so outputs
     # past index_topk keys then differ run to run. AITER's stable emit fixes
@@ -1933,18 +1978,32 @@ def rocm_aiter_sparse_attn_indexer(
         assert batch_size == decode_metadata.seq_lens.shape[0]
         num_padded_tokens = batch_size * next_n
 
-        logits = rocm_fp8_paged_mqa_logits(
-            padded_q_fp8_decode_tokens,
-            kv_cache,
-            weights[:num_padded_tokens],
-            decode_metadata.seq_lens,
-            decode_metadata.block_table,
-            decode_metadata.schedule_metadata,
-            max_model_len=decode_max_model_len,
-            compress_ratio=compress_ratio,
-            cache_layout=cache_layout,
-            dcp_world_size=dcp_world_size,
-        )
+        if rdna is not None:
+            logits = rdna.flydsl_fp8_paged_mqa_logits(
+                padded_q_fp8_decode_tokens,
+                kv_cache,
+                weights[:num_padded_tokens],
+                decode_metadata.seq_lens,
+                decode_metadata.block_table,
+                decode_max_model_len,
+                out_logits=_decode_logits_workspace(
+                    num_padded_tokens, decode_max_model_len
+                ),
+                skip_short_topk=topk_tokens if skip_short else 0,
+            )
+        else:
+            logits = rocm_fp8_paged_mqa_logits(
+                padded_q_fp8_decode_tokens,
+                kv_cache,
+                weights[:num_padded_tokens],
+                decode_metadata.seq_lens,
+                decode_metadata.block_table,
+                decode_metadata.schedule_metadata,
+                max_model_len=decode_max_model_len,
+                compress_ratio=compress_ratio,
+                cache_layout=cache_layout,
+                dcp_world_size=dcp_world_size,
+            )
 
         if candidate_blocks is not None:
             from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -1988,7 +2047,18 @@ def rocm_aiter_sparse_attn_indexer(
             max_compressed_seq_len = decode_max_model_len
         else:
             max_compressed_seq_len = layer_attn_metadata.max_seq_len // compress_ratio
-        if stable_topk or (
+        if rdna is not None:
+            rdna.flydsl_stable_top_k_per_row_decode(
+                logits,
+                next_n,
+                decode_metadata.seq_lens,
+                topk_indices,
+                num_rows,
+                logits.stride(0),
+                1,
+                topk_tokens,
+            )
+        elif stable_topk or (
             rocm_aiter_ops.is_indexer_top_k_supported(
                 is_prefill=False,
                 compress_ratio=compress_ratio,
