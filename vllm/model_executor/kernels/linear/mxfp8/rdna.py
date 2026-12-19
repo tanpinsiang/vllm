@@ -357,12 +357,20 @@ def _wmma_rows(n: int, k: int, panel: bool) -> range:
     if (
         mode == "off"
         or envs.VLLM_BATCH_INVARIANT
-        or not (_ON_GFX1151 or (_ON_GFX1201 and mode == "on"))
+        or not (_ON_GFX1151 or _ON_GFX1201)
         or n % 16
         or k % 128
         or n * k >= 2**31
     ):
         return range(0)
+    if _ON_GFX1201:
+        if not panel and (
+            (k == 3072 and n in (512, 2048, 2560, 3072, 6144))
+            or (n == 3072 and k in (2048, 6144))
+        ):
+            return range(9 if n == 512 else 8, 49)
+        if mode != "on":
+            return range(0)
     # Preserve the existing reduction through 16 rows on Strix. Only narrow
     # panels and the row-major 3072x4096 use the same 128-column K stagger.
     if _ON_GFX1151 and not panel and (n, k) != (3072, 4096):

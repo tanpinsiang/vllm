@@ -28,6 +28,20 @@ _SIGN_HI16 = 0x80008000 - (1 << 32)
 _GFX12 = on_gfx1201()
 
 
+def _cvt_f32_fp8(word_i32, byte_sel: int):
+    """RDNA4 (gfx12) hardware OCP E4M3FN byte -> FP32 (`v_cvt_f32_fp8`)."""
+    f32 = fx.Float32.ir_type
+    return fx.Float32(
+        llvm.call_intrinsic(
+            f32,
+            "llvm.amdgcn.cvt.f32.fp8",
+            [fx.Int32(word_i32).ir_value(), fx.Int32(byte_sel).ir_value()],
+            [],
+            [],
+        )
+    )
+
+
 def _wmma_bf16(a, b, c):
     # ROCDL selects the gfx12 overload for 8-element wave32 operands.
     ty = ir.VectorType.get([8 if _GFX12 else 16], ir.IntegerType.get_signless(16))
@@ -60,6 +74,20 @@ def _select_config(m: int, n: int, k: int, panel: bool) -> tuple[int, int, bool,
         # Match the 128-column K stagger of the narrow Triton panel path.
         waves = 2 if k % 4096 == 0 or m < 24 or k == 2048 else 4
         return waves if tiles >= steps else 1, steps, False, 1
+    if _GFX12:
+        # Fill the 32 WGPs with split-K for narrow TP2 projections.
+        if (n, k) == (512, 3072):
+            return 1, 2, m > 24, 12
+        if (n, k) == (2048, 3072):
+            return 2 if m > 24 else 1, 8, False, 3
+        if (n, k) == (2560, 3072):
+            return 1, 12, m > 24, 2
+        if (n, k) == (3072, 2048):
+            return 1, 16, False, 1
+        if (n, k) == (6144, 3072):
+            return 2 if m <= 16 else 4, 8, False, 1
+        if (n, k) == (3072, 6144):
+            return 2, 12, False, 2
     if tiles <= 64 and k % 512 == 0 and k >= 1024:
         return 1, min(6, steps // 4), False, 4
     if k % 4096 == 0:
@@ -93,11 +121,11 @@ def _build_mxfp8_wmma(
     GRID = ((NTILES + GROUP - 1) // GROUP) * GROUP // WAVES
     PAD = NTILES % GROUP != 0
 
-    W_ROW_DW = 36  # 32 data dwords plus bank padding
+    W_ROW_DW = 34 if _GFX12 else 36  # 32 data dwords plus bank padding
     W_K_STRIDE = 16 if PANEL else 1
     W_LD_STEP = 512 if PANEL else 4 * K
     W_ST_STEP = 8 if PANEL else 4 * W_ROW_DW
-    W_WAVE_DW = 16 * W_ROW_DW  # 576 dwords = 2,304 B/wave
+    W_WAVE_DW = 16 * W_ROW_DW
     X_ROW_DW = 36 if HALF_X else 68  # 32+4 dwords (64 bf16) or 64+4 dwords (128 bf16)
     X_TOTAL_DW = M * X_ROW_DW
     TOTAL_LDS_DW = WAVES * W_WAVE_DW + X_TOTAL_DW
@@ -183,7 +211,7 @@ def _build_mxfp8_wmma(
 
         def load_x_to_lds(k_col):
             k_bytes = k_col * 2
-            if const_expr(HALF_X):
+            if const_expr(HALF_X and not _GFX12):
                 for it in range(X_LD_ITERS):
                     cid = it * THREADS + tid
                     xr = cid // X_CHUNKS_PER_ROW
@@ -270,31 +298,46 @@ def _build_mxfp8_wmma(
                         raw8[wi * 2] = _pack_bf16_pair(bf0, bf1)
                         raw8[wi * 2 + 1] = _pack_bf16_pair(bf2, bf3)
                 else:
-                    scale256 = ((sb + 8) << 23).bitcast(fx.Float32)
-                    for wi in range_constexpr(4):
-                        wd = w4[wi]
-                        f16_02 = ((wd & 0x007F007F) << 7) | ((wd & 0x00800080) << 8)
-                        f16_13 = ((wd & 0x7F007F00) >> 1) | (wd & _SIGN_HI16)
-                        v0 = (
-                            f16_02.to(fx.Int16).bitcast(fx.Float16).to(fx.Float32)
-                            * scale256
-                        )
-                        v2 = (f16_02 >> 16).to(fx.Int16).bitcast(fx.Float16).to(
-                            fx.Float32
-                        ) * scale256
-                        v1 = (
-                            f16_13.to(fx.Int16).bitcast(fx.Float16).to(fx.Float32)
-                            * scale256
-                        )
-                        v3 = (f16_13 >> 16).to(fx.Int16).bitcast(fx.Float16).to(
-                            fx.Float32
-                        ) * scale256
-                        raw8[wi * 2] = fx.rocdl.perm_b32(
-                            v1.bitcast(fx.Int32), v0.bitcast(fx.Int32), 0x07060302
-                        )
-                        raw8[wi * 2 + 1] = fx.rocdl.perm_b32(
-                            v3.bitcast(fx.Int32), v2.bitcast(fx.Int32), 0x07060302
-                        )
+                    if const_expr(_GFX12):
+                        scale = (sb << 23).bitcast(fx.Float32)
+                        for wi in range_constexpr(4):
+                            wd = w4[wi]
+                            v0 = _cvt_f32_fp8(wd, 0) * scale
+                            v1 = _cvt_f32_fp8(wd, 1) * scale
+                            v2 = _cvt_f32_fp8(wd, 2) * scale
+                            v3 = _cvt_f32_fp8(wd, 3) * scale
+                            raw8[wi * 2] = fx.rocdl.perm_b32(
+                                v1.bitcast(fx.Int32), v0.bitcast(fx.Int32), 0x07060302
+                            )
+                            raw8[wi * 2 + 1] = fx.rocdl.perm_b32(
+                                v3.bitcast(fx.Int32), v2.bitcast(fx.Int32), 0x07060302
+                            )
+                    else:
+                        scale256 = ((sb + 8) << 23).bitcast(fx.Float32)
+                        for wi in range_constexpr(4):
+                            wd = w4[wi]
+                            f16_02 = ((wd & 0x007F007F) << 7) | ((wd & 0x00800080) << 8)
+                            f16_13 = ((wd & 0x7F007F00) >> 1) | (wd & _SIGN_HI16)
+                            v0 = (
+                                f16_02.to(fx.Int16).bitcast(fx.Float16).to(fx.Float32)
+                                * scale256
+                            )
+                            v2 = (f16_02 >> 16).to(fx.Int16).bitcast(fx.Float16).to(
+                                fx.Float32
+                            ) * scale256
+                            v1 = (
+                                f16_13.to(fx.Int16).bitcast(fx.Float16).to(fx.Float32)
+                                * scale256
+                            )
+                            v3 = (f16_13 >> 16).to(fx.Int16).bitcast(fx.Float16).to(
+                                fx.Float32
+                            ) * scale256
+                            raw8[wi * 2] = fx.rocdl.perm_b32(
+                                v1.bitcast(fx.Int32), v0.bitcast(fx.Int32), 0x07060302
+                            )
+                            raw8[wi * 2 + 1] = fx.rocdl.perm_b32(
+                                v3.bitcast(fx.Int32), v2.bitcast(fx.Int32), 0x07060302
+                            )
 
                 if const_expr(_GFX12):
                     b0_elems = [raw8[t] for t in range_constexpr(4)]

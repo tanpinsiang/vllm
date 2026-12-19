@@ -67,7 +67,7 @@ def _dense_wmma(
     )
 
 
-def _strix_wmma_reference(x, dense):
+def _wmma_reference(x, dense):
     # WMMA rounds differently from scalar FP32. Preserve the kernel's K order
     # while multiplying independently dequantized BF16 weights.
     from vllm.model_executor.kernels.linear.mxfp8 import rdna
@@ -145,7 +145,7 @@ def test_rdna_mxfp8_linear(k):
             y = reference[None, :m]
             expected = (y if b is None else y + b).bfloat16()
         elif on_gfx1151() and m > 16 and b is None:
-            expected = _strix_wmma_reference(a, expanded)
+            expected = _wmma_reference(a, expanded)
         else:
             expected = F.linear(a, expanded, b)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
@@ -154,6 +154,7 @@ def test_rdna_mxfp8_linear(k):
 @pytest.mark.parametrize("k", [2048, 3072, 4096])
 @pytest.mark.parametrize("m", [4, 8, 12, 24, 48])
 def test_rdna_mxfp8_decode_rows(k, m):
+    from vllm.model_executor.kernels.linear.mxfp8 import rdna
     from vllm.platforms.rocm import on_gfx1151
 
     # Exercise decode tiles with general BF16 inputs. Permit only
@@ -168,8 +169,10 @@ def test_rdna_mxfp8_decode_rows(k, m):
     dense = dequant_mxfp8_to_bf16(w, s)
     layer, kernel = _linear(w, s)
     actual = kernel.apply_weights(layer, x)
-    if on_gfx1151() and m > 8:
-        expected = _strix_wmma_reference(x, dense)
+    if (on_gfx1151() and m > 8) or m in rdna._WMMA_ROWS.get(
+        (x.device, n, k, None, False), ()
+    ):
+        expected = _wmma_reference(x, dense)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         return
     ref = F.linear(x.double(), dense.double())
@@ -237,8 +240,26 @@ def wmma_backend():
     return rdna
 
 
-def test_rdna_mxfp8_wmma_codes(wmma_backend):
+def test_rdna4_mxfp8_wmma_rows(monkeypatch):
+    from vllm.model_executor.kernels.linear.mxfp8 import rdna
+
+    monkeypatch.setattr(rdna, "_ON_GFX1151", False)
+    monkeypatch.setattr(rdna, "_ON_GFX1201", True)
+    monkeypatch.setattr(rdna.envs, "VLLM_ROCM_MXFP8_WMMA", "auto")
+    assert rdna._wmma_rows(512, 3072, False) == range(9, 49)
+    for n in (2048, 2560, 3072, 6144):
+        assert rdna._wmma_rows(n, 3072, False) == range(8, 49)
+    for k in (2048, 6144):
+        assert rdna._wmma_rows(3072, k, False) == range(8, 49)
+    assert not rdna._wmma_rows(3072, 4096, False)
+    assert not rdna._wmma_rows(3072, 3072, True)
+    monkeypatch.setattr(rdna.envs, "VLLM_BATCH_INVARIANT", True)
+    assert not rdna._wmma_rows(3072, 3072, False)
+
+
+def test_rdna_mxfp8_wmma_codes():
     """Exercise every E4M3/E8M0 pair in both halves of a scale block."""
+    pytest.importorskip("flydsl")
     from vllm.model_executor.kernels.linear.mxfp8.rdna_wmma import flydsl_mxfp8_wmma
 
     n, k = 65536, 1024
