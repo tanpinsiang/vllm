@@ -481,9 +481,8 @@ def rdna_mxfp4_experts(
     down = matmul(act, w2, s2, True)
     if prefill is not None and topk == 10 and x.dtype == torch.bfloat16:
         if output is None:
-            output = x.new_empty(x.shape)
-        if output.shape == x.shape and prefill.flydsl_sum_top10(
-            down, tokens, hidden, output
-        ):
+            output = torch.empty_like(x) if GFX1201 else x.new_empty(x.shape)
+        fits = output.numel() >= x.numel() if GFX1151 else output.shape == x.shape
+        if fits and prefill.flydsl_sum_top10(down, tokens, hidden, output):
             return output
     return reduce_experts(down, x, topk, output, (GFX1151 or GFX1201) and decode)

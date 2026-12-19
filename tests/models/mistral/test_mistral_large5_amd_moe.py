@@ -495,6 +495,9 @@ def test_rdna_prefill_replay(nano_experts, monkeypatch):
     out = torch.empty_like(x)
     assert rdna.rdna_mxfp4_experts(*args, output=out) is out
     assert launches == ["flydsl_prefill_matmul"] * 2 + ["flydsl_sum_top10"]
+    flat = torch.empty_like(out).view(-1)
+    assert rdna.rdna_mxfp4_experts(*args, output=flat) is flat
+    assert torch.equal(flat, out.flatten())
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -641,6 +644,12 @@ def test_gfx1201_expert_prefill(nano_experts, monkeypatch):
     small = run(64)
     actual = run(4096)
     assert called == [True, True] * 2
+    strided = x[:64].T.contiguous().T
+    result = ops.rdna_mxfp4_experts(
+        strided, *nano_experts, ids[:64], weights[:64], 16.0
+    )
+    assert result.stride() == strided.stride()
+    assert torch.equal(result, small)
     monkeypatch.setattr(ops, "_gfx1201_prefill", lambda: None)
     assert torch.equal(small, run(64))
     assert torch.equal(actual, run(4096))
