@@ -48,6 +48,57 @@ assert not any("mistral_large5.nvidia" in name for name in sys.modules)
     )
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+@pytest.mark.parametrize("quantization", [None, "int4_per_group_32_asym"])
+def test_mtp_head_dtype_is_separate_from_target(monkeypatch, quantization):
+    from vllm.config import ModelConfig
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.models.mistral.mistral_large5.amd import mtp
+    from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+
+    target = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="pixtral", head_dtype="float32"),
+        head_dtype=torch.float32,
+        get_total_num_hidden_layers=lambda: 30,
+        max_model_len=4096,
+    )
+    draft = ModelConfig.__new__(ModelConfig)
+    draft.dtype = torch.bfloat16
+    draft.runner_type = "draft"
+    draft.hf_config = SimpleNamespace(
+        model_type="mistral_large5_mtp",
+        head_dtype=target.hf_config.head_dtype,
+        vocab_size=4096,
+        hidden_size=512,
+        get_text_config=lambda: draft.hf_config,
+    )
+    spec = SimpleNamespace(
+        target_model_config=target,
+        draft_model_config=draft,
+        draft_lm_head_quantization=QuantizationConfigArgs(lm_head=quantization).lm_head,
+        num_speculative_tokens=1,
+        index_share_for_mtp_iteration=None,
+    )
+    cfg = SimpleNamespace(
+        model_config=target, speculative_config=spec, quant_config=None
+    )
+    MTPSpeculatorConfig.adapt_draft_model_config(spec)
+    MTPSpeculatorConfig.apply_options(spec)
+    monkeypatch.setattr(mtp, "get_draft_quant_config", lambda _: None)
+    monkeypatch.setattr(mtp, "MistralLarge5MTPModel", torch.nn.Identity)
+    monkeypatch.setattr(mtp, "ParallelLMHead", torch.nn.Identity)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.logits_processor.get_current_vllm_config",
+        lambda: cfg,
+    )
+    model = MistralLarge5MTP(vllm_config=cfg)
+    assert model.logits_processor.head_dtype == (
+        torch.bfloat16 if quantization else torch.float32
+    )
+    assert cfg.model_config is target
+    assert target.hf_config.head_dtype == "float32"
+
+
 def test_amd_checkpoint_weight_mapping():
     trunk_weight = "layers.5.attention.indexer.wq_b.qscale_weight"
     draft_weight = "mtp_layers.0.shortcut_moe_pre_norm.weight"

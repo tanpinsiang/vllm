@@ -362,7 +362,7 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             vllm_config.model_config = target_model_config
             vllm_config.quant_config = target_quant_config
 
-        # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
+        # load_eagle_model installs the shared head or its quantized copy.
         self.lm_head = ParallelLMHead(
             draft_hf_config.vocab_size,
             draft_hf_config.hidden_size,
@@ -373,6 +373,8 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             draft_hf_config.vocab_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
         )
+        if speculative_config.draft_lm_head_quantization is not None:
+            self.logits_processor.head_dtype = draft_model_config.head_dtype
 
     def embed_input_ids(
         self,

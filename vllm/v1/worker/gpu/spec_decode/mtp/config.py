@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, get_args
 
 from vllm.config.speculative import MTPModelTypes
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     SpeculatorConfig,
@@ -113,14 +114,24 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
 
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
+        draft = spec.draft_model_config
+        if (
+            spec.draft_lm_head_quantization is not None
+            and draft is not None
+            and draft.hf_config.model_type == "mistral_large5_mtp"
+            and current_platform.is_rocm()
+        ):
+            # ML5 inherits the target's FP32 logits setting. Only the quantized
+            # copy needs the activation dtype for the head validation below.
+            draft.hf_config.head_dtype = "model"
         super().apply_options(spec)
         if spec.index_share_for_mtp_iteration is None:
             return
-        if spec.draft_model_config is None:
+        if draft is None:
             raise ValueError(
                 "index_share_for_mtp_iteration is only supported with method='mtp'"
             )
-        spec.draft_model_config.hf_config.index_share_for_mtp_iteration = (
+        draft.hf_config.index_share_for_mtp_iteration = (
             spec.index_share_for_mtp_iteration
         )
 
