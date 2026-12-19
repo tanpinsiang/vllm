@@ -3,6 +3,7 @@
 """Mistral Large 5 packed MXFP4 experts on ROCm."""
 
 from collections.abc import Hashable
+from functools import partial
 from typing import Any, cast
 from weakref import WeakMethod
 
@@ -70,6 +71,20 @@ MX_BLOCK = 32
 
 
 @triton.jit
+def _load_shuffled(W, S, row, k, K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    # AITER packs 16 rows of FP4 bytes and 32 rows of E8M0 scales per tile.
+    wr = row // 16 + tl.arange(0, BN // 16)
+    wc = k * (BK * 8) + tl.arange(0, BK * 8)
+    w = tl.load(W + wr[:, None] * (K * 8) + wc[None, :])
+    w = w.reshape(BN // 16, BK // 32, 16, 16).permute(0, 2, 1, 3)
+    sr = row // 32 + tl.arange(0, BN // 32)
+    sc = k * BK + tl.arange(0, BK)
+    s = tl.load(S + sr[:, None] * K + sc[None, :])
+    s = s.reshape(BN // 32, BK // 256, 4, 16, 2, 2).permute(0, 5, 3, 1, 4, 2)
+    return w.reshape(BN, BK // 2), s.reshape(BN, BK // 32)
+
+
+@triton.jit
 def _expert_gemm(
     A,
     A_SCALE,
@@ -95,6 +110,7 @@ def _expert_gemm(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    SHUFFLED: tl.constexpr = False,
 ):
     pm, pn = tl.program_id(0), tl.program_id(1)
     if SORTED_IDS is None:
@@ -135,16 +151,19 @@ def _expert_gemm(
                 live[:, None] & (ks[None, :] < K // 32),
                 other=127,
             )
-        w = tl.load(
-            W + wr[:, None] * (K // 2) + kw[None, :],
-            (n[:, None] < N) & (kw[None, :] < K // 2),
-            other=0,
-        )
-        w_s = tl.load(
-            W_SCALE + wr[:, None] * (K // 32) + ks[None, :],
-            (n[:, None] < N) & (ks[None, :] < K // 32),
-            other=127,
-        )
+        if SHUFFLED:
+            w, w_s = _load_shuffled(W, W_SCALE, e * N + pn * BN, k, K, BN, BK)
+        else:
+            w = tl.load(
+                W + wr[:, None] * (K // 2) + kw[None, :],
+                (n[:, None] < N) & (kw[None, :] < K // 2),
+                other=0,
+            )
+            w_s = tl.load(
+                W_SCALE + wr[:, None] * (K // 32) + ks[None, :],
+                (n[:, None] < N) & (ks[None, :] < K // 32),
+                other=127,
+            )
         acc = tl.dot_scaled(a, a_s, "e4m3", w.T, w_s, "e2m1", acc=acc)
 
     if APPLY_WEIGHTS:
@@ -235,6 +254,7 @@ def fused_mxfp4_experts(
     clamp_scale: float,
     *,
     output: torch.Tensor | None = None,
+    shuffled: bool = False,
 ) -> torch.Tensor:
     """Run one TP shard. Only the caller reduces across TP ranks."""
     tokens, hidden = x.shape
@@ -247,6 +267,12 @@ def fused_mxfp4_experts(
     topk_weights = topk_weights.contiguous()
     fuse_activation = x.dtype == torch.bfloat16
     decode = tokens <= MAX_DECODE_TOKENS and fuse_activation
+    if shuffled and decode:
+        from .mxfp4_routed_experts_flydsl import fused_mxfp4_experts_flydsl
+
+        return fused_mxfp4_experts_flydsl(
+            x, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale, output=output
+        )
     # Share the route ordering, but tune (N, K, warps) per projection.
     if tokens >= 4096:
         block_m, up_tile, down_tile = 128, (256, 256, 4), (256, 256, 8)
@@ -261,7 +287,7 @@ def fused_mxfp4_experts(
             down_tile = (64, 512, 4)
     else:
         block_m = 16 if tokens <= 64 else 32
-        up_tile = down_tile = (64, 128, 4)
+        up_tile = down_tile = (64, 256 if shuffled else 128, 4)
     if decode and routes <= 80:
         sorted_ids = expert_ids = num_padded = None
         blocks = routes
@@ -313,6 +339,7 @@ def fused_mxfp4_experts(
             block_m,
             block_n,
             block_k,
+            SHUFFLED=shuffled,
             num_warps=warps,
             num_stages=2,
         )
@@ -416,6 +443,10 @@ class MistralMxfp4TritonExperts(TritonExperts):
         self.run_experts(
             hidden_states, w1, s1, w2, s2, topk_ids, topk_weights, clamp, output=output
         )
+
+
+class MistralMxfp4FlydslExperts(MistralMxfp4TritonExperts):
+    run_experts = staticmethod(partial(fused_mxfp4_experts, shuffled=True))
 
 
 class MistralMxfp4RdnaExperts(MistralMxfp4TritonExperts):
@@ -560,6 +591,27 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         )
         _validate_pair(layer.w13_weight, layer.w13_weight_scale, e, i, h)
         _validate_pair(layer.w2_weight, layer.w2_weight_scale, e, h, i)
+        if (
+            GFX950
+            and self.moe.moe_backend == "auto"
+            and (e, h, self.moe.experts_per_token) == (512, 768, 10)
+            and i in (2048, 4096)
+        ):
+            try:
+                from .mxfp4_routed_experts_flydsl import preshuffle_expert_weights
+            except ImportError:
+                pass
+            else:
+                names = (
+                    "w13_weight",
+                    "w13_weight_scale",
+                    "w2_weight",
+                    "w2_weight_scale",
+                )
+                packed = preshuffle_expert_weights(*(getattr(layer, n) for n in names))
+                for name, tensor in zip(names, packed, strict=True):
+                    replace_parameter(layer, name, tensor)
+                self.experts_cls = MistralMxfp4FlydslExperts
         # On reload, layerwise processing copies into the original kernel tensors.
         # Keep the existing kernel's scale pointers bound to that storage.
         if self.moe_kernel is None:

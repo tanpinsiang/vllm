@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -259,6 +260,10 @@ def rdna():
 
 @pytest.fixture(scope="module")
 def nano_experts(rdna):
+    return _nano_experts(4096)
+
+
+def _nano_experts(intermediate):
     torch.manual_seed(42)
 
     def packed(n, k):
@@ -266,7 +271,78 @@ def nano_experts(rdna):
         s = torch.randint(119, 124, (512, n, k // 32), dtype=torch.uint8, device="cuda")
         return w, s
 
-    return *packed(4096, 768), *packed(768, 4096)
+    return *packed(intermediate, 768), *packed(768, intermediate)
+
+
+@pytest.mark.skipif(not rdna_decode.GFX950, reason="requires gfx950")
+@pytest.mark.parametrize("intermediate", [2048, 4096])
+def test_gfx950_shuffled_experts_decode_and_prefill(intermediate):
+    pytest.importorskip("flydsl")
+    from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts_flydsl import (
+        preshuffle_expert_weights,
+    )
+
+    raw = _nano_experts(intermediate)
+    shuffled = preshuffle_expert_weights(*raw)
+    for tokens in (1, 4, 32, 160, 161, 1024):
+        x = torch.randn(tokens, 768, dtype=torch.bfloat16, device="cuda")
+        ids = torch.rand(tokens, 512, device="cuda").topk(10).indices.int()
+        weights = torch.rand(tokens, 10, device="cuda").softmax(-1)
+        out = torch.empty_like(x)
+
+        run = partial(
+            fused_mxfp4_experts,
+            x,
+            *shuffled,
+            ids,
+            weights,
+            16.0,
+            output=out,
+            shuffled=True,
+        )
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        for skewed in (False, True):
+            if skewed:
+                ids[:] = torch.arange(10, device="cuda")
+                ids[-1] = -1
+                x.neg_()
+            out.fill_(float("nan"))
+            graph.replay()
+            ref = fused_mxfp4_experts(x, *raw, ids, weights, 16.0)
+            assert torch.equal(out, ref)
+            saved = out.clone()
+            out.zero_()
+            graph.replay()
+            assert torch.equal(out, saved)
+
+
+@pytest.mark.skipif(not rdna_decode.GFX950, reason="requires gfx950")
+def test_gfx950_small_expert_scales():
+    pytest.importorskip("flydsl")
+    from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts_flydsl import (
+        preshuffle_expert_weights,
+    )
+
+    # W1 produces 2**-59. Squaring it puts amax / 448 in the FP32
+    # subnormal range, where E8M0 code 0 would overflow the FP8 conversion.
+    w1, s1, w2, s2 = _nano_experts(2048)
+    w1.zero_()
+    w1[:, :, 0] = 2
+    s1.fill_(68)
+    w2.fill_(0x22)
+    s2.fill_(127)
+    raw = w1, s1, w2, s2
+    shuffled = preshuffle_expert_weights(*raw)
+    for tokens in (4, 32):
+        x = torch.ones(tokens, 768, device="cuda", dtype=torch.bfloat16)
+        ids = torch.arange(10, device="cuda", dtype=torch.int32).repeat(tokens, 1)
+        weights = torch.full(ids.shape, 0.1, device="cuda", dtype=torch.float32)
+        ref = fused_mxfp4_experts(x, *raw, ids, weights, 16.0)
+        out = fused_mxfp4_experts(x, *shuffled, ids, weights, 16.0, shuffled=True)
+        assert torch.equal(out, ref)
 
 
 @triton.jit(do_not_specialize=["m"])
