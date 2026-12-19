@@ -562,7 +562,7 @@ def fp32_router_gemm_dispatch_impl(
             can_use_rocm_fp32_router_gemm,
             rocm_fp32_router_gemm,
         )
-        from vllm.platforms.rocm import get_cdna_version
+        from vllm.platforms.rocm import get_cdna_version, on_gfx1151
 
         # gfx1250's path (aiter tgemm) has no token limit.
         if x.shape[0] <= _FP32_ROUTER_GEMM_MAX_TOKENS or get_cdna_version() >= 5:
@@ -571,6 +571,19 @@ def fp32_router_gemm_dispatch_impl(
                 return rocm_fp32_router_gemm(x, weight)
         if weight.dtype == torch.bfloat16:
             return torch.mm(x, weight.T, out_dtype=torch.float32)
+        # Two 256-expert tiles select the single-token hipBLASLt reduction
+        # on gfx1151 while sharing the weights across verification rows.
+        if (
+            on_gfx1151()
+            and weight.shape == (512, 3072)
+            and weight.dtype == torch.float32
+            and 2 <= x.shape[0] <= 4
+        ):
+            x = x.float()
+            logits = x.new_empty((x.shape[0], 512))
+            for w, out in zip(weight.chunk(2), logits.chunk(2, dim=1), strict=True):
+                torch.mm(x, w.T, out=out)
+            return logits
         return torch.nn.functional.linear(x.float(), weight)
     max_tokens = _FP32_ROUTER_GEMM_MAX_TOKENS
     if allow_bf16x3_router_gemm and x.dtype == torch.bfloat16:

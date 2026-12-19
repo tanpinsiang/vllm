@@ -619,3 +619,21 @@ def test_gfx950_router_sigmoid_rounding():
     ref = scores.argsort(descending=True, stable=True)[:, :10]
     assert torch.equal(ids, ref.int())
     assert torch.equal(weights, scores.gather(1, ref))
+
+
+@pytest.mark.skipif(not rdna_decode.GFX1151, reason="requires gfx1151")
+def test_nano_padded_router_matches_sequential_decode():
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import (
+        fp32_router_gemm_dispatch_impl,
+    )
+    from vllm.model_executor.layers.utils import maybe_pad_weight_avoid_cache_aliasing
+
+    torch.manual_seed(123)
+    x = torch.randn(4, 3072, dtype=torch.bfloat16, device="cuda")
+    w = maybe_pad_weight_avoid_cache_aliasing(torch.randn(512, 3072, device="cuda"))
+    expected = torch.cat(
+        [fp32_router_gemm_dispatch_impl(row, w, False) for row in x.split(1)]
+    )
+    for n in (2, 3, 4):
+        actual = fp32_router_gemm_dispatch_impl(x[:n], w, False)
+        assert torch.equal(actual, expected[:n])

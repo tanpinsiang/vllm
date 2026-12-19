@@ -3510,3 +3510,40 @@ def test_sparse_indexer_candidate_topk_remap_gfx950(width: int) -> None:
         remap(logits, ends[:4], out, positions, block)
     with pytest.raises(RuntimeError, match="block start"):
         remap(logits, ends, out, positions[:, :1], 2**31)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
+@pytest.mark.parametrize("layout", ["prefill", "decode", "per_token"])
+def test_rdna_stable_topk_ties_and_lengths(layout: str) -> None:
+    """Ties across the cutoff must favor earlier keys in sequence-local order."""
+    from vllm.platforms.rocm import on_rdna
+
+    if not on_rdna():
+        pytest.skip("Requires RDNA")
+    pytest.importorskip("flydsl")
+    from vllm.v1.attention.ops.flydsl_kernels.rdna_stable_topk import (
+        flydsl_stable_top_k_per_row_decode,
+        flydsl_stable_top_k_per_row_prefill,
+    )
+
+    k = 2048
+    logits = torch.zeros(4, 4100, device="cuda", dtype=torch.float32)
+    lengths = torch.tensor([7, 8, 4095, 4096], device="cuda", dtype=torch.int32)
+    start = torch.arange(4, dtype=torch.int32, device="cuda")
+    if layout != "prefill":
+        start.zero_()
+    logits.scatter_(1, (start + lengths - 1).long()[:, None], 1.0)
+    out = torch.empty(4, k, device="cuda", dtype=torch.int32)
+    args = (out, 4, logits.stride(0), 1, k)
+    if layout == "prefill":
+        flydsl_stable_top_k_per_row_prefill(logits, start, start + lengths, *args)
+    else:
+        seq = lengths[1::2].contiguous() if layout == "decode" else lengths.view(2, 2)
+        flydsl_stable_top_k_per_row_decode(logits, 2, seq, *args)
+
+    expected = torch.arange(k, dtype=torch.int32).repeat(4, 1)
+    expected[0, 7:] = -1
+    expected[1, 8:] = -1
+    expected[2, -1] = 4094
+    expected[3, -1] = 4095
+    assert torch.equal(out.cpu(), expected)

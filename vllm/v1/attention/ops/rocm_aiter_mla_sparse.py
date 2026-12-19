@@ -61,6 +61,15 @@ FP8_DTYPE = current_platform.fp8_dtype()
 _USE_FUSED_PAGED_MQA_LOGITS = _ON_GFX942 or _ON_GFX950 or _ON_RDNA
 
 
+@functools.cache
+def _rdna_stable_topk():
+    if _ON_RDNA and find_spec("flydsl") is not None:
+        from vllm.v1.attention.ops.flydsl_kernels import rdna_stable_topk
+
+        return rdna_stable_topk
+    return None
+
+
 def _decode_logits_workspace(num_rows: int, max_model_len: int) -> torch.Tensor:
     from vllm.model_executor.layers.indexer_topk import RADIX_TOPK_WORKSPACE_SIZE
 
@@ -1697,10 +1706,13 @@ def rocm_aiter_sparse_attn_indexer(
     num_decode_tokens = layer_attn_metadata.num_decode_tokens
     pcp_partitioned = layer_attn_metadata.pcp_partitioned
     topk_indices_buffer[: hidden_states.shape[0]] = -1
-    # The unstable top-k kernels emit in atomic order and pick among tied
-    # scores at random. The sparse attention sums in index order, so outputs
-    # past index_topk keys then differ run to run. AITER's stable emit fixes
-    # both (same keys otherwise, smallest index wins a tie) at about equal cost.
+    # Atomic emit order and arbitrary tie breaks can change sparse attention
+    # past topk_tokens. Both stable paths prefer smaller indices on ties.
+    rdna_stable = (
+        _rdna_stable_topk()
+        if stable_topk and 0 < topk_tokens <= 2048 and topk_tokens % 4 == 0
+        else None
+    )
     stable_topk = bool(
         stable_topk and rocm_aiter_ops.is_stable_indexer_top_k_supported()
     )
@@ -1883,7 +1895,12 @@ def rocm_aiter_sparse_attn_indexer(
                     stable=stable_topk,
                 )
             else:
-                torch.ops._C.top_k_per_row_prefill(
+                top_k_per_row_prefill = (
+                    rdna_stable.flydsl_stable_top_k_per_row_prefill
+                    if rdna_stable is not None and logits.stride(1) == 1
+                    else torch.ops._C.top_k_per_row_prefill
+                )
+                top_k_per_row_prefill(
                     logits,
                     chunk.cu_seqlen_ks,
                     chunk.cu_seqlen_ke,
@@ -2011,7 +2028,12 @@ def rocm_aiter_sparse_attn_indexer(
                 stable=stable_topk,
             )
         else:
-            torch.ops._C.top_k_per_row_decode(
+            top_k_per_row_decode = (
+                rdna_stable.flydsl_stable_top_k_per_row_decode
+                if rdna_stable is not None and logits.stride(1) == 1
+                else torch.ops._C.top_k_per_row_decode
+            )
+            top_k_per_row_decode(
                 logits,
                 next_n,
                 decode_metadata.seq_lens,
