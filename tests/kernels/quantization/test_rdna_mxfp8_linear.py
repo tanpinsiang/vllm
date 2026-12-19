@@ -112,3 +112,58 @@ def test_rdna_bf16_logits(m):
     expected = F.linear(x.double(), w.double()).float()
     actual = rdna_gemv(x, w)
     torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-6)
+
+
+def test_bf16x12_round_trip():
+    """All BF16 bit patterns, with escapes crossing chunk boundaries."""
+    from vllm.model_executor.layers.lossless_pack.format import decode, encode
+
+    bits = torch.arange(65536).short().reshape(64, 1024)
+    w = F.pad(bits, (0, 64))[:, :1024].view(torch.bfloat16)
+    for dense in (False, True):
+        pw = encode(w, chunk_rows=1, dense_escapes=dense)
+        assert pw.n_raw == 4
+        assert torch.equal(decode(pw).view(torch.int16), bits)
+
+
+@pytest.mark.parametrize(
+    "k,head", [(768, False), (1536, False), (3072, False), (3072, True)]
+)
+def test_rdna_bf16x12_same_bits(k, head):
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.lossless_pack import pack_model, try_gemm
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.platforms.rocm import on_gfx1151, on_gfx1201
+
+    if not (on_gfx1151() or on_gfx1201()):
+        pytest.skip("requires gfx1151 or gfx1201")
+    pytest.importorskip("flydsl")
+    torch.manual_seed(42)
+    layer = torch.nn.Module()
+    layer.quant_method = UnquantizedLinearMethod()
+    layer.weight = torch.nn.Parameter(
+        torch.randn(512, k, device="cuda").bfloat16(), requires_grad=False
+    )
+    layer.quant_method.process_weights_after_loading(layer)
+    reference = rdna_gemv if head else rocm_unquantized_gemm_impl
+    x = torch.randn(4, k, device="cuda", dtype=torch.bfloat16)
+    graph = torch.cuda.CUDAGraph()
+    for reload in (False, True):
+        if reload:
+            # Force every block to escape, including the last padded row.
+            layer.weight[:, ::64] = 0
+        dense = layer.weight.new_empty_strided(
+            layer.weight.size(), layer.weight.stride()
+        )
+        dense.copy_(layer.weight)
+        pack_model(layer)
+        for m in (1, 2, 3, 4):
+            actual = try_gemm(x[:m], layer.weight, head=head)
+            expected = reference(x[:m], dense)
+            assert actual is not None
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+        if not reload:
+            with torch.cuda.graph(graph):
+                captured = try_gemm(x, layer.weight, head=head)
+        graph.replay()
+        assert torch.equal(captured.view(torch.uint8), expected.view(torch.uint8))

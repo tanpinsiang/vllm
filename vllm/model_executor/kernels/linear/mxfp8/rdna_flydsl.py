@@ -28,18 +28,22 @@ def _load_elem(ptr, off, dtype):
 
 
 def _raw_load_v4i32(ptr, voff_bytes, imm_bytes=0, aux=0):
+    return _raw_load_i32(ptr, voff_bytes, imm_bytes, aux, 4)
+
+
+def _raw_load_i32(ptr, voff_bytes, imm_bytes, aux, width):
     rsrc = fx.rocdl.get_buffer_rsrc(ptr)
     i32 = ir.IntegerType.get_signless(32)
-    v4i32 = ir.VectorType.get([4], i32)
+    vec = ir.VectorType.get([width], i32)
     vo = (fx.Int32(voff_bytes) + fx.Int32(imm_bytes)).ir_value()
     res = llvm.call_intrinsic(
-        v4i32,
-        "llvm.amdgcn.raw.ptr.buffer.load.v4i32",
+        vec,
+        f"llvm.amdgcn.raw.ptr.buffer.load.v{width}i32",
         [rsrc, vo, fx.Int32(0).ir_value(), fx.Int32(aux).ir_value()],
         [],
         [],
     )
-    return fx.Vector(res, shape=4, dtype=fx.Int32)
+    return fx.Vector(res, shape=width, dtype=fx.Int32)
 
 
 def _store(ptr, off, val, dtype):

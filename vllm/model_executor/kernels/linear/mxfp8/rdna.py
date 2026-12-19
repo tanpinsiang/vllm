@@ -108,16 +108,23 @@ def _gemv_kernel(
         tl.store(Out + i * N + n, y)
 
 
-def use_rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> bool:
-    return (
+def rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+    if not (
         (_ON_GFX1151 or _RDNA4)
         and not envs.VLLM_BATCH_INVARIANT
-        and 0 < x.shape[0] <= 4
+        and 0 < x.shape[0] <= 16
         and x.shape[1] == weight.shape[1] == 3072
         and x.dtype == weight.dtype == torch.bfloat16
         # gfx11 pads the lm_head row stride against cache aliasing.
         and weight.stride(1) == 1
-    )
+    ):
+        return None
+    if envs.VLLM_ROCM_LOSSLESS_PACK:
+        from vllm.model_executor.layers.lossless_pack import try_gemm
+
+        if (out := try_gemm(x, weight, head=True)) is not None:
+            return out
+    return rdna_gemv(x, weight) if x.shape[0] <= 4 else None
 
 
 def rdna_gemv(
