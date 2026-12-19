@@ -57,7 +57,7 @@ from vllm.model_executor.model_loader.reload.layerwise import (
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.models.mistral.mistral_large5.amd import is_rdna
 from vllm.models.mistral.mistral_large5.amd.mlp import clamped_relu2
-from vllm.models.mistral.mistral_large5.amd.rdna_decode import MAX_DECODE_TOKENS
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX950, MAX_DECODE_TOKENS
 from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import (
     _activate,
     rdna_mxfp4_experts,
@@ -76,6 +76,7 @@ def _expert_gemm(
     W,
     W_SCALE,
     OUT,
+    OUT_SCALE,
     SORTED_IDS,
     EXPERT_IDS,
     NUM_PADDED,
@@ -152,6 +153,15 @@ def _expert_gemm(
         acc = tl.where(route[:, None] >= 0, acc * p[:, None], 0.0)
     elif CLAMP is not None:
         acc = _activate(acc, CLAMP)
+    if OUT_SCALE is not None:
+        q, s = _quant_mxfp8_tile(acc.to(tl.bfloat16), FP8_MAX, TINY)
+        ns = pn * (BN // 32) + tl.arange(0, BN // 32)
+        tl.store(
+            OUT_SCALE + r[:, None] * (N // 32) + ns[None, :],
+            s,
+            live[:, None] & (ns[None, :] < N // 32),
+        )
+        acc = q.to(tl.uint8, bitcast=True)
     tl.store(OUT + r[:, None] * N + n[None, :], acc, live[:, None] & (n[None, :] < N))
 
 
@@ -262,8 +272,17 @@ def fused_mxfp4_experts(
         )
         blocks = expert_ids.numel()
 
+    # Quantize the clamped W1 result once, before the W2 tiles fan out.
+    act_scale = (
+        x.new_empty((routes, intermediate // 32), dtype=torch.uint8)
+        if GFX950 and decode
+        else None
+    )
+
     def gemm(a, w, scale, n, k, a_div, apply_weights, out_dtype):
-        if sorted_ids is None:
+        if apply_weights and act_scale is not None:
+            q, a_scale = a, act_scale
+        elif sorted_ids is None:
             q, a_scale = a.contiguous(), None
         else:
             q, s = mxfp8_e4m3_quantize(a.contiguous())
@@ -276,6 +295,7 @@ def fused_mxfp4_experts(
             w,
             scale,
             out,
+            None if apply_weights else act_scale,
             sorted_ids,
             expert_ids,
             num_padded,
@@ -298,7 +318,8 @@ def fused_mxfp4_experts(
         )
         return out
 
-    act = gemm(x, w1, s1, intermediate, hidden, topk, False, x.dtype)
+    dtype = x.dtype if act_scale is None else torch.uint8
+    act = gemm(x, w1, s1, intermediate, hidden, topk, False, dtype)
     if not fuse_activation:
         act = clamped_relu2(act, clamp_scale, round_clamp=True)
     down = gemm(act, w2, s2, hidden, intermediate, 1, True, torch.float32)

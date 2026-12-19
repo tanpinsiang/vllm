@@ -9,7 +9,10 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
-from vllm.config import VllmConfig
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, RoutedScaleMode
@@ -36,6 +39,13 @@ from vllm.models.mistral.mistral_large5.amd.mlp import (
     clamped_relu2,
 )
 from vllm.models.mistral.mistral_large5.amd.wide_residual import WideResidualReadout
+from vllm.utils.torch_utils import (
+    LayerNameType,
+    _encode_layer_name,
+    _resolve_layer_name,
+    aux_stream,
+    direct_register_custom_op,
+)
 
 RouterBiasSpace = Literal["logit", "score"]
 
@@ -153,6 +163,57 @@ class ClampedReLU2RoutedExperts(RoutedExperts):
         return method
 
 
+def _use_side_stream(rows: int) -> bool:
+    # Warm up in eager mode. A fork must never cross a piecewise graph boundary.
+    return (
+        rows <= 32
+        and not BreakableCUDAGraphCapture.is_active()
+        and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+    )
+
+
+def _fork(shortcut: torch.Tensor, latent: int, name: LayerNameType) -> torch.Tensor:
+    ctx = get_forward_context()
+    moe = ctx.no_compile_layers[_resolve_layer_name(name)]
+    if not _use_side_stream(shortcut.shape[0]):
+        return moe.local_route(shortcut, shortcut)
+
+    # Inductor may reuse the input as soon as this opaque op returns.
+    x = shortcut.clone()
+    moe.start.record()
+    with torch.cuda.stream(moe.side):
+        moe.start.wait()
+        result = moe.local_route(x, x)
+        moe.done.record()
+    x.record_stream(moe.side)
+    return result
+
+
+def _fork_fake(
+    shortcut: torch.Tensor, latent: int, name: LayerNameType
+) -> torch.Tensor:
+    return shortcut.new_empty((shortcut.shape[0], latent))
+
+
+def _join(
+    local: torch.Tensor, shared: torch.Tensor, name: LayerNameType
+) -> torch.Tensor:
+    ctx = get_forward_context()
+    moe = ctx.no_compile_layers[_resolve_layer_name(name)]
+    if _use_side_stream(local.shape[0]):
+        moe.done.wait()
+        local.record_stream(torch.cuda.current_stream())
+    return local.clone()
+
+
+direct_register_custom_op(op_name="ml5_fork", op_func=_fork, fake_impl=_fork_fake)
+direct_register_custom_op(
+    op_name="ml5_join",
+    op_func=_join,
+    fake_impl=lambda local, shared, name: torch.empty_like(local),
+)
+
+
 class MistralLatentMoE(nn.Module):
     """The routed and shared paths return separate, model-width updates."""
 
@@ -227,6 +288,14 @@ class MistralLatentMoE(nn.Module):
                 raise ValueError(f"{bias_space=} requires sigmoid routing")
             score_bias, custom_router = self.router_biases, None
 
+        self.overlap = (
+            rdna_decode.GFX950
+            and uses_wide_residual
+            and has_shortcut
+            and not vllm_config.parallel_config.use_ubatching
+            and vllm_config.parallel_config.data_parallel_size == 1
+            and not vllm_config.parallel_config.enable_expert_parallel
+        )
         self.experts = FusedMoEFactory(
             num_experts=num_experts,
             top_k=config.num_experts_per_tok,
@@ -246,8 +315,18 @@ class MistralLatentMoE(nn.Module):
             router_logits_dtype=torch.float32,
             routed_experts_cls=ClampedReLU2RoutedExperts,
             # The latent norm is nonlinear; it must see the sum of all TP shards.
-            reduce_results=True,
+            reduce_results=not self.overlap,
         )
+        self.overlap = self.overlap and self.experts.moe_config.skip_final_all_reduce
+        if self.overlap:
+            self.name = prefix
+            layers = vllm_config.compilation_config.static_forward_context
+            if prefix in layers:
+                raise ValueError(f"Duplicate layer name: {prefix}")
+            layers[prefix] = self
+            self.side = aux_stream()
+            self.start = torch.cuda.Event()
+            self.done = torch.cuda.Event()
         self.shared_experts = ClampedReLU2FeedForward(
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
@@ -257,14 +336,37 @@ class MistralLatentMoE(nn.Module):
             reduce_results=reduce_results,
         )
 
+    def local_route(
+        self,
+        router_input: torch.Tensor,
+        down_proj_input: torch.Tensor | QuantizedActivation,
+    ) -> torch.Tensor:
+        logits, _ = self.gate(router_input)
+        x, _ = self.routed_expert_down_proj(down_proj_input)
+        return self.experts(x, logits)
+
+    def fork(self, shortcut: torch.Tensor) -> torch.Tensor:
+        return torch.ops.vllm.ml5_fork(
+            shortcut, self.latent_size, _encode_layer_name(self.name)
+        )
+
     def forward(
         self,
         ffn_input: torch.Tensor | QuantizedActivation,
         router_input: torch.Tensor,
         down_proj_input: torch.Tensor | QuantizedActivation,
+        local: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        router_logits, _ = self.gate(router_input)
-        routed_input, _ = self.routed_expert_down_proj(down_proj_input)
-        routed = self.experts(routed_input, router_logits)
+        if local is not None:
+            shared = self.shared_experts(ffn_input)
+            routed = torch.ops.vllm.ml5_join(
+                local, shared, _encode_layer_name(self.name)
+            )
+        else:
+            routed = self.local_route(router_input, down_proj_input)
+        if self.overlap:
+            routed = tensor_model_parallel_all_reduce(routed)
         routed, _ = self.routed_expert_up_proj(self.routed_expert_norm(routed))
-        return routed, self.shared_experts(ffn_input)
+        if local is None:
+            shared = self.shared_experts(ffn_input)
+        return routed, shared
