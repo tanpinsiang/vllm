@@ -172,6 +172,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 register_graph_buffers=register,
             )
 
+        self.rdna_comm = None
+        if use_custom_allreduce and current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx1201
+
+            if on_gfx1201():
+                from .rdna_ar import RdnaAllReduce, select_backend
+
+                mode = select_backend(self.cpu_group, envs.VLLM_ROCM_RDNA_ALLREDUCE)
+                if mode != "off":
+                    self.rdna_comm = RdnaAllReduce(self.cpu_group, mode)
+                use_custom_allreduce = False
+                logger.info("RDNA TP2 all-reduce mode %s", mode)
+
         if use_custom_allreduce and self.aiter_ar_comm is None and self.world_size > 1:
             # Initialize a custom fast all-reduce implementation.
             self.ca_comm = CustomAllreduce(
@@ -348,6 +361,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "FLASHINFER_PCIE_IPC",
             "FLASHINFER",
             "NCCL_SYMM_MEM",
+            "RDNA_TP2",
             "QUICK_REDUCE",
             "AITER_CUSTOM",
             "CUSTOM",
@@ -386,6 +400,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and nccl_symm_ws_ok
         ):
             enabled_ar_backends.append("NCCL_SYMM_MEM")
+        if self.rdna_comm is not None:
+            enabled_ar_backends.append("RDNA_TP2")
         if self.qr_comm is not None and not self.qr_comm.disabled:
             enabled_ar_backends.append("QUICK_REDUCE")
         if (
@@ -430,6 +446,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and should_nccl_symm_mem_allreduce(self.pynccl_comm.world_size, input_)
         ):
             out = torch.ops.vllm.all_reduce_symmetric_with_copy(input_)
+            if out is not None:
+                return out
+        if self.rdna_comm is not None:
+            out = self.rdna_comm.reduce(input_)
             if out is not None:
                 return out
         qr_comm = self.qr_comm
@@ -931,6 +951,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None
+        if self.rdna_comm is not None:
+            self.rdna_comm.close()
+            self.rdna_comm = None
         if self.ca_comm is not None:
             self.ca_comm = None
         # Under PyTorch's NCCL symmetric-memory backend this buffer is

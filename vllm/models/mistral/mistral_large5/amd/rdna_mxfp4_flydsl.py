@@ -55,6 +55,15 @@ def _perm(hi, lo, sel):
     return fx.Int32(fx.rocdl.perm_b32(fx.Int32(hi), fx.Int32(lo), fx.Int32(sel)))
 
 
+def _dot2(a, b, acc):
+    pair = ir.VectorType.get([2], fx.BFloat16.ir_type)
+    lhs = llvm.bitcast(pair, a.ir_value())
+    rhs = llvm.bitcast(pair, b.ir_value())
+    return fx.Float32(
+        fx.rocdl.fdot2_f32_bf16_(fx.Float32.ir_type, lhs, rhs, acc.ir_value())
+    )
+
+
 def _dot8(w, x4):
     mag0 = w & 0x07070707
     sign0 = (w << 4) & _SIGN_MASK
@@ -66,6 +75,14 @@ def _dot8(w, x4):
     lo1 = _perm(_LO_TAB0, _LO_TAB1, mag1)
     even = fx.Float32(0.0)
     odd = fx.Float32(0.0)
+    if const_expr(GFX1201):
+        for j in range_constexpr(2):
+            sel = 0x05010400 + j * 0x02020202
+            v0 = _perm(hi0, lo0, sel)
+            v1 = _perm(hi1, lo1, sel)
+            even = _dot2(_perm(v1, v0, 0x05040100), x4[2 * j], even)
+            odd = _dot2(_perm(v1, v0, 0x07060302), x4[2 * j + 1], odd)
+        return even + odd
     for j in range_constexpr(4):
         sel = 0x04000C0C + 0x01010000 * j
         v0 = _perm(hi0, lo0, sel).bitcast(fx.Float32)
@@ -98,7 +115,7 @@ def _activate(val, clamp):
 
 
 @functools.cache
-def _build(N: int, K: int, TOPK: int, DOWN: bool, GROUPED: bool):
+def _build(N: int, K: int, TOPK: int, DOWN: bool, GROUPED: bool, WAVES_PER_GROUP: int):
     GROUPS = K // 32
     max_lanes = 32 if (DOWN and K >= 1024) else 8
     LANES = next(
@@ -109,7 +126,7 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool, GROUPED: bool):
     SUB = 32 // LANES
     NR = 2 if (not (GFX1201 or GROUPED) and DOWN and LANES == 32 and N % 8 == 0) else 1
     BN_WAVE = SUB * NR
-    WAVES = 4 if (N >= 4 * BN_WAVE and N % (4 * BN_WAVE) == 0) else 1
+    WAVES = WAVES_PER_GROUP if N % (WAVES_PER_GROUP * BN_WAVE) == 0 else 1
     BN_WG = WAVES * BN_WAVE
     GRID_X = (N + BN_WG - 1) // BN_WG
     TAIL_N = N % BN_WG != 0
@@ -171,8 +188,12 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool, GROUPED: bool):
                 scales = []
                 offsets = []
                 for st in range_constexpr(STEPS):
-                    # Match the two-column GEMV's K reduction order.
-                    step = ((st + n_base // 8 + n_base // 2 % 4) & 3) if DOWN else st
+                    # Match the ungrouped GEMV's K reduction order.
+                    if const_expr(DOWN):
+                        col = n_base if GFX1201 else n_base // 2
+                        step = (st + col // 4 + col % 4) & (STEPS - 1)
+                    else:
+                        step = st
                     g = lane + step * LANES
                     offsets.append(g)
                     base = (e * N + n_base) * GROUPS + g
@@ -291,7 +312,9 @@ def flydsl_decode_matmul(
         or out.numel() * out.element_size() >= 2**31
     ):
         return False
-    run = _build(n, k, ids.shape[1], down, groups is not None)
+    tp2 = GFX1201 and groups is not None and (n, k) in ((2048, 768), (768, 2048))
+    waves = 8 if tp2 and ids.shape[0] <= 32 else 4
+    run = _build(n, k, ids.shape[1], down, groups is not None, waves)
     run(
         a.contiguous().view(-1).view(torch.int32),
         w.view(-1).view(torch.int32),

@@ -179,6 +179,48 @@ def _use_skinny_gemm(m: int, n: int, k: int, *, head: bool) -> bool:
     )
 
 
+@triton.jit(do_not_specialize=["m"])
+def _mxfp8_mm(
+    X,
+    W,
+    S,
+    Partial,
+    m,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    SPLITS: tl.constexpr,
+):
+    rows = tl.program_id(1) * BM + tl.arange(0, BM)
+    cols = tl.program_id(0) * BN + tl.arange(0, BN)
+    split = tl.program_id(2)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for i in range(K // (64 * SPLITS)):
+        start = split * (K // SPLITS) + i * 64
+        k = start + tl.arange(0, 64)
+        x = tl.load(X + rows[:, None] * K + k[None, :], rows[:, None] < m, 0)
+        w = tl.load(W + cols[:, None] * K + k[None, :])
+        scales = tl.load(
+            S + cols[:, None] * (K // 32) + start // 32 + tl.arange(0, 2)[None, :]
+        )
+        tile = _expand_mxfp8(w, scales)
+        acc = tl.dot(x, tl.trans(tile), acc)
+    dest = Partial + (split * m + rows[:, None]) * N + cols[None, :]
+    tl.store(dest, acc, rows[:, None] < m)
+
+
+@triton.jit(do_not_specialize=["m"])
+def _reduce_splits(Partial, Bias, Out, m, N: tl.constexpr, SPLITS: tl.constexpr):
+    i = tl.program_id(0) * 256 + tl.arange(0, 256)
+    acc = tl.full((256,), 0.0, tl.float32)
+    for t in tl.static_range(SPLITS):
+        acc += tl.load(Partial + t * m * N + i, i < m * N, 0.0)
+    if Bias is not None:
+        acc += tl.load(Bias + i % N).to(tl.float32)
+    tl.store(Out + i, acc, i < m * N)
+
+
 def use_rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> bool:
     return (
         (_ON_GFX1151 or _RDNA4)
@@ -186,6 +228,12 @@ def use_rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> bool:
         and (
             0 < x.shape[0] <= 4
             or _use_skinny_gemm(x.shape[0], *weight.shape, head=True)
+            or (
+                _ON_GFX1201
+                and 4 < x.shape[0] <= 8
+                and weight.is_contiguous()
+                and _flydsl_gemv() is not None
+            )
         )
         and x.shape[1] == weight.shape[1] == 3072
         and x.dtype == weight.dtype == torch.bfloat16
@@ -254,7 +302,7 @@ def rdna_gemv(
         return out[0]
     if (
         use_flydsl
-        and (not _ON_GFX1201 or x.numel() <= 4 * weight.shape[1])
+        and (not _ON_GFX1201 or x.numel() <= 8 * weight.shape[1])
         and (fn := _flydsl_gemv()) is not None
         and (out := fn(x, weight, scales, bias)) is not None
     ):
@@ -402,6 +450,41 @@ def _rdna_mxfp8_linear(
             w = panel_weight if panel and panel_weight is not None else weight
             if (out := flydsl_mxfp8_wmma(x, w, scales, bias, panel=panel)) is not None:
                 return out
+    if (
+        _ON_GFX1201
+        and 8 < m <= 48
+        and n % 64 == 0
+        and k in (2048, 3072, 4096, 6144, 12288)
+        and n * k < 2**31
+    ):
+        # Split K to fill the GPU even for a single tile of verification rows.
+        bm = 16 if m <= 16 else 32
+        splits = k // (256 if m > 32 and k == 4096 else 512)
+        bn = 2 * bm if k == 4096 else 16
+        if (m > 16 and (k == 2048 or (n, k) == (2048, 3072))) or (
+            m > 32 and (n, k) in ((6144, 3072), (3072, 6144))
+        ):
+            bm, bn = (64 if m > 32 else 32), 64
+        partial = torch.empty((splits, m, n), device=x.device, dtype=torch.float32)
+        out = x.new_empty((*x.shape[:-1], n))
+        _mxfp8_mm[(n // bn, triton.cdiv(m, bm), splits)](
+            x.contiguous(),
+            weight.view(torch.uint8),
+            scales,
+            partial,
+            m,
+            n,
+            k,
+            bm,
+            bn,
+            splits,
+            num_warps=4 if bn == 64 else 1,
+            num_stages=2,
+        )
+        _reduce_splits[(triton.cdiv(m * n, 256),)](
+            partial, bias, out, m, n, splits, num_warps=2
+        )
+        return out
     if panel_weight is not None and panel_scale is not None and 8 <= m <= 48:
         return rdna_gemv(x, panel_weight, panel_scale, bias, panel=True)
     if 0 < m <= 16 or (

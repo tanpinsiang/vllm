@@ -37,10 +37,10 @@ from vllm.v1.attention.ops import rocm_aiter_mla_sparse, rocm_octave
 def require_sparse_device():
     if not current_platform.is_rocm():
         pytest.skip("requires ROCm")
-    from vllm.platforms.rocm import on_gfx950, on_gfx1151
+    from vllm.platforms.rocm import on_gfx950, on_gfx1151, on_gfx1201
 
-    if not (on_gfx950() or on_gfx1151()):
-        pytest.skip("requires gfx950 or gfx1151")
+    if not (on_gfx950() or on_gfx1151() or on_gfx1201()):
+        pytest.skip("requires gfx950, gfx1151 or gfx1201")
 
 
 def _fp8_reference(x: torch.Tensor, floor: float) -> tuple[torch.Tensor, torch.Tensor]:
@@ -79,7 +79,7 @@ def test_fp8_indexer_decode_uses_wide_logits_offsets(monkeypatch):
 
 
 @pytest.mark.parametrize("heads", [8, 16])  # 32 global heads at TP4 and TP2
-@pytest.mark.parametrize("splits", [1, 4])
+@pytest.mark.parametrize("splits", [1, 4, 16])
 @pytest.mark.parametrize("fp8", [False, True])
 def test_sparse_mqa_packed_rows(heads: int, splits: int, fp8: bool):
     torch.manual_seed(42)

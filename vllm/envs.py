@@ -137,6 +137,7 @@ if TYPE_CHECKING:
     VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
     VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
+    VLLM_ROCM_RDNA_ALLREDUCE: str = "off"
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine"] = "auto"
     VLLM_DISABLED_KERNELS: list[str] = []
@@ -1491,6 +1492,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "False").lower()
         in ("true", "1")
+    ),
+    # gfx1201 TP2. Auto uses PCIe push or mapped host memory up to 512 KiB.
+    "VLLM_ROCM_RDNA_ALLREDUCE": env_with_choices(
+        "VLLM_ROCM_RDNA_ALLREDUCE", "off", ["off", "auto", "push", "shm"]
     ),
     # Fuse prefill logits for four 128-wide FP8 indexer heads on RDNA.
     "VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL": lambda: (

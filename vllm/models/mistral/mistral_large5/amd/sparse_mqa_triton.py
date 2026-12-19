@@ -6,7 +6,7 @@ import torch
 
 from vllm.model_executor.kernels.linear.mxfp8.rdna import rdna_e4m3_to_float
 from vllm.models.mistral.mistral_large5.amd import is_rdna
-from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, GFX1201
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     GROUP_SIZE,
@@ -16,6 +16,7 @@ from vllm.triton_utils import LOG2E, LOGE2, tl, triton
 from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.ops.rocm_octave import LUT, LUT_ONE
 
+_GFX1201 = tl.constexpr(GFX1201)
 _BLOCK_H = 16
 _BLOCK_N = 32
 _D = tl.constexpr(HEAD_SIZE)
@@ -180,8 +181,9 @@ def _sparse_mqa(
         if RDNA:
             # Tile the head dimension to bound register pressure on wave32.
             dot = tl.zeros((BLOCK_H, BLOCK_N), tl.float32)
-            for start in range(0, _D, 32):
-                d = start + tl.arange(0, 32)
+            TILE: tl.constexpr = 64 if _GFX1201 and FP8 else 32
+            for start in range(0, _D, TILE):
+                d = start + tl.arange(0, TILE)
                 query = tl.load(q_rows + d[None, :], head_mask[:, None], 0)
                 k = _read_half(
                     cache, scale_ptr, row, d, valid, False, FP8, K4V4, FAST_FP8
@@ -293,6 +295,8 @@ def _run_sparse_mqa(
     if num_splits is None:
         # Small wave32 workgroups need multiple resident splits per CU.
         units = num_compute_units(q.device.index)
+        if GFX1201 and fp8:
+            units *= 16
         target = units * (4 if fast_fp8 else 1) // (tokens * groups)
         target = min(target, topk // 128)
         num_splits = max(s for s in (1, 2, 4, 8, 16) if s <= max(target, 1))
@@ -307,7 +311,7 @@ def _run_sparse_mqa(
         )
         dst_max = torch.empty_like(dst_lse)
     rdna = is_rdna()
-    warps = 8 if rdna else 4
+    warps = 8 if rdna and not (GFX1201 and fp8) else 4
     if fast_fp8:
         warps = 4 if tokens <= 4 else 2
     _sparse_mqa[(tokens, groups, num_splits)](
@@ -341,7 +345,7 @@ def _run_sparse_mqa(
         BLOCK_H=_BLOCK_H,
         BLOCK_N=16 if rdna else _BLOCK_N,
         RDNA=rdna,
-        FAST_FP8=fast_fp8,
+        FAST_FP8=fast_fp8 or (GFX1201 and fp8),
         num_warps=warps,
         num_stages=1,
         matrix_instr_nonkdim=16,

@@ -12,7 +12,12 @@ from vllm.model_executor.layers.fused_moe.experts.ocp_mx_routed_dequant import (
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
-from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, GFX1201, RDNA4
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import (
+    GFX1151,
+    GFX1201,
+    MAX_DECODE_TOKENS,
+    RDNA4,
+)
 from vllm.triton_utils import tl, tldevice, triton
 
 
@@ -195,7 +200,7 @@ def _decode_matmul(
 ):
     if (
         use_flydsl
-        and (not GFX1201 or ids.shape[0] <= 4)
+        and (not GFX1201 or ids.shape[0] <= 4 or groups is not None)
         and (fn := _flydsl_decode()) is not None
         and fn(a, w, scales, out, ids, weights, clamp, down, groups)
     ):
@@ -247,17 +252,18 @@ def _expert_matmul(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
-    PREFILL_1151: tl.constexpr,
+    N_FIRST: tl.constexpr,
+    SCALED: tl.constexpr,
 ):
     # Neighboring N tiles share the same gathered activation rows.
-    block = tl.program_id(1 if PREFILL_1151 else 0)
+    block = tl.program_id(1 if N_FIRST else 0)
     if block * BM >= tl.load(num_padded):
         return
     routes = tl.load(sorted_ids + block * BM + tl.arange(0, BM)).to(tl.int64)
     expert = tl.load(expert_ids + block)
     live = routes < num_routes
     rows = routes if DOWN else routes // TOPK
-    n = tl.program_id(0 if PREFILL_1151 else 1) * BN + tl.arange(0, BN)
+    n = tl.program_id(0 if N_FIRST else 1) * BN + tl.arange(0, BN)
     wr = expert.to(tl.int64) * N + n
     acc = tl.zeros((BM, BN), tl.float32)
     for start in range(0, K, BK):
@@ -272,15 +278,18 @@ def _expert_matmul(
             w + wr[:, None] * (K // 2) + kw[None, :],
             (n[:, None] < N) & (kw[None, :] < K // 2),
             other=0,
-        ).to(tl.int32)
+        )
         ks = start // 32 + tl.arange(0, BK // 32)
         s = tl.load(
             scales + wr[:, None] * (K // 32) + ks[None, :],
             (n[:, None] < N) & (ks[None, :] < K // 32),
             other=127,
-        ).to(tl.int32)
-        tile = _unpack(packed, s, BN, BK, PREFILL_1151)
-        acc = tl.dot(x, tl.trans(tile.to(tl.bfloat16)), acc)
+        )
+        if SCALED:
+            acc = tl.dot_scaled(x, None, "bf16", tl.trans(packed), s, "e2m1", acc)
+        else:
+            tile = _unpack(packed.to(tl.int32), s.to(tl.int32), BN, BK, N_FIRST)
+            acc = tl.dot(x, tl.trans(tile.to(tl.bfloat16)), acc)
 
     if DOWN:
         weight = tl.load(weights + routes, live, other=0.0)
@@ -314,7 +323,7 @@ def reduce_experts(down, x, topk, output, fuse):
         if output is None:
             output = x.new_empty(x.shape)
         if output.is_contiguous() and output.dtype == x.dtype:
-            block = 32 if GFX1151 else 64
+            block = 32 if GFX1151 or GFX1201 else 64
             _sum_top10[(hidden // block, tokens)](
                 down, output, hidden, block, num_warps=1
             )
@@ -342,13 +351,16 @@ def rdna_mxfp4_experts(
     routes = tokens * topk
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
+    nano_shape = (topk, hidden, w1.shape[0]) == (10, 768, 512)
+    width = w1.shape[1]
+    nano = GFX1201 and nano_shape and width in (2048, 4096)
+    min_rows = 4 if width == 2048 else 3
     groups = None
     if (
-        GFX1151
-        and 2 <= tokens <= 48
-        and topk == 10
-        and hidden == 768
-        and w1.shape[:2] == (512, 4096)
+        (
+            (GFX1151 and nano_shape and width == 4096 and 2 <= tokens <= 48)
+            or (nano and min_rows <= tokens <= MAX_DECODE_TOKENS)
+        )
         and topk_ids.dtype == torch.int32
         and _flydsl_decode() is not None
     ):
@@ -374,6 +386,10 @@ def rdna_mxfp4_experts(
                         prefill = None
                     else:
                         bm = tile
+        elif nano and width == 2048 and tokens >= 2048:
+            bm, bn, bk = 64, 128, 64
+        elif nano:
+            bn, bk = (16 if tokens <= 512 else 64), 128
         sorted_ids, expert_ids, num_padded = moe_align_block_size(
             topk_ids.clamp_min(0), bm, w1.shape[0], pad_sorted_ids=True
         )
@@ -411,7 +427,7 @@ def rdna_mxfp4_experts(
         ):
             return out
         n_tiles = triton.cdiv(n, bn)
-        n_first = GFX1151 and blocks <= 65535
+        n_first = (GFX1151 or nano) and blocks <= 65535
         grid = (n_tiles, blocks) if n_first else (blocks, n_tiles)
         _expert_matmul[grid](
             a,
@@ -433,7 +449,8 @@ def rdna_mxfp4_experts(
             bn,
             bk,
             n_first,
-            num_warps=4,
+            nano,
+            num_warps=min(4, bn // 16),
         )
         return out
 
@@ -444,4 +461,4 @@ def rdna_mxfp4_experts(
             output = x.new_empty(x.shape)
         if prefill.flydsl_sum_top10(down, tokens, hidden, output):
             return output
-    return reduce_experts(down, x, topk, output, GFX1151 and decode)
+    return reduce_experts(down, x, topk, output, (GFX1151 or GFX1201) and decode)
