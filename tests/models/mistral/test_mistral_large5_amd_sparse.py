@@ -686,7 +686,7 @@ def test_rdna_fp8_prefill_dispatch(monkeypatch, tokens, heads):
     assert not any(used)
     actual = run(None)
     assert actual[0] is out
-    assert any(used) == (tokens >= 16)
+    assert any(used) == (tokens > 32)
     monkeypatch.setattr(ops, "_flydsl_prefill", lambda: None)
     ref = ops.triton_sparse_mqa_fp8_fwd(q, kv, ids, 0.0625, topk_length=counts)
     torch.testing.assert_close(actual[0], ref[0], atol=0.032, rtol=0)
@@ -740,3 +740,59 @@ def test_rdna_prefill_wide_cache(heads):
     ref = run(compact, idx)
     for a, b in zip(actual, ref):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [1, 4, 16, 32])
+def test_rdna_sparse_decode_replay(rows, monkeypatch):
+    from vllm.models.mistral.mistral_large5.amd import sparse_mqa as ops
+
+    if not ops.GFX1151:
+        pytest.skip("requires gfx1151")
+    pytest.importorskip("flydsl")
+    torch.manual_seed(1151)
+    with torch.device("cuda"):
+        q = torch.randn(rows, 16, 256, dtype=torch.bfloat16)
+        cache = torch.empty(32, 64, FP8_ROW_BYTES, dtype=torch.uint8)
+        k = torch.randn(2048, 256, dtype=q.dtype)
+        write_fp8_rows(
+            k, torch.randn_like(k), cache, torch.arange(2048), scale_floor=0.0
+        )
+        kv = cache.view(2048, 1, FP8_ROW_BYTES)
+        ids = torch.arange(2048, dtype=torch.int32).repeat(rows, 1, 1)
+        counts = torch.full((rows,), 512, dtype=torch.int32)
+        out = torch.empty_like(q)
+
+    def run():
+        return ops.rdna_sparse_mqa_fp8_fwd(
+            q, kv, ids, 0.0625, topk_length=counts, out=out
+        )
+
+    reference = ops.triton_sparse_mqa_fp8_fwd
+    monkeypatch.setattr(
+        ops, "triton_sparse_mqa_fp8_fwd", lambda *args: pytest.fail("fallback")
+    )
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for length in (0, 509, 2048, 1):
+        counts.fill_(length)
+        q.normal_()
+        out.fill_(torch.nan)
+        graph.replay()
+        ref = reference(q, kv, ids, 0.0625, topk_length=counts)[0]
+        torch.testing.assert_close(out, ref, atol=0.016, rtol=0)
+        if rows == 4:
+            single = torch.cat(
+                [
+                    ops.rdna_sparse_mqa_fp8_fwd(
+                        q[i : i + 1],
+                        kv,
+                        ids[i : i + 1],
+                        0.0625,
+                        topk_length=counts[i : i + 1],
+                    )[0]
+                    for i in range(4)
+                ]
+            )
+            assert torch.equal(single, out)

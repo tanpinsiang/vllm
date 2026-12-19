@@ -65,6 +65,15 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 
 @functools.cache
+def _flydsl_decode():
+    try:
+        from .rdna_sparse_mqa_decode import flydsl_sparse_mqa_fp8_decode
+    except ImportError:
+        return None
+    return flydsl_sparse_mqa_fp8_decode
+
+
+@functools.cache
 def _flydsl_prefill():
     try:
         from .rdna_sparse_mqa_prefill import flydsl_sparse_mqa_fp8_fwd
@@ -84,7 +93,13 @@ def rdna_sparse_mqa_fp8_fwd(
     num_splits: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Use WMMA for the power-of-two FP8 cache written by this backend."""
-    if GFX1151 and q.shape[0] >= 16 and attn_sink is None and num_splits in (None, 1):
+    if GFX1151 and q.shape[0] <= 32 and attn_sink is None:
+        decode = _flydsl_decode()
+        if decode is not None and num_splits != 1:
+            result = decode(q, kv, indices, sm_scale, topk_length, out, num_splits)
+            if result is not None:
+                return result
+    elif GFX1151 and attn_sink is None and num_splits in (None, 1):
         prefill = _flydsl_prefill()
         if prefill is not None:
             if out is None:
