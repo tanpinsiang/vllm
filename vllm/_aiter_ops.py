@@ -3632,6 +3632,12 @@ class rocm_aiter_ops:
             values=values,
         )
 
+    @classmethod
+    @if_aiter_supported
+    def is_stable_indexer_top_k_supported(cls) -> bool:
+        """AITER's stable (deterministic) per-row top-k: CDNA builds only."""
+        return cls._AITER_ENABLED
+
     @staticmethod
     def indexer_top_k_prefill(
         logits: torch.Tensor,
@@ -3639,6 +3645,8 @@ class rocm_aiter_ops:
         row_ends: torch.Tensor,
         indices: torch.Tensor,
         topk_tokens: int,
+        *,
+        stable: bool = False,
     ) -> None:
         from aiter.ops.topk import top_k_per_row_prefill
 
@@ -3652,6 +3660,7 @@ class rocm_aiter_ops:
             logits.stride(0),
             logits.stride(1),
             k=topk_tokens,
+            stable=stable,
         )
 
     @staticmethod

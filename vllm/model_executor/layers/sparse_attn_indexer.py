@@ -1506,6 +1506,7 @@ class SparseAttnIndexer(CustomOp):
         candidate_write: bool = False,
         cache_layout: str | None = None,
         skip_topk_buffer_clear: bool = False,
+        stable_topk: bool = False,
     ):
         super().__init__()
         self.k_cache = k_cache
@@ -1527,6 +1528,8 @@ class SparseAttnIndexer(CustomOp):
         # tensor alone, e.g. a strided section view of a larger allocation.
         # None keeps the wrappers' block-size-based auto-selection.
         self.cache_layout = cache_layout
+        # ROCm: deterministic top-k (same keys and order on every run).
+        self.stable_topk = stable_topk
         # v4.1 two-level selection: the candidate source indexer writes the
         # top candidate blocks here; later indexers mask their scores with it.
         self.candidate_blocks = candidate_blocks
@@ -1731,6 +1734,7 @@ class SparseAttnIndexer(CustomOp):
                 dcp_rank=self.dcp_rank,
                 dcp_world_size=self.dcp_world_size,
                 cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
+                stable_topk=self.stable_topk,
             )
         raise RuntimeError(
             "Sparse attention indexer ROCm path requires AITER or a supported "

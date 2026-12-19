@@ -667,6 +667,8 @@ class MistralLarge5Indexer(nn.Module):
                 topk_indices_buffer,
                 skip_k_cache_insert=True,
                 cache_layout="NORMAL",
+                # Sparse MQA sums keys in index order: keep it run-to-run exact.
+                stable_topk=True,
             )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
