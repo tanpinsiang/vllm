@@ -363,6 +363,26 @@ def rdna_mxfp4_experts(
     nano_shape = (topk, hidden, w1.shape[0]) == (10, 768, 512)
     width = w1.shape[1]
     nano = GFX1201 and nano_shape and width in (2048, 4096)
+    if (
+        nano
+        and width == 2048
+        and 5 <= tokens <= MAX_DECODE_TOKENS
+        and clamp_scale > 0
+        and x.dtype == torch.bfloat16
+        and topk_ids.dtype == torch.int32
+        and topk_weights.dtype == torch.float32
+        and w2.shape == (512, hidden, width // 2)
+        and w1.shape[2] == hidden // 2
+        and s1.shape == (512, width, hidden // 32)
+        and s2.shape == (512, hidden, width // 32)
+        and all(t.dtype == torch.uint8 and t.is_contiguous() for t in (w1, s1, w2, s2))
+        and _flydsl_decode() is not None
+    ):
+        from .rdna_mxfp4_wmma import grouped_wmma
+
+        down = grouped_wmma(x, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale)
+        return reduce_experts(down, x, topk, output, True)
+
     min_rows = 4 if width == 2048 else 3
     groups = None
     if (
