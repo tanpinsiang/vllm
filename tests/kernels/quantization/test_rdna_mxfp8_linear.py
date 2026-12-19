@@ -167,3 +167,64 @@ def test_rdna_bf16x12_same_bits(k, head):
                 captured = try_gemm(x, layer.weight, head=head)
         graph.replay()
         assert torch.equal(captured.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "n,k,head,rows",
+    [
+        (18432, 3072, False, (2, 3, 5, 6, 12, 16, 17, 24, 32)),
+        (3072, 1536, False, (6, 7, 8, 16, 24, 32)),
+        (768, 3072, False, (6, 16, 24, 32, 48)),
+        (3072, 768, False, (6, 7, 8, 16, 24, 32, 48)),
+        # Use fewer vocabulary rows to test the FP32 head without a 1.6 GB weight.
+        (3072, 3072, True, (5, 8, 16, 24, 32, 33, 47, 48)),
+    ],
+)
+def test_rdna_bf16x12_wmma_same_bits(n, k, head, rows):
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151 WMMA")
+    pytest.importorskip("flydsl")
+    from vllm.model_executor.layers.lossless_pack.flydsl_wmma import flydsl_wmma
+    from vllm.model_executor.layers.lossless_pack.format import encode
+    from vllm.model_executor.layers.lossless_pack.wmma import wmma
+    from vllm.model_executor.layers.utils import maybe_pad_weight_avoid_cache_aliasing
+
+    torch.manual_seed(345)
+    w = maybe_pad_weight_avoid_cache_aliasing(
+        torch.randn(n, k, device="cuda").bfloat16()
+    )
+    # Force escapes in the staggered prologue and epilogue as well as full tiles.
+    w[::3, ::64] = 0
+    pw = encode(w, dense_escapes=True)
+    x = torch.randn(max(rows), k, device="cuda", dtype=torch.bfloat16)
+    for m in rows:
+        actual = flydsl_wmma(x[:m], pw, head=head)
+        expected = wmma(x[:m], pw, head=head)
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)), m
+
+
+def test_rdna_bf16x12_wmma_dispatch():
+    pytest.importorskip("flydsl")
+    from vllm.model_executor.layers.lossless_pack import _batch_kernels
+    from vllm.model_executor.layers.lossless_pack.flydsl_wmma import flydsl_wmma
+    from vllm.model_executor.layers.lossless_pack.wmma import wmma
+
+    def kernels(n, k, stride, head=False):
+        w = torch.empty_strided(
+            (n, k), (stride, 1), device="meta", dtype=torch.bfloat16
+        )
+        return _batch_kernels(w, head)
+
+    head = kernels(262144, 3072, 3136, head=True)
+    assert 4 not in head and head[5] is head[48] is flydsl_wmma
+    assert 49 not in head
+    assert not kernels(262144, 3072, 3072, head=True)
+    gdp = kernels(18432, 3072, 3136)
+    assert 1 not in gdp and gdp[2] is gdp[32] is flydsl_wmma
+    assert 33 not in gdp
+    out = kernels(3072, 1536, 1536)
+    assert out[6] is flydsl_wmma and out[7] is out[32] is wmma
+    assert not kernels(768, 3072, 3136)
+    assert kernels(3072, 768, 768) == {6: flydsl_wmma}

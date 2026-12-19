@@ -616,7 +616,7 @@ def rocm_unquantized_gemm_impl(
 
         return tgemm.mm(x, weight, bias)
 
-    if envs.VLLM_ROCM_LOSSLESS_PACK and bias is None and 2 <= n <= 16:
+    if envs.VLLM_ROCM_LOSSLESS_PACK and bias is None and 2 <= n <= 32:
         from vllm.model_executor.layers.lossless_pack import try_gemm
 
         if (out := try_gemm(x, weight, matmul=True)) is not None:

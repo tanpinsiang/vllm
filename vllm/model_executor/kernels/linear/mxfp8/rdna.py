@@ -112,7 +112,7 @@ def rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | No
     if not (
         (_ON_GFX1151 or _RDNA4)
         and not envs.VLLM_BATCH_INVARIANT
-        and 0 < x.shape[0] <= 16
+        and 0 < x.shape[0] <= 48
         and x.shape[1] == weight.shape[1] == 3072
         and x.dtype == weight.dtype == torch.bfloat16
         # gfx11 pads the lm_head row stride against cache aliasing.

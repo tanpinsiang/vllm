@@ -3,6 +3,7 @@
 """Cold-cache NemoChonk BF16 decode. Run on a ROCm build with FlyDSL.
 
 VLLM_ROCM_LOSSLESS_PACK=1 PYTHONPATH=. python benchmarks/kernels/bench_rdna_bf16.py
+On gfx1151 add --compare-wmma --rows 24 32 48 --repeats 31 for MTP verification.
 """
 
 import argparse
@@ -38,7 +39,7 @@ def logits(x, w):
     return y if y is not None else torch.mm(x, w.T, out_dtype=torch.float32)
 
 
-def benchmark(shape, rows, repeats):
+def benchmark(shape, rows, repeats, compare_wmma):
     n, k = shape
     head = shape == HEAD
     count = math.ceil((256 << 20) / (1.5 * n * k))
@@ -60,10 +61,10 @@ def benchmark(shape, rows, repeats):
     raw = n * k * 2
     print(
         f"{n}x{k} stride={w.stride(0)} copies={count} ratio={size / raw:.4f} "
-        f"wmma={entries[0].use_wmma}"
+        f"verified rows={list(entries[0].batch)}"
     )
     dispatch = logits if head else rocm_unquantized_gemm_impl
-    if head:
+    if head and min(rows) <= 4:
         contiguous = w.contiguous()
 
     for m in rows:
@@ -75,34 +76,58 @@ def benchmark(shape, rows, repeats):
         def packed(i, x=x):
             return dispatch(x, layers[i].weight)
 
+        variants = {"current": current, "dispatch": packed}
+        if compare_wmma and n >= 768:
+            from vllm.model_executor.layers.lossless_pack.flydsl_wmma import flydsl_wmma
+            from vllm.model_executor.layers.lossless_pack.wmma import wmma
+
+            variants["triton"] = lambda i, x=x: wmma(x, entries[i].packed, head=head)
+            variants["flydsl"] = lambda i, x=x: flydsl_wmma(
+                x, entries[i].packed, head=head
+            )
+        same = True
         for i in range(count):
             ref, actual = current(i), packed(i)
             assert torch.equal(ref.view(torch.uint8), actual.view(torch.uint8))
+            if "triton" in variants:
+                tr = variants["triton"](i).view(torch.uint8)
+                fly = variants["flydsl"](i).view(torch.uint8)
+                assert torch.equal(tr, fly), (shape, m, i)
+                same &= torch.equal(tr, ref.view(torch.uint8))
 
-        variants = {"current": current, "packed": packed}
         if head and not w.is_contiguous() and m <= 4:
             # Alternative reduction order. For timing only.
-            variants["FlyDSL"] = lambda i, x=x: rdna_gemv(x, contiguous)
-            variants["FlyDSL"](0)
+            variants["contiguous"] = lambda i, x=x: rdna_gemv(x, contiguous)
+            variants["contiguous"](0)
         ms = measure(variants, count, repeats)
         print(f"M={m:2} " + " ".join(f"{name}={t:.6f} ms" for name, t in ms.items()))
-        yield m, ms["current"], ms["packed"]
+        if not same:
+            print("WMMA order differs from the current reduction")
+        yield m, ms["current"], ms["dispatch"]
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=15)
     parser.add_argument(
-        "--rows", type=int, nargs="+", choices=range(1, 17), default=[1, 3]
+        "--rows", type=int, nargs="+", choices=range(1, 49), default=[1, 3]
     )
+    parser.add_argument("--compare-wmma", action="store_true")
     args = parser.parse_args()
+    if args.compare_wmma:
+        from vllm.platforms.rocm import on_gfx1151
+
+        if not on_gfx1151():
+            parser.error("--compare-wmma requires gfx1151")
     assert envs.VLLM_ROCM_LOSSLESS_PACK
     torch.manual_seed(42)
     print(torch.cuda.get_device_name(), torch.__version__)
     with torch.cuda.stream(torch.cuda.Stream()):
         totals = defaultdict(float)
         for shape, calls in SHAPES.items():
-            for m, dense, packed in benchmark(shape, args.rows, args.repeats):
+            for m, dense, packed in benchmark(
+                shape, args.rows, args.repeats, args.compare_wmma
+            ):
                 totals[m] += calls * (dense - packed)
         for m, saved in totals.items():
             print(f"M={m:2} weighted saving={saved:.4f} ms per target step")

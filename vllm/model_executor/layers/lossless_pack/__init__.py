@@ -3,6 +3,7 @@
 """Optional, lossless RDNA decode copies. Keep dense weights for prefill."""
 
 import weakref
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
@@ -15,13 +16,12 @@ from .format import BLOCK, PackedWeight, encode
 logger = init_logger(__name__)
 
 _HEAD = (262144, 3072)
-_WMMA_SHAPES = {(18432, 3072, 3136), (3072, 1536, 1536), (*_HEAD, 3136)}
 
 
 class _Entry(NamedTuple):
     owner: weakref.ref
     packed: PackedWeight
-    use_wmma: bool
+    batch: dict[int, Callable]
 
 
 # The custom op can receive a view of the parameter. Keep the entry only
@@ -33,14 +33,14 @@ def _key(w: torch.Tensor):
     return (w.data_ptr(), w.size(0), w.size(1), w.stride(0))
 
 
-def _register(w: torch.Tensor, pw: PackedWeight, use_wmma: bool) -> None:
+def _register(w: torch.Tensor, pw: PackedWeight, batch: dict[int, Callable]) -> None:
     key = _key(w)
 
     def drop(ref: weakref.ref) -> None:
         if key in _PACKED and _PACKED[key].owner is ref:
             del _PACKED[key]
 
-    _PACKED[key] = _Entry(weakref.ref(w, drop), pw, use_wmma)
+    _PACKED[key] = _Entry(weakref.ref(w, drop), pw, batch)
 
 
 def _lookup(w: torch.Tensor) -> _Entry | None:
@@ -62,15 +62,12 @@ def try_gemm(
     if x.shape[-1] != w.size(1):
         return None
     m = x.numel() // w.size(1)
-    if not 0 < m <= 16:
-        return None
     if matmul or (head and m > 4):
-        if not entry.use_wmma or not x.is_contiguous() or head != (w.shape == _HEAD):
+        kernel = entry.batch.get(m)
+        if kernel is None or not x.is_contiguous() or head != (w.shape == _HEAD):
             return None
-        from .wmma import wmma
-
-        return wmma(x, entry.packed, head=head)
-    if m > 5:
+        return kernel(x, entry.packed, head=head)
+    if not 0 < m <= 5:
         return None
     if head:
         from vllm.platforms.rocm import on_gfx1201
@@ -83,7 +80,25 @@ def try_gemm(
     return gemm(x, entry.packed, head=head).view(*x.shape[:-1], w.size(0))
 
 
-def _verify(w: torch.Tensor, pw: PackedWeight, head: bool) -> bool:
+def _batch_kernels(w: torch.Tensor, head: bool) -> dict[int, Callable]:
+    from .flydsl_wmma import flydsl_wmma
+    from .wmma import wmma
+
+    shape = (*w.shape, w.stride(0))
+    if head:
+        if shape == (*_HEAD, 3136):
+            return dict.fromkeys(range(5, 49), flydsl_wmma)
+    elif shape == (18432, 3072, 3136):
+        # Only used when the skinny GEMM guard selected hipBLASLt.
+        return dict.fromkeys(range(2, 33), flydsl_wmma)
+    elif shape == (3072, 1536, 1536):
+        return {6: flydsl_wmma, **dict.fromkeys(range(7, 33), wmma)}
+    elif shape == (3072, 768, 768):
+        return {6: flydsl_wmma}
+    return {}
+
+
+def _verify(w: torch.Tensor, pw: PackedWeight, head: bool) -> dict[int, Callable]:
     """Compile before graph capture. Check each reduction once per shape."""
     from vllm import _custom_ops as ops
     from vllm.model_executor.kernels.linear.mxfp8.rdna import rdna_gemv
@@ -93,7 +108,7 @@ def _verify(w: torch.Tensor, pw: PackedWeight, head: bool) -> bool:
     from .gemv import gemm
 
     gen = torch.Generator(device=w.device).manual_seed(42)
-    x = torch.randn(16, w.shape[1], device=w.device, generator=gen).bfloat16()
+    x = torch.randn(48, w.shape[1], device=w.device, generator=gen).bfloat16()
     for m in range(1, 5 if head else 6):
         if head:
             ref = rdna_gemv(x[:m], w)
@@ -104,22 +119,28 @@ def _verify(w: torch.Tensor, pw: PackedWeight, head: bool) -> bool:
             raise RuntimeError(f"Packed GEMV mismatch for {w.shape} at M={m}")
 
     # hipBLASLt can change its solution (and reduction order) between builds.
-    if not on_gfx1151() or (*w.shape, w.stride(0)) not in _WMMA_SHAPES:
-        return False
-    from .wmma import wmma
-
-    for m in range(5 if head else 2, 17):
+    if not on_gfx1151():
+        return {}
+    verified = {}
+    for m, kernel in _batch_kernels(w, head).items():
         if head:
             ref = torch.mm(x[:m], w.T, out_dtype=torch.float32)
         else:
             ref = torch.nn.functional.linear(x[:m], w)
-        actual = wmma(x[:m], pw, head=head)
-        if not torch.equal(actual.view(torch.uint8), ref.view(torch.uint8)):
+        try:
+            actual = kernel(x[:m], pw, head=head)
+        except Exception:
             logger.warning(
-                "Keeping dense multi-row %s for this hipBLASLt build", w.shape
+                "Packed WMMA unavailable for %s at M=%d", w.shape, m, exc_info=True
             )
-            return False
-    return True
+            break
+        if torch.equal(actual.view(torch.uint8), ref.view(torch.uint8)):
+            verified[m] = kernel
+        else:
+            logger.warning(
+                "Keeping dense %s at M=%d for this hipBLASLt build", w.shape, m
+            )
+    return verified
 
 
 @torch.no_grad()
@@ -169,7 +190,7 @@ def pack_model(model: torch.nn.Module) -> None:
         ):
             if (old := _lookup(w)) is not None:
                 pw = encode(w.data, dense_escapes=True, out=old.packed)
-                _register(w, pw, old.use_wmma)
+                _register(w, pw, old.batch)
             else:
                 todo[_key(w)] = (
                     w,
