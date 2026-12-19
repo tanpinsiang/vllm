@@ -155,6 +155,96 @@ def test_rdna_batched_projections(n, k, panels):
             torch.testing.assert_close(logits, expected, atol=0, rtol=0)
 
 
+@pytest.fixture
+def wmma_backend():
+    from vllm.model_executor.kernels.linear.mxfp8 import rdna
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151")
+    pytest.importorskip("flydsl")
+    return rdna
+
+
+def test_rdna_mxfp8_wmma_codes(wmma_backend):
+    """Exercise every E4M3/E8M0 pair in both halves of a scale block."""
+    from vllm.model_executor.kernels.linear.mxfp8.rdna_wmma import flydsl_mxfp8_wmma
+
+    n, k = 65536, 1024
+    codes = torch.arange(256, device="cuda", dtype=torch.uint8)
+    q = torch.zeros(n, k, device="cuda", dtype=torch.uint8)
+    w = q.view(torch.float8_e4m3fn)
+    s = torch.full((n, k // 32), 127, device="cuda", dtype=torch.uint8)
+    s[:, 0] = codes.repeat_interleave(256)
+    x = torch.zeros(17, k, device="cuda", dtype=torch.bfloat16)
+    for col in (0, 1, 2, 3, 16, 17, 18, 19, 31):
+        q.zero_()
+        q[:, col] = codes.repeat(256)
+        x.zero_()
+        x[:, col] = 1
+        actual = flydsl_mxfp8_wmma(x, w, s)
+        # Include the device's BF16 subnormal handling in the reference.
+        expected = F.linear(x, dequant_mxfp8_to_bf16(w, s))
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize(
+    "n,k,panels,mode,start",
+    [
+        (512, 3072, False, "auto", 17),
+        (3072, 4096, False, "on", 9),
+        (3072, 4096, True, "auto", 9),
+        (4096, 3072, True, "auto", 8),
+        (3072, 12288, False, "on", 17),
+        (12288, 3072, True, "auto", 17),
+    ],
+)
+def test_rdna_mxfp8_wmma_rows(wmma_backend, monkeypatch, n, k, panels, mode, start):
+    rdna = wmma_backend
+    monkeypatch.setenv("VLLM_ROCM_MXFP8_WMMA", mode)
+    torch.manual_seed(345)
+    q = torch.randint(256, (n, k), device="cuda", dtype=torch.uint8)
+    q.masked_fill_((q & 127) == 127, 0)
+    w = q.view(torch.float8_e4m3fn)
+    s = torch.randint(115, 130, (n, k // 32), device="cuda", dtype=torch.uint8)
+    layer, kernel = _linear(w, s, panels)
+    key = (w.device, n, k, None, panels and n < 12288)
+    assert rdna._WMMA_ROWS[key] == set(range(start, 49))
+    x = torch.randn(1, 49, k + 1, device="cuda", dtype=torch.bfloat16)[..., :k]
+    ref = kernel.apply_weights(layer, x[:, :48])
+    for m in range(1, 49):
+        a = x[:, :m]
+        y = kernel.apply_weights(layer, a)
+        if m >= start:
+            assert torch.equal(y.view(torch.int16), ref[:, :m].view(torch.int16)), m
+        if m <= 16:
+            if panels and m >= 8:
+                old = rdna_gemv(a, layer.panel_weight, layer.panel_scale, panel=True)
+            else:
+                old = rdna_gemv(a, w, s)
+            assert torch.equal(y.view(torch.int16), old.view(torch.int16)), m
+    expected = F.linear(x, dequant_mxfp8_to_bf16(w, s))
+    assert torch.equal(kernel.apply_weights(layer, x), expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = kernel.apply_weights(layer, x[:, :24])
+    graph.replay()
+    assert torch.equal(captured.view(torch.int16), ref[:, :24].view(torch.int16))
+
+
+def test_rdna_mxfp8_wmma_guards(wmma_backend, monkeypatch):
+    rdna = wmma_backend
+    monkeypatch.setenv("VLLM_ROCM_MXFP8_WMMA", "on")
+    assert rdna._wmma_rows(3072, 4096, False) == range(9, 49)
+    assert not rdna._wmma_rows(3071, 3072, False)
+    assert not rdna._wmma_rows(3072, 3104, False)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    assert not rdna._wmma_rows(3072, 3072, False)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    monkeypatch.setenv("VLLM_ROCM_MXFP8_WMMA", "off")
+    assert not rdna._wmma_rows(3072, 3072, False)
+
+
 def test_bf16x12_round_trip():
     """All BF16 bit patterns, with escapes crossing chunk boundaries."""
     from vllm.model_executor.layers.lossless_pack.format import decode, encode

@@ -8,6 +8,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
+from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_VALUE_DTYPE,
@@ -18,6 +19,8 @@ from vllm.triton_utils import tl, triton
 
 from .emulation import EmulationMxfp8LinearKernel
 from .Mxfp8LinearKernel import Mxfp8LinearLayerConfig
+
+logger = init_logger(__name__)
 
 _BLOCK_K = 1024
 _ON_GFX1151 = False
@@ -297,6 +300,86 @@ def _expand_weights(W, S, Out, BLOCK_K: tl.constexpr):
     tl.store(Out + k, _expand_mxfp8(tl.load(W + k), tl.load(S + s)))
 
 
+# Compiled specializations only. No tensors are kept alive across model reloads.
+_WMMA_ROWS: dict[tuple[torch.device, int, int, torch.dtype | None, bool], set[int]] = {}
+
+
+def _wmma_rows(n: int, k: int, panel: bool) -> range:
+    mode = envs.VLLM_ROCM_MXFP8_WMMA
+    if (
+        mode == "off"
+        or envs.VLLM_BATCH_INVARIANT
+        or not (_ON_GFX1151 or (_ON_GFX1201 and mode == "on"))
+        or n % 16
+        or k % 128
+        or n * k >= 2**31
+    ):
+        return range(0)
+    # Preserve the existing reduction through 16 rows on Strix. Only narrow
+    # panels and the row-major 3072x4096 use the same 128-column K stagger.
+    if _ON_GFX1151 and not panel and (n, k) != (3072, 4096):
+        return range(17, 49)
+    return range(9 if k == 4096 else 8, 49)
+
+
+@torch.no_grad()
+def _prepare_wmma(layer: torch.nn.Module) -> None:
+    weight, scales = layer.weight, layer.weight_scale
+    bias = getattr(layer, "bias", None)
+    n, k = weight.shape
+    panel = n < 12288 and hasattr(layer, "panel_weight")
+    rows = _wmma_rows(n, k, panel)
+    if not rows or not weight.is_cuda:
+        return
+    key = (weight.device, n, k, bias.dtype if bias is not None else None, panel)
+    if key in _WMMA_ROWS:
+        return
+    verified: set[int] = set()
+    _WMMA_ROWS[key] = verified
+    try:
+        from .rdna_wmma import flydsl_mxfp8_wmma
+    except ImportError:
+        return
+
+    try:
+        # One-hot rows isolate weight decoding from the FP32 reduction order.
+        # Random rows check the same K traversal across all batch sizes.
+        gen = torch.Generator(device=weight.device).manual_seed(42)
+        x = torch.randn(48, k, device=weight.device, generator=gen).bfloat16()
+        cols = [0, 15, k // 2, k - 1]
+        x[:4].zero_()
+        for i, col in enumerate(cols):
+            x[i, col] = 1
+        expanded = torch.empty_like(weight, dtype=torch.bfloat16)
+        _expand_weights[(weight.numel() // _BLOCK_K,)](
+            weight.view(torch.uint8), scales, expanded, _BLOCK_K
+        )
+        expected = expanded[:, cols].T.float()
+        if bias is not None:
+            expected += bias.float()
+        w = layer.panel_weight if panel else weight
+        ref = flydsl_mxfp8_wmma(x, w, scales, bias, panel=panel)
+        if ref is None or not torch.equal(ref[:4], expected.bfloat16()):
+            logger.warning("MXFP8 WMMA decode check failed for %s", weight.shape)
+            return
+        for m in rows:
+            y = flydsl_mxfp8_wmma(x[:m], w, scales, bias, panel=panel)
+            if y is None or not torch.equal(
+                y.view(torch.int16), ref[:m].view(torch.int16)
+            ):
+                logger.warning("MXFP8 WMMA mismatch for %s at M=%d", weight.shape, m)
+                continue
+            if _ON_GFX1151 and m <= 16:
+                s = layer.panel_scale if panel else scales
+                old = rdna_gemv(x[:m], w, s, bias, panel=panel)
+                if not torch.equal(old.view(torch.int16), y.view(torch.int16)):
+                    logger.warning("Keeping old GEMM for %s at M=%d", weight.shape, m)
+                    continue
+            verified.add(m)
+    except Exception:
+        logger.warning("MXFP8 WMMA unavailable for %s", weight.shape, exc_info=True)
+
+
 def _rdna_mxfp8_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -309,6 +392,16 @@ def _rdna_mxfp8_linear(
     # actual token count inside the op, including during HIP graph capture.
     n, k = weight.shape
     m = x.numel() // k
+    if 8 <= m <= 48:
+        # Wide panels use a different (32-column) K stagger.
+        panel = n < 12288 and panel_weight is not None
+        key = (weight.device, n, k, bias.dtype if bias is not None else None, panel)
+        if m in _WMMA_ROWS.get(key, ()):
+            from .rdna_wmma import flydsl_mxfp8_wmma
+
+            w = panel_weight if panel and panel_weight is not None else weight
+            if (out := flydsl_mxfp8_wmma(x, w, scales, bias, panel=panel)) is not None:
+                return out
     if panel_weight is not None and panel_scale is not None and 8 <= m <= 48:
         return rdna_gemv(x, panel_weight, panel_scale, bias, panel=True)
     if 0 < m <= 16 or (
@@ -385,6 +478,7 @@ class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
                 tile = data.detach().reshape(n // 16, 16, k // 32, -1)
                 packed = tile.transpose(1, 2).contiguous().view_as(data)
                 layer.register_buffer(name, packed, persistent=False)
+        _prepare_wmma(layer)
 
     def apply_weights(
         self,

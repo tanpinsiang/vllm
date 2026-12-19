@@ -178,6 +178,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
     VLLM_ROCM_LOSSLESS_PACK: bool = False
+    VLLM_ROCM_MXFP8_WMMA: str = "auto"
     VLLM_ROCM_FP8_PADDING: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
@@ -1553,6 +1554,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Retain lossless bf16x12 decode copies on gfx1151 and gfx1201.
     "VLLM_ROCM_LOSSLESS_PACK": lambda: (
         os.getenv("VLLM_ROCM_LOSSLESS_PACK", "0").lower() in ("true", "1")
+    ),
+    # Auto enables gfx1151 only. On also enables experimental gfx1201 WMMA.
+    "VLLM_ROCM_MXFP8_WMMA": env_with_choices(
+        "VLLM_ROCM_MXFP8_WMMA", "auto", ["auto", "on", "off"]
     ),
     # use rocm skinny gemms
     "VLLM_ROCM_USE_SKINNY_GEMM": lambda: (
