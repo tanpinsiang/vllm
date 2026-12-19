@@ -595,6 +595,11 @@ def rocm_unquantized_gemm_impl(
         # reshape can retain a transposed activation's non-contiguous strides.
         # Note: Only build that view inside the branches that consume it.
         x_view = x.reshape(-1, x.size(-1)).contiguous()
+        if envs.VLLM_ROCM_LOSSLESS_PACK and bias is None:
+            from vllm.model_executor.layers.lossless_pack import try_gemm
+
+            if (out := try_gemm(x_view, weight)) is not None:
+                return out.reshape(*x.shape[:-1], weight.shape[0])
         out = ops.wvSplitK(weight, x_view, cu_count, bias)
         return out.reshape(*x.shape[:-1], weight.shape[0])
 
@@ -611,6 +616,11 @@ def rocm_unquantized_gemm_impl(
 
         return tgemm.mm(x, weight, bias)
 
+    if envs.VLLM_ROCM_LOSSLESS_PACK and bias is None and 2 <= n <= 48:
+        from vllm.model_executor.layers.lossless_pack import try_gemm
+
+        if (out := try_gemm(x, weight, matmul=True)) is not None:
+            return out
     return torch.nn.functional.linear(x, weight, bias)
 
 

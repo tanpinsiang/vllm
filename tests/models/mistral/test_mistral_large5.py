@@ -3,6 +3,7 @@
 """Unit tests for vLLM-native Mistral Large 5 config, pattern, and weight mapping."""
 
 import copy
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -527,6 +528,53 @@ def _ml5_nano_params(*, with_vision: bool = True) -> dict:
         expert_hidden_dim=4096, expert_latent_dim=768, router_bias_space="score"
     )
     return params
+
+
+@pytest.mark.parametrize(
+    "fp8,override,expected",
+    [
+        (False, None, "bfloat16"),
+        (True, None, "fp8_ds_mla"),
+        (False, "fp8_ds_mla", "fp8_ds_mla"),
+    ],
+)
+def test_ml5_mtp_kv_dtype(tmp_path, fp8, override, expected):
+    from vllm.config import (
+        CacheConfig,
+        ModelConfig,
+        ParallelConfig,
+        SpeculativeConfig,
+        VllmConfig,
+    )
+
+    params = _ml5_nano_params(with_vision=False)
+    params.update(dtype="bfloat16", quantization=None, max_position_embeddings=4096)
+    params.pop("converted")
+    params["mtp"]["dsa"] = dict(topk=2048, n_heads=4, head_dim=128, fp8_kv_cache=fp8)
+    (tmp_path / "params.json").write_text(json.dumps(params))
+    target = ModelConfig(
+        str(tmp_path),
+        config_format="mistral",
+        skip_tokenizer_init=True,
+        max_model_len=4096,
+    )
+    spec = SpeculativeConfig(
+        method="mtp",
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+        num_speculative_tokens=1,
+        kv_cache_dtype=override,
+    )
+    cfg = VllmConfig(
+        model_config=target,
+        cache_config=CacheConfig(cache_dtype="fp8_ds_mla"),
+        speculative_config=spec,
+    )
+    draft = spec.apply_draft_overrides(cfg)
+    assert draft.cache_config.cache_dtype == (
+        expected if current_platform.is_rocm() else "fp8_ds_mla"
+    )
+    assert cfg.cache_config.cache_dtype == "fp8_ds_mla"
 
 
 ML5_SIZES = {

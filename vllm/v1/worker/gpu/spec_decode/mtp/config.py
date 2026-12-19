@@ -116,14 +116,19 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
     def apply_options(cls, spec: "SpeculativeConfig") -> None:
         draft = spec.draft_model_config
         if (
-            spec.draft_lm_head_quantization is not None
-            and draft is not None
+            draft is not None
             and draft.hf_config.model_type == "mistral_large5_mtp"
             and current_platform.is_rocm()
         ):
-            # ML5 inherits the target's FP32 logits setting. Only the quantized
-            # copy needs the activation dtype for the head validation below.
-            draft.hf_config.head_dtype = "model"
+            if spec.draft_lm_head_quantization is not None:
+                # Only the quantized copy needs the activation dtype.
+                draft.hf_config.head_dtype = "model"
+            # The draft DSA layer can use BF16 even when the target uses FP8.
+            if (
+                getattr(draft.hf_config, "dsa_fp8_kv_cache", None) is False
+                and spec.kv_cache_dtype is None
+            ):
+                spec.kv_cache_dtype = "bfloat16"
         super().apply_options(spec)
         if spec.index_share_for_mtp_iteration is None:
             return

@@ -153,3 +153,115 @@ def test_rdna_batched_projections(n, k, panels):
             assert use_rdna_bf16_logits(a, padded)
             logits = rdna_gemv(a, padded)
             torch.testing.assert_close(logits, expected, atol=0, rtol=0)
+
+
+def test_bf16x12_round_trip():
+    """All BF16 bit patterns, with escapes crossing chunk boundaries."""
+    from vllm.model_executor.layers.lossless_pack.format import decode, encode
+
+    bits = torch.arange(65536).short().reshape(64, 1024)
+    w = F.pad(bits, (0, 64))[:, :1024].view(torch.bfloat16)
+    for dense in (False, True):
+        pw = encode(w, chunk_rows=1, dense_escapes=dense)
+        assert pw.n_raw == 4
+        assert torch.equal(decode(pw).view(torch.int16), bits)
+
+
+@pytest.mark.parametrize(
+    "k,head", [(768, False), (1536, False), (3072, False), (3072, True)]
+)
+def test_rdna_bf16x12_same_bits(k, head):
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.lossless_pack import pack_model, try_gemm
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.platforms.rocm import on_gfx1151, on_gfx1201
+
+    if not (on_gfx1151() or on_gfx1201()):
+        pytest.skip("requires gfx1151 or gfx1201")
+    pytest.importorskip("flydsl")
+    torch.manual_seed(42)
+    layer = torch.nn.Module()
+    layer.quant_method = UnquantizedLinearMethod()
+    layer.weight = torch.nn.Parameter(
+        torch.randn(512, k, device="cuda").bfloat16(), requires_grad=False
+    )
+    layer.quant_method.process_weights_after_loading(layer)
+    reference = rdna_gemv if head else rocm_unquantized_gemm_impl
+    x = torch.randn(4, k, device="cuda", dtype=torch.bfloat16)
+    graph = torch.cuda.CUDAGraph()
+    for reload in (False, True):
+        if reload:
+            # Force every block to escape, including the last padded row.
+            layer.weight[:, ::64] = 0
+        dense = layer.weight.new_empty_strided(
+            layer.weight.size(), layer.weight.stride()
+        )
+        dense.copy_(layer.weight)
+        pack_model(layer)
+        for m in (1, 2, 3, 4):
+            actual = try_gemm(x[:m], layer.weight, head=head)
+            expected = reference(x[:m], dense)
+            assert actual is not None
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+        if not reload:
+            with torch.cuda.graph(graph):
+                captured = try_gemm(x, layer.weight, head=head)
+        graph.replay()
+        assert torch.equal(captured.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "n,k,head,rows",
+    [
+        (18432, 3072, False, range(2, 49)),
+        (3072, 1536, False, range(6, 33)),
+        (768, 3072, False, (6, 16, 24, 32, 48)),
+        (3072, 768, False, (*range(6, 17), 24, 32, 48)),
+        (262144, 3072, True, range(5, 49)),
+    ],
+)
+def test_rdna_bf16x12_wmma_same_bits(n, k, head, rows):
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151 WMMA")
+    pytest.importorskip("flydsl")
+    from vllm.model_executor.layers.lossless_pack.flydsl_wmma import flydsl_wmma
+    from vllm.model_executor.layers.lossless_pack.format import encode
+    from vllm.model_executor.layers.lossless_pack.wmma import wmma
+    from vllm.model_executor.layers.utils import maybe_pad_weight_avoid_cache_aliasing
+
+    torch.manual_seed(345)
+    w = maybe_pad_weight_avoid_cache_aliasing(
+        torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    )
+    # Force escapes in the staggered prologue and epilogue as well as full tiles.
+    w[::3, ::64] = 0
+    pw = encode(w, dense_escapes=True)
+    x = torch.randn(max(rows), k, device="cuda", dtype=torch.bfloat16)
+    for m in rows:
+        actual = flydsl_wmma(x[:m], pw, head=head)
+        expected = wmma(x[:m], pw, head=head)
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)), m
+
+
+def test_rdna_bf16x12_wmma_dispatch():
+    pytest.importorskip("flydsl")
+    from vllm.model_executor.layers.lossless_pack import _batch_kernels
+    from vllm.model_executor.layers.lossless_pack.flydsl_wmma import flydsl_wmma
+
+    def kernels(n, k, stride, head=False):
+        w = torch.empty_strided(
+            (n, k), (stride, 1), device="meta", dtype=torch.bfloat16
+        )
+        return _batch_kernels(w, head)
+
+    def expected(start, stop):
+        return dict.fromkeys(range(start, stop), flydsl_wmma)
+
+    assert kernels(262144, 3072, 3136, head=True) == expected(5, 49)
+    assert not kernels(262144, 3072, 3072, head=True)
+    assert kernels(18432, 3072, 3136) == expected(2, 49)
+    assert kernels(3072, 1536, 1536) == expected(6, 33)
+    assert not kernels(768, 3072, 3136)
+    assert kernels(3072, 768, 768) == expected(6, 17)

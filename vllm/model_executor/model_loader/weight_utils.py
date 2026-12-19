@@ -1599,6 +1599,10 @@ def finalize_model_weights(
             device = target_device if is_deferred_attention_layer(module) else None
             with device_loading_context(module, device):
                 hook()
+    if envs.VLLM_ROCM_LOSSLESS_PACK:
+        from vllm.model_executor.layers.lossless_pack import pack_model
+
+        pack_model(model)
 
 
 def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:

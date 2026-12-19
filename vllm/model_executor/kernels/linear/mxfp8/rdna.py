@@ -191,6 +191,17 @@ def use_rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> bool:
     )
 
 
+def rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+    if not use_rdna_bf16_logits(x, weight):
+        return None
+    if envs.VLLM_ROCM_LOSSLESS_PACK:
+        from vllm.model_executor.layers.lossless_pack import try_gemm
+
+        if (out := try_gemm(x, weight, head=True)) is not None:
+            return out
+    return rdna_gemv(x, weight)
+
+
 def rdna_gemv(
     x: torch.Tensor,
     weight: torch.Tensor,
