@@ -151,6 +151,37 @@ def test_sparse_mqa_packed_rows(heads: int, splits: int, fp8: bool):
     assert torch.isneginf(maxima[2]).all()
 
     if fp8 and splits == 1:
+        from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
+            rdna_sparse_mqa_fp8_fwd,
+        )
+
+        # Compare the production prefill path to the same FP32 oracle.
+        big, big_max, big_lse = rdna_sparse_mqa_fp8_fwd(
+            q.repeat(6, 1, 1),
+            rows.unsqueeze(1),
+            indices.repeat(6, 1).unsqueeze(1),
+            256**-0.5,
+            topk_length=counts.repeat(6),
+            num_splits=1,
+        )
+        for token in range(2):
+            logical = topk[token][topk[token] >= 0]
+            physical = table[req[token], logical // page] * page + logical % page
+            keys, values = ref[physical].split(256, dim=-1)
+            logits = q[token].float() @ keys.T * 256**-0.5
+            for i in range(token, 18, 3):
+                torch.testing.assert_close(
+                    big[i].float(), logits.softmax(-1) @ values, atol=0.008, rtol=0.012
+                )
+                torch.testing.assert_close(
+                    big_lse[i], logits.logsumexp(-1), atol=0.002, rtol=0
+                )
+                torch.testing.assert_close(
+                    big_max[i], logits.amax(-1), atol=0.002, rtol=0
+                )
+        assert not big[2::3].count_nonzero().item()
+        assert torch.isposinf(big_lse[2::3]).all()
+        assert torch.isneginf(big_max[2::3]).all()
         # Cross the prefill dispatch boundary with the same packed rows.
         prefill = fn(
             q.repeat(6, 1, 1),
@@ -613,3 +644,51 @@ def test_octave_sparse_mqa_wide_byte_offset(dtype):
     ref = _octave_reference(q, cache, table, req, topk, fmt)
     assert (out.float() - ref).norm() < 0.01 * ref.norm()
     assert not cache[0].count_nonzero().item()
+
+
+@pytest.mark.parametrize(("tokens", "heads"), [(15, 16), (16, 16), (63, 8), (65, 8)])
+def test_rdna_fp8_prefill_dispatch(monkeypatch, tokens, heads):
+    from vllm.models.mistral.mistral_large5.amd import sparse_mqa as ops
+
+    if not ops.GFX1151:
+        pytest.skip("requires gfx1151")
+    pytest.importorskip("flydsl")
+    torch.manual_seed(112)
+    q = torch.randn(tokens, heads + 1, 256, device="cuda", dtype=torch.bfloat16)[
+        :, :heads
+    ]
+    kv = torch.empty(2, 64, FP8_ROW_BYTES, device="cuda", dtype=torch.uint8)
+    k = torch.randn(128, 256, device="cuda", dtype=q.dtype)
+    write_fp8_rows(
+        k, torch.randn_like(k), kv, torch.arange(128, device="cuda"), scale_floor=0.0
+    )
+    kv = kv.view(128, 1, FP8_ROW_BYTES)
+    ids = torch.randint(-1, 128, (tokens, 1, 128), device="cuda", dtype=torch.int32)
+    counts = torch.arange(tokens, device="cuda", dtype=torch.int32)
+    out = torch.empty_like(q)
+    fn = ops._flydsl_prefill()
+    assert fn is not None
+    used = []
+
+    def record(*args):
+        result = fn(*args)
+        used.append(result is not None)
+        return result
+
+    monkeypatch.setattr(ops, "_flydsl_prefill", lambda: record)
+
+    def run(splits):
+        return ops.rdna_sparse_mqa_fp8_fwd(
+            q, kv, ids, 0.0625, topk_length=counts, out=out, num_splits=splits
+        )
+
+    run(2)
+    assert not any(used)
+    actual = run(None)
+    assert actual[0] is out
+    assert any(used) == (tokens >= 16)
+    monkeypatch.setattr(ops, "_flydsl_prefill", lambda: None)
+    ref = ops.triton_sparse_mqa_fp8_fwd(q, kv, ids, 0.0625, topk_length=counts)
+    torch.testing.assert_close(actual[0], ref[0], atol=0.032, rtol=0)
+    for x, y in zip(actual[1:], ref[1:]):
+        torch.testing.assert_close(x, y, atol=1e-5, rtol=1e-5)
