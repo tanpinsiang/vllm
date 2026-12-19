@@ -154,11 +154,64 @@ def gdp_step(qkv, gates, a_log, dt_bias, state, slots, output, starts, accepted=
     )
 
 
+# torch.sigmoid(x) on this ROCm build is 1 / (1 + expf(-x)) with LLVM's
+# accurate AMDGPU expf lowering (FMA split of x * log2(e), v_exp_f32, ldexp).
+# `_torch_sigmoid_f32` repeats that sequence op for op (no FP contraction:
+# launch with enable_fp_fusion=False) and patches the 14 fp32 inputs, all
+# below -7.8, where the build's expf rounds differently. Verified bit-exact
+# against torch.sigmoid over all 2**32 fp32 inputs on gfx950.
 @triton.jit
-def _route(Scores, Bias, Padding, Weights, Ids, scale):
+def _torch_expf(x):
+    LOG2E: tl.constexpr = 1.4426950216293335  # 0x1.715476p+0
+    LOG2E_LO: tl.constexpr = 1.925963033500011e-08  # 0x1.4ae0bep-26
+    ph = x * LOG2E
+    pl = tl.fma(x, LOG2E_LO, tl.fma(x, LOG2E, -ph))
+    e = tldevice.rint(ph)
+    p = tl.math.exp2(pl + (ph - e))
+    r = tldevice.ldexp(p, e.to(tl.int32))
+    r = tl.where(x < -103.2789306640625, 0.0, r)  # -0x1.9d1da0p+6
+    return tl.where(x > 88.72283935546875, float("inf"), r)  # 0x1.62e430p+6
+
+
+@triton.jit
+def _torch_sigmoid_f32(x):
+    r = tl.math.div_rn(1.0, 1.0 + _torch_expf(-x))
+    xb = x.to(tl.int32, bitcast=True)
+    rb = r.to(tl.int32, bitcast=True)
+    rb = tl.where(xb == -1057322722, 969968597, rb)
+    rb = tl.where(xb == -1049295672, 879756979, rb)
+    rb = tl.where(xb == -1046547310, 824272420, rb)
+    rb = tl.where(xb == -1041471980, 707084903, rb)
+    rb = tl.where(xb == -1041047142, 697498845, rb)
+    rb = tl.where(xb == -1037836694, 569267380, rb)
+    rb = tl.where(xb == -1036477472, 506123396, rb)
+    rb = tl.where(xb == -1034269725, 404353052, rb)
+    rb = tl.where(xb == -1033609889, 373735630, rb)
+    rb = tl.where(xb == -1032407015, 318854091, rb)
+    rb = tl.where(xb == -1030610709, 180403523, rb)
+    rb = tl.where(xb == -1030096057, 133376546, rb)
+    rb = tl.where(xb == -1029826866, 108625213, rb)
+    rb = tl.where(xb == -1028701240, 6240337, rb)
+    return rb.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _route(
+    Scores,
+    Bias,
+    Padding,
+    Weights,
+    Ids,
+    scale,
+    SIGMOID: tl.constexpr,
+    NORMALIZE: tl.constexpr,
+):
     t = tl.program_id(0)
     experts = tl.arange(0, 512)
-    keys = tl.load(Scores + t * 512 + experts) + tl.load(Bias + experts)
+    raw = tl.load(Scores + t * 512 + experts)
+    if SIGMOID:
+        raw = _torch_sigmoid_f32(raw)
+    keys = raw + tl.load(Bias + experts)
     ranks = tl.arange(0, 16)
     ids = tl.full((16,), 0, tl.int32)
     for i in tl.static_range(10):
@@ -166,7 +219,11 @@ def _route(Scores, Bias, Padding, Weights, Ids, scale):
         ids = tl.where(ranks == i, best, ids)
         keys = tl.where(experts == best, -float("inf"), keys)
     scores = tl.load(Scores + t * 512 + ids, ranks < 10, 0.0)
-    weights = scores / tl.sum(scores, 0) * scale
+    if SIGMOID:
+        scores = tl.where(ranks < 10, _torch_sigmoid_f32(scores), 0.0)
+    weights = scores
+    if NORMALIZE:
+        weights = scores / tl.sum(scores, 0) * scale
     if Padding is not None:
         padded = tl.load(Padding + t)
         weights = tl.where(padded, 0.0, weights)
@@ -175,9 +232,20 @@ def _route(Scores, Bias, Padding, Weights, Ids, scale):
     tl.store(Ids + t * 10 + ranks, ids, ranks < 10)
 
 
-def route(scores, bias, padding, scale):
+def route(scores, bias, padding, scale, *, sigmoid=False, normalize=True):
     m = scores.shape[0]
     weights = scores.new_empty(m, 10)
     ids = scores.new_empty((m, 10), dtype=torch.int32)
-    _route[(m,)](scores, bias, padding, weights, ids, scale, num_warps=1)
+    _route[(m,)](
+        scores,
+        bias,
+        padding,
+        weights,
+        ids,
+        scale,
+        sigmoid,
+        normalize,
+        num_warps=1,
+        **({"enable_fp_fusion": False} if sigmoid else {}),
+    )
     return weights, ids

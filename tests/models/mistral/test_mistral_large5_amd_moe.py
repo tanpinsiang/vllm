@@ -585,3 +585,37 @@ def test_nano_router():
     expected = selected / selected.sum(-1, keepdim=True) * 2.5
     torch.testing.assert_close(ids, ref.int().masked_fill(pad[:, None], -1))
     torch.testing.assert_close(weights, expected.masked_fill(pad[:, None], 0))
+
+
+@pytest.mark.skipif(not rdna_decode.GFX950, reason="requires gfx950")
+def test_gfx950_router_sigmoid_rounding():
+    # Inputs where the ROCm expf lowering differs by one rounding step.
+    bits = torch.tensor(
+        [
+            -1057322722,
+            -1049295672,
+            -1046547310,
+            -1041471980,
+            -1041047142,
+            -1037836694,
+            -1036477472,
+            -1034269725,
+            -1033609889,
+            -1032407015,
+            -1030610709,
+            -1030096057,
+            -1029826866,
+            -1028701240,
+        ],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    logits = torch.full((len(bits), 512), -100.0, device="cuda")
+    logits[:, 10:12] = bits.view(torch.float32)[:, None]
+    weights, ids = rdna_decode.route(
+        logits, logits.new_zeros(512), None, 1.0, sigmoid=True, normalize=False
+    )
+    scores = logits.sigmoid()
+    ref = scores.argsort(descending=True, stable=True)[:, :10]
+    assert torch.equal(ids, ref.int())
+    assert torch.equal(weights, scores.gather(1, ref))

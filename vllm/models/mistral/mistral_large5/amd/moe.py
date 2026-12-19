@@ -69,24 +69,59 @@ def sigmoid_bias_routing(
         raise ValueError(f"Unknown ML5 router bias space: {bias_space}")
 
     logits = gating_output.float()
-    scores = logits.sigmoid()
     if is_padding is None:
         is_padding = get_moe_padding_mask(gating_output.shape[0])
     if (
         rdna_decode.USE_FUSED_DECODE
-        and scores.is_cuda
+        and logits.is_cuda
         and bias_space == "score"
         and topk == 10
-        and scores.shape[1] == 512
-        and 0 < scores.shape[0] <= rdna_decode.MAX_DECODE_TOKENS
+        and logits.shape[1] == 512
+        and 0 < logits.shape[0] <= rdna_decode.MAX_DECODE_TOKENS
         and router_biases is not None
         and router_biases.shape == (512,)
         and router_biases.is_contiguous()
         and (is_padding is None or is_padding.is_contiguous())
     ):
+        if rdna_decode.GFX950 and logits.dtype == router_biases.dtype == torch.float32:
+            # Sigmoid inside the routing kernel, bit-exact with torch.sigmoid.
+            return rdna_decode.route(
+                logits.contiguous(),
+                router_biases,
+                is_padding,
+                routed_scale,
+                sigmoid=True,
+            )
         return rdna_decode.route(
-            scores.contiguous(), router_biases, is_padding, routed_scale
+            logits.sigmoid().contiguous(), router_biases, is_padding, routed_scale
         )
+    if (
+        rdna_decode.GFX950
+        and logits.is_cuda
+        and bias_space == "score"
+        and topk == 10
+        and logits.dim() == 2
+        and logits.shape[1] == 512
+        and router_biases is not None
+        and router_biases.shape == (512,)
+        and logits.dtype == router_biases.dtype == torch.float32
+    ):
+        # One kernel for sigmoid + bias + stable top-10 + gather (bit-exact);
+        # the weight normalization below stays on the torch ops.
+        weights, ids = rdna_decode.route(
+            logits.contiguous(),
+            router_biases.contiguous(),
+            None,
+            routed_scale,
+            sigmoid=True,
+            normalize=False,
+        )
+        weights = weights / weights.sum(dim=-1, keepdim=True) * routed_scale
+        if is_padding is not None:
+            weights = weights.masked_fill(is_padding[:, None], 0.0)
+            ids = ids.masked_fill(is_padding[:, None], -1)
+        return weights.contiguous(), ids.contiguous()
+    scores = logits.sigmoid()
     if router_biases is None:
         keys = scores
     elif bias_space == "logit":
@@ -178,14 +213,13 @@ def _fork(shortcut: torch.Tensor, latent: int, name: LayerNameType) -> torch.Ten
     if not _use_side_stream(shortcut.shape[0]):
         return moe.local_route(shortcut, shortcut)
 
-    # Inductor may reuse the input as soon as this opaque op returns.
-    x = shortcut.clone()
+    # The join keeps this input live until the side stream finishes.
     moe.start.record()
     with torch.cuda.stream(moe.side):
         moe.start.wait()
-        result = moe.local_route(x, x)
+        result = moe.local_route(shortcut, shortcut)
         moe.done.record()
-    x.record_stream(moe.side)
+    shortcut.record_stream(moe.side)
     return result
 
 
@@ -195,22 +229,26 @@ def _fork_fake(
     return shortcut.new_empty((shortcut.shape[0], latent))
 
 
-def _join(
-    local: torch.Tensor, shared: torch.Tensor, name: LayerNameType
-) -> torch.Tensor:
+def _join_inplace(
+    local: torch.Tensor,
+    shared: torch.Tensor,
+    shortcut: torch.Tensor,
+    name: LayerNameType,
+) -> None:
+    # Declare local mutated to order its consumers after the side-stream wait.
     ctx = get_forward_context()
     moe = ctx.no_compile_layers[_resolve_layer_name(name)]
     if _use_side_stream(local.shape[0]):
         moe.done.wait()
         local.record_stream(torch.cuda.current_stream())
-    return local.clone()
 
 
 direct_register_custom_op(op_name="ml5_fork", op_func=_fork, fake_impl=_fork_fake)
 direct_register_custom_op(
-    op_name="ml5_join",
-    op_func=_join,
-    fake_impl=lambda local, shared, name: torch.empty_like(local),
+    op_name="ml5_join_inplace",
+    op_func=_join_inplace,
+    mutates_args=["local"],
+    fake_impl=lambda local, shared, shortcut, name: None,
 )
 
 
@@ -359,9 +397,10 @@ class MistralLatentMoE(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if local is not None:
             shared = self.shared_experts(ffn_input)
-            routed = torch.ops.vllm.ml5_join(
-                local, shared, _encode_layer_name(self.name)
+            torch.ops.vllm.ml5_join_inplace(
+                local, shared, router_input, _encode_layer_name(self.name)
             )
+            routed = local
         else:
             routed = self.local_route(router_input, down_proj_input)
         if self.overlap:
