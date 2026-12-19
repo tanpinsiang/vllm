@@ -232,3 +232,47 @@ def test_fused_decode_step(spec):
     )
     assert out[-1].count_nonzero() == 0
     torch.testing.assert_close(state[:2], ref_state[:2], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not gdp.rdna_decode.GFX1151, reason="requires gfx1151")
+@torch.inference_mode()
+def test_prefill_pack_gfx1151(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("flydsl")
+    from vllm.third_party.flash_linear_attention.ops.l2norm import (
+        USE_DEFAULT_FLA_NORM,
+        l2norm_fwd,
+    )
+
+    if USE_DEFAULT_FLA_NORM:
+        pytest.skip("requires FLA l2norm_fwd_kernel2")
+    torch.manual_seed(42)
+    pack = gdp._flydsl_pack_qkv()
+    assert pack is not None
+    inputs = _inputs(513, 3, 24, 24)
+    q, k, v = inputs[:3]
+    q[3].zero_()
+    k[4].fill_(1e-5)
+    assert pack(q[..., :64], k, v) is None
+    packed = pack(q, k, v)
+    assert packed is not None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay = pack(q, k, v)
+    assert replay is not None
+    for candidate in (packed, replay):
+        if candidate is replay:
+            q.normal_()
+            k.normal_()
+            v.normal_()
+            graph.replay()
+        eq, ek, ev, _, _ = gdp._expand_householder_updates(*inputs)
+        for x, y in zip(candidate, (l2norm_fwd(eq), l2norm_fwd(ek), ev)):
+            assert torch.equal(x.view(torch.int16), y.view(torch.int16))
+
+    state = torch.randn(3, 24, 64, 128, device="cuda") * 0.05
+    offsets = torch.tensor([0, 5, 5, 513], device="cuda", dtype=torch.int32)
+    result = gdp.gated_delta_net_prefill(*inputs, state, offsets)
+    monkeypatch.setattr(gdp, "_flydsl_pack_qkv", lambda: None)
+    ref = gdp.gated_delta_net_prefill(*inputs, state, offsets)
+    for x, y in zip(result, ref):
+        assert torch.equal(x.view(torch.int16), y.view(torch.int16))

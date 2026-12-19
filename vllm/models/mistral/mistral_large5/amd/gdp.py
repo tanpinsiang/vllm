@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mistral Large 5 Gated DeltaProduct on ROCm."""
 
+import functools
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -62,6 +64,18 @@ def compute_log_decay(
     return g if lower_bound is None else g.clamp_min(lower_bound)
 
 
+def _expand_gates(
+    g: torch.Tensor, beta: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    tokens, heads, updates = beta.shape
+    expanded = g.new_zeros(tokens, updates, heads)
+    expanded[:, 0] = g
+    return (
+        expanded.view(1, tokens * updates, heads),
+        beta.transpose(1, 2).reshape(1, tokens * updates, heads),
+    )
+
+
 def _expand_householder_updates(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -81,14 +95,11 @@ def _expand_householder_updates(
         )
     expanded_q = q.new_zeros(q.size(0), updates, *q.shape[1:])
     expanded_q[:, -1] = q
-    expanded_g = g.new_zeros(g.size(0), updates, g.size(1))
-    expanded_g[:, 0] = g
     return (
         expanded_q.flatten(0, 1).unsqueeze(0),
         k.transpose(1, 2).flatten(0, 1).unsqueeze(0),
         v.transpose(1, 2).flatten(0, 1).unsqueeze(0),
-        expanded_g.flatten(0, 1).unsqueeze(0),
-        beta.transpose(1, 2).flatten(0, 1).unsqueeze(0),
+        *_expand_gates(g, beta),
     )
 
 
@@ -109,6 +120,15 @@ def _prefill_chunks(
     return cu_seqlens * updates, async_tensor_h2d(chunks, device=cu_seqlens.device)
 
 
+@functools.cache
+def _flydsl_pack_qkv():
+    try:
+        from vllm.models.mistral.mistral_large5.amd.rdna_gdp_prefill import pack_qkv
+    except ImportError:
+        return None
+    return pack_qkv
+
+
 def gated_delta_net_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -126,7 +146,17 @@ def gated_delta_net_prefill(
     tokens, heads, updates, value_dim = v.shape
     if not tokens:
         return q.new_empty(0, heads, value_dim), initial_state.float()
-    q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
+    packed = None
+    # Below 512 tokens launch overhead offsets the saving from fused packing.
+    if rdna_decode.GFX1151 and tokens >= 512 and updates == 3:
+        pack = _flydsl_pack_qkv()
+        if pack is not None:
+            packed = pack(q, k, v)
+    if packed is None:
+        q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
+    else:
+        q, k, v = packed
+        g, beta = _expand_gates(g, beta)
     step_starts, chunk_indices = _prefill_chunks(cu_seqlens, updates)
     output, final_state = chunk_gated_delta_rule(
         q=q,
@@ -138,7 +168,7 @@ def gated_delta_net_prefill(
         output_final_state=True,
         cu_seqlens=step_starts,
         chunk_indices=chunk_indices,
-        use_qk_l2norm_in_kernel=True,
+        use_qk_l2norm_in_kernel=packed is None,
     )
     assert final_state is not None
     return output[0, updates - 1 :: updates], final_state
