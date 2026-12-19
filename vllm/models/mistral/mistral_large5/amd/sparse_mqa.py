@@ -333,13 +333,18 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         tokens = attn_metadata.num_actual_tokens
         query, output = query[:tokens], output[:tokens]
         topk = cast(_SparseMQAAttentionLayer, layer).topk_indices_buffer[:tokens]
+        token_to_req = attn_metadata.token_to_req[:tokens]
+        if query.shape[0] < tokens and hasattr(layer, "mtp_prefill_rows"):
+            selected = layer.mtp_prefill_rows[: query.shape[0]]
+            topk = topk.index_select(0, selected)
+            token_to_req = token_to_req.index_select(0, selected)
         if self.octave_fmt is not None:
             assert self.octave_signs is not None
             return octave_sparse_mqa(
                 query,
                 kv_cache,
                 attn_metadata.block_table,
-                attn_metadata.token_to_req[:tokens],
+                token_to_req,
                 topk,
                 attn_metadata.num_decode_tokens,
                 self.octave_signs,
@@ -350,7 +355,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         page_size = kv_cache.shape[2]
         rows, block_stride = flat_kv_row_view(kv_cache[:, 0], page_size)
         args = (
-            attn_metadata.token_to_req[:tokens],
+            token_to_req,
             attn_metadata.block_table,
             topk,
         )
@@ -454,6 +459,7 @@ class MistralSparseMQAAttention(nn.Module):
             quant_config=vllm_config.quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        self.skip_topk = False
         self.indexer = (
             MistralLarge5Indexer(
                 vllm_config=vllm_config,
@@ -484,10 +490,32 @@ class MistralSparseMQAAttention(nn.Module):
         self,
         hidden_states: torch.Tensor | QuantizedActivation,
         normed_hidden_states: torch.Tensor | None = None,
+        query_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
-        if self.indexer is not None:
+        if (
+            query_rows is not None
+            and hasattr(self.qkv_proj, "weight_scale")
+            and self.qkv_proj.weight_scale.dtype == torch.uint8
+            and self.qkv_proj.weight.dtype == torch.float8_e4m3fn
+        ):
+            assert isinstance(hidden_states, torch.Tensor)
+            w, s = self.qkv_proj.weight, self.qkv_proj.weight_scale
+            q = torch.ops.vllm.rdna_mxfp8_linear(
+                hidden_states.index_select(0, query_rows),
+                w[: self.q_size],
+                s[: self.q_size],
+                None,
+            )
+            kv = torch.ops.vllm.rdna_mxfp8_linear(
+                hidden_states, w[self.q_size :], s[self.q_size :], None
+            )
+            k, v = kv.split([self.kv_size, self.v_size], dim=-1)
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
+            if query_rows is not None:
+                q = q.index_select(0, query_rows)
+        if self.indexer is not None and not self.skip_topk:
             indexer_input = (
                 hidden_states if normed_hidden_states is None else normed_hidden_states
             )

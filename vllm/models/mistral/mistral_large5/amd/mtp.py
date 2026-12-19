@@ -14,6 +14,7 @@ from transformers import PreTrainedConfig
 from vllm import ir
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -43,7 +44,7 @@ from vllm.models.mistral.mistral_large5.amd.model import (
     prepare_ml5_weights,
 )
 from vllm.models.mistral.mistral_large5.amd.moe import MistralLatentMoE
-from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1201
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, GFX1201
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
 )
@@ -171,6 +172,7 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             residual = hidden_states
@@ -178,8 +180,10 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         else:
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
+        attn_out = self.self_attn(normed_attn, query_rows=rows)
+        if rows is not None:
+            residual = residual.index_select(0, rows)
         shortcut_in = residual if self.has_shortcut else None
-        attn_out = self.self_attn(normed_attn)
         if shortcut_in is None:
             normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
         else:
@@ -279,6 +283,43 @@ class MistralLarge5MTPModel(nn.Module):
             }
         )
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
+        self.prefill_rows: torch.Tensor | None = None
+        self.select_rows = (
+            GFX1151
+            and config.num_hidden_layers == 1
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and not vllm_config.lora_config
+        )
+
+    def set_prefill_rows(self, rows: torch.Tensor) -> None:
+        if self.select_rows:
+            self.prefill_rows = rows
+            attn = self.layers[str(self.layer_offset)].self_attn.attn
+            attn.register_buffer("mtp_prefill_rows", rows, persistent=False)
+
+    def set_skip_topk(self, skip: bool) -> None:
+        if len(self.layers) == 1:
+            self.layers[str(self.layer_offset)].self_attn.skip_topk = skip
+
+    def compact_topk_indices(self, rows: torch.Tensor) -> None:
+        if len(self.layers) == 1:
+            topk = self.topk_indices_buffer
+            topk[: rows.numel()].copy_(topk.index_select(0, rows))
+
+    def _query_rows(self, tokens: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if self.prefill_rows is not None:
+            metadata = get_forward_context().attn_metadata
+            attn = self.layers[str(self.layer_offset)].self_attn.attn
+            if isinstance(metadata, dict) and attn.layer_name in metadata:
+                md = metadata[attn.layer_name]
+                n = md.query_start_loc.numel() - 1
+                if (
+                    0 < n < tokens == md.num_actual_tokens
+                    and n <= self.prefill_rows.numel()
+                ):
+                    return self.prefill_rows[:n], md.token_to_req
+        return None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -294,14 +335,19 @@ class MistralLarge5MTPModel(nn.Module):
             hidden_states = self.norm_h(hidden_states)
 
         x = self.eagle_linear(inputs_embeds, hidden_states)
+        selection = self._query_rows(x.shape[0])
+        rows = selection[0] if selection is not None else None
         residual: torch.Tensor | None = None
         for i in range(self.config.num_hidden_layers):
             layer = self.layers[str(self.layer_offset + i)]
-            x, residual = layer(x, residual)
+            x, residual = layer(x, residual, rows)
         if residual is not None:
             x, _ = self.norm(x, residual)
         else:
             x = self.norm(x)
+        if selection is not None:
+            # Only the last row is sampled. Padding can duplicate row zero.
+            return x.index_select(0, selection[1].clamp(0, x.shape[0] - 1))
         return x
 
 
@@ -377,8 +423,14 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             draft_hf_config.vocab_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
         )
+        extra = vllm_config.additional_config
+        self.draft_head_prefix_size = (
+            extra.get("draft_head_prefix_size") if isinstance(extra, dict) else None
+        )
         if speculative_config.draft_lm_head_quantization is not None:
             self.logits_processor.head_dtype = draft_model_config.head_dtype
+        elif self.draft_head_prefix_size is not None:
+            raise ValueError("A draft head prefix requires draft_lm_head_quantization.")
 
     def embed_input_ids(
         self,
@@ -413,7 +465,13 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         return self.model(hidden_states, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        return self.logits_processor(self.lm_head, hidden_states)
+        logits = self.logits_processor(self.lm_head, hidden_states)
+        if self.draft_head_prefix_size is not None and logits is not None:
+            # Keep the sampler's full vocabulary layout for rejection sampling.
+            logits = torch.nn.functional.pad(
+                logits, (0, self.config.vocab_size - logits.shape[-1]), value=-torch.inf
+            )
+        return logits
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
         return name.startswith("mtp_")

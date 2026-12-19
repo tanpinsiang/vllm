@@ -80,7 +80,10 @@ def test_mtp_head_dtype_is_separate_from_target(monkeypatch, quantization):
         index_share_for_mtp_iteration=None,
     )
     cfg = SimpleNamespace(
-        model_config=target, speculative_config=spec, quant_config=None
+        model_config=target,
+        speculative_config=spec,
+        quant_config=None,
+        additional_config={},
     )
     MTPSpeculatorConfig.adapt_draft_model_config(spec)
     MTPSpeculatorConfig.apply_options(spec)
@@ -235,3 +238,54 @@ def test_mtp_embeddings_are_resolved_before_rank_local_projection(tp_size, preco
     expected_events = [] if precomputed else ["embedding collective"]
     assert events == [*expected_events, "compiled projection"]
     torch.testing.assert_close(result, hidden[:, -(16 // tp_size) :])
+
+
+def test_mtp_prefill_row_selection(monkeypatch):
+    from vllm.models.mistral.mistral_large5.amd import mtp
+
+    model = mtp.MistralLarge5MTPModel.__new__(mtp.MistralLarge5MTPModel)
+    torch.nn.Module.__init__(model)
+    attn = torch.nn.Module()
+    attn.layer_name = "draft"
+    model.layer_offset = 40
+    model.select_rows = True
+    model.layers = {"40": SimpleNamespace(self_attn=SimpleNamespace(attn=attn))}
+    rows = torch.tensor([2, 4, 0])
+    model.set_prefill_rows(rows)
+    model.topk_indices_buffer = torch.arange(12).reshape(6, 2)
+    md = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 3, 6, 6]),
+        num_actual_tokens=6,
+        token_to_req=torch.tensor([0, 0, 0, 1, 1, 1]),
+    )
+    context = SimpleNamespace(attn_metadata={"draft": md})
+    monkeypatch.setattr(mtp, "get_forward_context", lambda: context)
+    assert model._query_rows(3) is None
+    selected, requests = model._query_rows(6)
+    torch.testing.assert_close(selected, rows)
+    torch.testing.assert_close(requests, md.token_to_req)
+    rows.copy_(torch.tensor([0, 5, 0]))
+    torch.testing.assert_close(attn.mtp_prefill_rows, rows)
+    torch.testing.assert_close(selected, rows)
+    model.compact_topk_indices(selected[:2])
+    torch.testing.assert_close(
+        model.topk_indices_buffer[:2], torch.tensor([[0, 1], [10, 11]])
+    )
+    model.set_skip_topk(True)
+    assert model.layers["40"].self_attn.skip_topk
+    model.set_skip_topk(False)
+    assert not model.layers["40"].self_attn.skip_topk
+
+
+def test_mtp_prefix_masks_truncated_logits():
+    draft = MistralLarge5MTP.__new__(MistralLarge5MTP)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(vocab_size=8)
+    draft.draft_head_prefix_size = 4
+    draft.lm_head = torch.nn.Identity()
+    draft.logits_processor = lambda head, x: head(x)
+    hidden_states = torch.tensor([[-1.0, -2.0, -3.0, -4.0]])
+    logits = draft.compute_logits(hidden_states)
+    torch.testing.assert_close(logits[:, :4], hidden_states)
+    assert logits.size(1) == 8
+    assert torch.isneginf(logits[:, 4:]).all()

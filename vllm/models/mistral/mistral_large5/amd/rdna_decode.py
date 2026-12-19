@@ -105,7 +105,9 @@ def _gdp_step(
 def gdp_step(qkv, gates, a_log, dt_bias, state, slots, output, starts, accepted=None):
     heads = a_log.numel()
     # Smaller V tiles expose more independent waves without splitting K.
-    if GFX1151 or (GFX950 and qkv.shape[0] <= 8):
+    if GFX1151 and accepted is not None:
+        bv = 4 if qkv.shape[0] <= 32 else 8
+    elif GFX1151 or (GFX950 and qkv.shape[0] <= 8):
         bv = 2
     else:
         bv = 4 if RDNA4 and accepted is not None else 8

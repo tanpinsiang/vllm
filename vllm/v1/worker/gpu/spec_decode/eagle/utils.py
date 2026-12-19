@@ -68,7 +68,11 @@ def share_target_lm_head(
         return None
     head = target_lm_head
     if quantization is not None:
-        head = quantized_lm_head_copy(target_lm_head, quantization)
+        head = quantized_lm_head_copy(
+            target_lm_head,
+            quantization,
+            prefix_size=getattr(draft_model, "draft_head_prefix_size", None),
+        )
     if draft_lm_head is not None:
         del draft_model.lm_head
     draft_model.lm_head = head

@@ -274,7 +274,9 @@ def lm_head_padding_size(tp_size: int) -> int:
     return lcm(DEFAULT_VOCAB_PADDING_SIZE, 16 * tp_size)
 
 
-def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> ParallelLMHead:
+def _quantize_copy(
+    lm_head: ParallelLMHead, quantization: QuantSpec, prefix_size: int | None
+) -> ParallelLMHead:
     if (
         not isinstance(
             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
@@ -289,12 +291,18 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
     # Online methods take their output dtype from the default dtype, which is
     # only the model dtype while the model itself is being built.
     dtype = lm_head.weight.dtype
+    if prefix_size is not None and (
+        lm_head.tp_size != 1
+        or not 0 < prefix_size <= lm_head.org_vocab_size
+        or prefix_size % lm_head.padding_size
+    ):
+        raise ValueError("A draft vocabulary prefix needs TP1 and aligned head rows.")
     with set_default_torch_dtype(dtype):
         head = ParallelLMHead(
-            lm_head.num_embeddings,
+            prefix_size or lm_head.num_embeddings,
             lm_head.embedding_dim,
             params_dtype=dtype,
-            org_num_embeddings=lm_head.org_vocab_size,
+            org_num_embeddings=prefix_size or lm_head.org_vocab_size,
             padding_size=lm_head.padding_size,
             prefix=lm_head.prefix,
             disable_tp=lm_head.disable_tp,
@@ -302,7 +310,7 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
         )
     # Never loaded: the weight reads the source storage, never a copy of it.
     head.weight = ModelWeightParameter(
-        data=lm_head.weight.data,
+        data=lm_head.weight.data[:prefix_size],
         input_dim=1,
         output_dim=0,
         weight_loader=_quantized_at_load,
@@ -318,13 +326,13 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
 
 # Each quantized copy maps to the head it is derived from. Weak keys, and no
 # module attribute, so the copy never owns the source as a submodule.
-_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, QuantSpec]] = (
+_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, QuantSpec, int | None]] = (
     WeakKeyDictionary()
 )
 
 
 def quantized_lm_head_copy(
-    lm_head: ParallelLMHead, quantization: QuantSpec
+    lm_head: ParallelLMHead, quantization: QuantSpec, *, prefix_size: int | None = None
 ) -> ParallelLMHead:
     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
 
@@ -332,11 +340,11 @@ def quantized_lm_head_copy(
     is derived state: `refresh_quantized_lm_heads` re-derives it after `lm_head`
     changes.
     """
-    head = _quantize_copy(lm_head, quantization)
+    head = _quantize_copy(lm_head, quantization, prefix_size)
     # Keep it out of layerwise reload, which would re-run
     # process_weights_after_loading on the already-quantized weight.
     get_layerwise_info(head).reset()
-    _SOURCES[head] = (lm_head, quantization)
+    _SOURCES[head] = (lm_head, quantization, prefix_size)
     logger.info(
         "Quantized a copy of the lm_head (%d x %d per rank) to %s with %s.",
         head.output_size_per_partition,

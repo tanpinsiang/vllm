@@ -12,7 +12,7 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import math as fmath
 
-from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1201
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, GFX1201
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 _SIGN_MASK = 0x80808080 - (1 << 32)
@@ -81,8 +81,24 @@ def _dot8(w, x4):
     return even + odd
 
 
+def _dot32(w, x, scale, acc):
+    sb = scale.to(fx.Int32) & 255
+    sf = (sb == 0).select(fx.Int32(0x400000), sb << 23).bitcast(fx.Float32)
+    tot = (_dot8(w[0], x[0]) + _dot8(w[1], x[1])) + (
+        _dot8(w[2], x[2]) + _dot8(w[3], x[3])
+    )
+    return fx.Float32(fmath.fma(tot.ir_value(), sf.ir_value(), acc.ir_value()))
+
+
+def _activate(val, clamp):
+    gate = val.to(fx.BFloat16).to(fx.Float32)
+    t = clamp * fx.math.tanh(gate / clamp)
+    relu = t.to(fx.BFloat16).to(fx.Float32).maximumf(fx.Float32(0.0))
+    return (relu * relu).to(fx.BFloat16)
+
+
 @functools.cache
-def _build(N: int, K: int, TOPK: int, DOWN: bool):
+def _build(N: int, K: int, TOPK: int, DOWN: bool, GROUPED: bool):
     GROUPS = K // 32
     max_lanes = 32 if (DOWN and K >= 1024) else 8
     LANES = next(
@@ -91,7 +107,7 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool):
         if lanes <= max_lanes and GROUPS % lanes == 0
     )
     SUB = 32 // LANES
-    NR = 2 if (not GFX1201 and DOWN and LANES == 32 and N % 8 == 0) else 1
+    NR = 2 if (not (GFX1201 or GROUPED) and DOWN and LANES == 32 and N % 8 == 0) else 1
     BN_WAVE = SUB * NR
     WAVES = 4 if (N >= 4 * BN_WAVE and N % (4 * BN_WAVE) == 0) else 1
     BN_WG = WAVES * BN_WAVE
@@ -123,8 +139,15 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool):
         lane = t_in_w % LANES
         sub = t_in_w // LANES
         n_base = bx * BN_WG + wave * BN_WAVE + sub
-        e = fx.rocdl.s_buffer_load(idx, slot)
+        if const_expr(GROUPED):
+            meta = fx.rocdl.s_buffer_load(idx, slot * 2)
+            e = meta >> 16
+            count = meta & 65535
+        else:
+            e = fx.rocdl.s_buffer_load(idx, slot)
         if e < 0:
+            if const_expr(GROUPED):
+                slot = fx.rocdl.s_buffer_load(idx, slot * 2 + 1)
             if lane == 0:
                 for r in range_constexpr(NR):
                     nn = n_base + r * SUB
@@ -141,6 +164,40 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool):
                         else:
                             z = fx.Float32(0.0).to(fx.BFloat16)
                             _store(y, slot * N + nn, z, fx.BFloat16)
+        elif const_expr(GROUPED):
+            if count > 0:
+                # Keep all packed weights in registers across the expert's routes.
+                words = []
+                scales = []
+                offsets = []
+                for st in range_constexpr(STEPS):
+                    # Match the two-column GEMV's K reduction order.
+                    step = ((st + n_base // 8 + n_base // 2 % 4) & 3) if DOWN else st
+                    g = lane + step * LANES
+                    offsets.append(g)
+                    base = (e * N + n_base) * GROUPS + g
+                    words.append(_raw_load_v4i32(q, base * 16, 0, _NT_LOAD_AUX))
+                    scales.append(_load_u8(sc, base))
+                fx.rocdl.sched_barrier(0)
+                for it in range(count):
+                    route = fx.rocdl.s_buffer_load(idx, (slot + it) * 2 + 1)
+                    row = route // (1 if DOWN else TOPK)
+                    val = fx.Float32(0.0)
+                    for st in range_constexpr(STEPS):
+                        off = (row * GROUPS + offsets[st]) * 64
+                        xs = [
+                            _raw_load_v4i32(x, off, j * 16) for j in range_constexpr(4)
+                        ]
+                        val = _dot32(words[st], xs, scales[st], val)
+                    for j in range_constexpr(LOG):
+                        val = val + val.shuffle_xor(1 << j, 32)
+                    if lane == 0:
+                        dst = route * N + n_base
+                        if const_expr(DOWN):
+                            wt = fx.rocdl.s_buffer_load(p, route).bitcast(fx.Float32)
+                            _store(y, dst, val * wt, fx.Float32)
+                        else:
+                            _store(y, dst, _activate(val, clamp), fx.BFloat16)
         else:
             row = slot // (1 if DOWN else TOPK)
             e_base = e * N
@@ -163,19 +220,7 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool):
                     s_r.append(_load_u8(sc, base))
                 fx.rocdl.sched_barrier(0)
                 for r in range_constexpr(NR):
-                    sb = s_r[r].to(fx.Int32) & 255
-                    sf = (
-                        (sb == 0)
-                        .select(fx.Int32(0x400000), sb << 23)
-                        .bitcast(fx.Float32)
-                    )
-                    ww = w_r[r]
-                    tot = (_dot8(ww[0], x_step[0]) + _dot8(ww[1], x_step[1])) + (
-                        _dot8(ww[2], x_step[2]) + _dot8(ww[3], x_step[3])
-                    )
-                    accs[r] = fx.Float32(
-                        fmath.fma(tot.ir_value(), sf.ir_value(), accs[r].ir_value())
-                    )
+                    accs[r] = _dot32(w_r[r], x_step, s_r[r], accs[r])
             if const_expr(DOWN):
                 wt = fx.rocdl.s_buffer_load(p, slot).bitcast(fx.Float32)
             for r in range_constexpr(NR):
@@ -192,12 +237,7 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool):
                         else:
                             _store(y, slot * N + nn, res, fx.Float32)
                     else:
-                        gate = val.to(fx.BFloat16).to(fx.Float32)
-                        t = clamp * fx.math.tanh(gate / clamp)
-                        relu = (
-                            t.to(fx.BFloat16).to(fx.Float32).maximumf(fx.Float32(0.0))
-                        )
-                        res = (relu * relu).to(fx.BFloat16)
+                        res = _activate(val, clamp)
                         if const_expr(TAIL_N):
                             if nn < N:
                                 _store(y, slot * N + nn, res, fx.BFloat16)
@@ -220,7 +260,7 @@ def _build(N: int, K: int, TOPK: int, DOWN: bool):
             grid=(GRID_X, routes), block=(32 * WAVES,), stream=stream
         )
 
-    return functools.partial(_run_compiled, run) if GFX1201 else run
+    return functools.partial(_run_compiled, run) if GFX1151 or GFX1201 else run
 
 
 def flydsl_decode_matmul(
@@ -232,6 +272,7 @@ def flydsl_decode_matmul(
     weights: torch.Tensor,
     clamp: float,
     down: bool,
+    groups: torch.Tensor | None = None,
 ) -> bool:
     k, n = a.shape[1], w.shape[1]
     routes = ids.numel()
@@ -250,13 +291,13 @@ def flydsl_decode_matmul(
         or out.numel() * out.element_size() >= 2**31
     ):
         return False
-    run = _build(n, k, ids.shape[1], down)
+    run = _build(n, k, ids.shape[1], down, groups is not None)
     run(
         a.contiguous().view(-1).view(torch.int32),
         w.view(-1).view(torch.int32),
         scales.view(-1),
         out.view(-1),
-        ids.contiguous().view(-1),
+        (ids if groups is None else groups).contiguous().view(-1),
         weights.contiguous().view(-1),
         float(clamp),
         routes,

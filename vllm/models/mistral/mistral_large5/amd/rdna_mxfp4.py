@@ -152,14 +152,41 @@ def _expert_gemv(
     tl.store(dst, result, n < N)
 
 
+@triton.jit
+def _group_routes(Ids, Groups, routes, BLOCK: tl.constexpr):
+    # Stable rank sort for short decode batches. Only the first route of
+    # each expert carries a nonzero count. Keep original slots for scatter.
+    slot = tl.program_id(0)
+    expert = tl.load(Ids + slot)
+    offsets = tl.arange(0, BLOCK)
+    ids = tl.load(Ids + offsets, offsets < routes, 512)
+    same = ids == expert
+    earlier = same & (offsets < slot)
+    rank = tl.sum(((ids < expert) | earlier).to(tl.int32), 0)
+    count = tl.sum(same.to(tl.int32), 0)
+    first = tl.min(tl.where(same, offsets, BLOCK), 0)
+    tl.store(Groups + 2 * rank, (expert << 16) | tl.where(slot == first, count, 0))
+    tl.store(Groups + 2 * rank + 1, slot)
+
+
 def _decode_matmul(
-    a, w, scales, out, ids, weights, clamp, down, *, use_flydsl: bool = True
+    a,
+    w,
+    scales,
+    out,
+    ids,
+    weights,
+    clamp,
+    down,
+    *,
+    groups=None,
+    use_flydsl: bool = True,
 ):
     if (
         use_flydsl
         and (not GFX1201 or ids.shape[0] <= 4)
         and (fn := _flydsl_decode()) is not None
-        and fn(a, w, scales, out, ids, weights, clamp, down)
+        and fn(a, w, scales, out, ids, weights, clamp, down, groups)
     ):
         return
     k, n = a.shape[1], w.shape[1]
@@ -304,7 +331,21 @@ def rdna_mxfp4_experts(
     routes = tokens * topk
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
-    decode = tokens <= 16
+    groups = None
+    if (
+        GFX1151
+        and 2 <= tokens <= 48
+        and topk == 10
+        and hidden == 768
+        and w1.shape[:2] == (512, 4096)
+        and topk_ids.dtype == torch.int32
+        and _flydsl_decode() is not None
+    ):
+        groups = topk_ids.new_empty((routes, 2))
+        _group_routes[(routes,)](
+            topk_ids, groups, routes, triton.next_power_of_2(routes), num_warps=1
+        )
+    decode = tokens <= 16 or groups is not None
     if not decode:
         bm, bn, bk = 16, 64, 64
         if GFX1151:
@@ -322,7 +363,17 @@ def rdna_mxfp4_experts(
         dtype = torch.float32 if down else x.dtype
         out = torch.empty((routes, n), device=x.device, dtype=dtype)
         if decode:
-            _decode_matmul(a, w, scales, out, topk_ids, topk_weights, clamp_scale, down)
+            _decode_matmul(
+                a,
+                w,
+                scales,
+                out,
+                topk_ids,
+                topk_weights,
+                clamp_scale,
+                down,
+                groups=groups,
+            )
             return out
         n_tiles = triton.cdiv(n, bn)
         n_first = GFX1151 and blocks <= 65535

@@ -12,7 +12,7 @@ from flydsl._mlir.dialects import gpu, llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import math as fmath
 
-from vllm.platforms.rocm import on_gfx1201
+from vllm.platforms.rocm import on_gfx1151, on_gfx1201
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 _SIGN_BYTES = 0x80808080 - (1 << 32)
@@ -220,7 +220,9 @@ def _build_bf16(M: int, N: int, K: int, HAS_BIAS: bool, BIAS_BF16: bool):
             grid=(N // NR,), block=(32 * WAVES_K,), stream=stream
         )
 
-    return functools.partial(_run_compiled, run) if on_gfx1201() else run
+    return (
+        functools.partial(_run_compiled, run) if on_gfx1151() or on_gfx1201() else run
+    )
 
 
 @functools.cache
@@ -379,7 +381,9 @@ def _build_mxfp8(M: int, N: int, K: int, HAS_BIAS: bool, BIAS_BF16: bool):
             grid=(N // wn,), block=(32 * WAVES,), stream=stream
         )
 
-    return functools.partial(_run_compiled, run) if on_gfx1201() else run
+    return (
+        functools.partial(_run_compiled, run) if on_gfx1151() or on_gfx1201() else run
+    )
 
 
 def flydsl_gemv(
