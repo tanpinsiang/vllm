@@ -232,6 +232,7 @@ _build/
 !csrc/attention/octave_rdna4/*.hip
 # ZAYA gfx950 kernel sources and their C launch APIs (*_api.hip), built with hipcc
 !vllm/models/zaya/amd/*.hip
+!vllm/models/mistral/mistral_large5/amd/sparse_mqa_gfx950.hip
 *_hip*
 !vllm/model_executor/kernels/linear/mixed_precision/aiter_hipb_w4a16.py
 !tests/kernels/quantization/test_aiter_hipb_w4a16.py

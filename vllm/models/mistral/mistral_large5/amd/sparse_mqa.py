@@ -46,6 +46,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
@@ -164,6 +165,7 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.max_decode_len = max_decode_query_len(vllm_config)
         if kv_cache_spec.kv_quant_mode.is_octave:
             self._init_reorder_batch_threshold(supports_spec_as_decode=True)
         self.token_to_req_buffer = torch.empty(
@@ -185,6 +187,8 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             _, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 cm, decode_threshold=self.reorder_batch_threshold
             )
+        elif cm.max_query_len <= self.max_decode_len:
+            num_decode_tokens = cm.num_actual_tokens
         return SparseMQAMetadata(
             cm.num_actual_tokens,
             cm.block_table_tensor,
@@ -256,6 +260,15 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         self.kernel = (
             triton_sparse_mqa_fp8_fwd if self.is_fp8 else triton_sparse_mqa_fwd
         )
+        self.decode_kernel = self.kernel
+        if self.is_fp8 and self.dcp_world_size == 1 and num_heads == 16:
+            from vllm.platforms.rocm import on_gfx950
+
+            if on_gfx950():
+                from .sparse_mqa_gfx950 import hip_sparse_mqa_fp8_fwd, load_gfx950_mqa
+
+                if load_gfx950_mqa() is not None:
+                    self.decode_kernel = hip_sparse_mqa_fp8_fwd
         vllm_config = get_current_vllm_config()
         if self.is_fp8:
             config = vllm_config.model_config.hf_text_config
@@ -395,7 +408,12 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 NUM_TOPK_TOKENS=topk.shape[1],
                 return_valid_counts=True,
             )
-            self.kernel(
+            kernel = (
+                self.decode_kernel
+                if attn_metadata.num_decode_tokens == tokens
+                else self.kernel
+            )
+            kernel(
                 query,
                 rows.unsqueeze(1),
                 indices.unsqueeze(1),

@@ -306,6 +306,47 @@ def test_gfx1151_fused_indexer_prefill_logits(m, n):
     torch.testing.assert_close(actual, selected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ("tokens", "heads"), [(4, 8), (4, 16), (32, 8), (64, 16), (160, 8)]
+)
+def test_gfx950_sparse_mqa_split_merge_replay(tokens: int, heads: int):
+    from vllm.models.mistral.mistral_large5.amd.sparse_mqa_gfx950 import (
+        hip_sparse_mqa_fp8_fwd,
+    )
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("requires gfx950")
+    torch.manual_seed(17)
+    cache = torch.empty((32, 64, FP8_ROW_BYTES), dtype=torch.uint8, device="cuda")
+    k = torch.randn(2048, 256, device="cuda", dtype=torch.bfloat16)
+    write_fp8_rows(k, torch.randn_like(k), cache, torch.arange(2048, device="cuda"))
+    q = torch.randn(tokens, heads, 256, device="cuda", dtype=torch.bfloat16)
+    indices = torch.randint(2048, (tokens, 1, 2048), dtype=torch.int32, device="cuda")
+    counts = torch.full((tokens,), 2048, dtype=torch.int32, device="cuda")
+    counts[:2] = torch.tensor([0, 17], device="cuda")
+    indices[2, :, :2] = -1
+    args = q, cache.view(-1, 1, FP8_ROW_BYTES), indices, 256**-0.5
+    ref = triton_sparse_mqa_fp8_fwd(*args, topk_length=counts)
+    out = torch.empty_like(q)
+    hip_sparse_mqa_fp8_fwd(*args, topk_length=counts, out=out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _, maxima, lse = hip_sparse_mqa_fp8_fwd(*args, topk_length=counts, out=out)
+    graph.replay()
+    torch.testing.assert_close(out, ref[0], atol=0.002, rtol=0.012)
+    torch.testing.assert_close(maxima, ref[1], atol=1e-5, rtol=0)
+    torch.testing.assert_close(lse, ref[2], atol=1e-5, rtol=0)
+    saved = out.clone()
+    saved_indices = indices.clone()
+    indices.fill_(-1)
+    graph.replay()
+    assert not out.count_nonzero().item()
+    indices.copy_(saved_indices)
+    graph.replay()
+    assert torch.equal(out, saved)
+
+
 def test_fp8_sparse_decode_replay_reads_updated_slots_and_indices():
     q = torch.zeros((1, 8, 256), device="cuda", dtype=torch.bfloat16)
     k = torch.zeros((1, 256), device="cuda", dtype=torch.bfloat16)
