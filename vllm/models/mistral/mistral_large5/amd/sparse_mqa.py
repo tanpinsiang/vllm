@@ -335,7 +335,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         topk = cast(_SparseMQAAttentionLayer, layer).topk_indices_buffer[:tokens]
         token_to_req = attn_metadata.token_to_req[:tokens]
         if query.shape[0] < tokens and hasattr(layer, "mtp_prefill_rows"):
-            selected = layer.mtp_prefill_rows[: query.shape[0]]
+            selected = cast(torch.Tensor, layer.mtp_prefill_rows)[: query.shape[0]]
             topk = topk.index_select(0, selected)
             token_to_req = token_to_req.index_select(0, selected)
         if self.octave_fmt is not None:

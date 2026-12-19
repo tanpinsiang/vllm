@@ -4,7 +4,7 @@
 
 import copy
 from collections.abc import Iterable
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import regex as re
 import torch
@@ -47,6 +47,7 @@ from vllm.models.mistral.mistral_large5.amd.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, GFX1201
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
+    SparseMQAMetadata,
 )
 from vllm.platforms import current_platform
 
@@ -312,7 +313,7 @@ class MistralLarge5MTPModel(nn.Module):
             metadata = get_forward_context().attn_metadata
             attn = self.layers[str(self.layer_offset)].self_attn.attn
             if isinstance(metadata, dict) and attn.layer_name in metadata:
-                md = metadata[attn.layer_name]
+                md = cast(SparseMQAMetadata, metadata[attn.layer_name])
                 n = md.query_start_loc.numel() - 1
                 if (
                     0 < n < tokens == md.num_actual_tokens

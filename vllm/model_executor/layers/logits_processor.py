@@ -24,10 +24,7 @@ from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
 
 if current_platform.is_rocm():
-    from vllm.model_executor.kernels.linear.mxfp8.rdna import (
-        rdna_gemv,
-        use_rdna_bf16_logits,
-    )
+    from vllm.model_executor.kernels.linear.mxfp8.rdna import rdna_bf16_logits
 
 logger = init_logger(__name__)
 
@@ -178,9 +175,10 @@ class LogitsProcessor(PluggableLayer):
             # cast path below.
             flat = hidden_states.reshape(-1, hidden_states.shape[-1])
             weight = lm_head.weight
-            if current_platform.is_rocm() and use_rdna_bf16_logits(flat, weight):
-                logits = rdna_gemv(flat, weight)
-            else:
+            logits = (
+                rdna_bf16_logits(flat, weight) if current_platform.is_rocm() else None
+            )
+            if logits is None:
                 logits = torch.mm(flat, weight.t(), out_dtype=self.head_dtype)
             if embedding_bias is not None:
                 logits = logits + embedding_bias.to(self.head_dtype)
