@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mistral Large 5 Gated DeltaProduct on ROCm."""
 
+import functools
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -109,6 +111,44 @@ def _prefill_chunks(
     return cu_seqlens * updates, async_tensor_h2d(chunks, device=cu_seqlens.device)
 
 
+@functools.cache
+def _flydsl_chunk():
+    try:
+        from .gfx1201_gdp import gdp_prefill_flydsl
+    except ImportError:
+        return None
+    return gdp_prefill_flydsl
+
+
+def _can_chunk(q, k, v, g, beta, initial_state, cu_seqlens):
+    tokens, heads = v.shape[:2]
+    if (
+        q.shape != (tokens, heads, 128)
+        or k.shape != (tokens, heads, 3, 128)
+        or v.shape[2:] != (3, 64)
+        or g.shape != (tokens, heads)
+        or beta.shape != (tokens, heads, 3)
+        or heads != 12
+        or cu_seqlens.ndim != 1
+        or cu_seqlens.numel() < 2
+        or initial_state.shape != (cu_seqlens.numel() - 1, heads, 64, 128)
+    ):
+        return False
+    if any(t.dtype != torch.bfloat16 for t in (q, k, v)):
+        return False
+    if k.stride(2) != 128 or v.stride(2) != 64:
+        return False
+    # FlyDSL raw buffer operations use signed 32-bit byte offsets.
+    for i, x in enumerate((q, k, v, g, beta, initial_state)):
+        if x.stride(-1) != 1:
+            return False
+        size = 2 if i < 3 else 4
+        span = 1 + sum((n - 1) * s for n, s in zip(x.shape, x.stride()))
+        if max(span, x.numel()) * size >= 1 << 31:
+            return False
+    return True
+
+
 def gated_delta_net_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -126,6 +166,10 @@ def gated_delta_net_prefill(
     tokens, heads, updates, value_dim = v.shape
     if not tokens:
         return q.new_empty(0, heads, value_dim), initial_state.float()
+    if rdna_decode.GFX1201 and _can_chunk(q, k, v, g, beta, initial_state, cu_seqlens):
+        chunk = _flydsl_chunk()
+        if chunk is not None:
+            return chunk(q, k, v, g, beta, initial_state, cu_seqlens)
     q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
     step_starts, chunk_indices = _prefill_chunks(cu_seqlens, updates)
     output, final_state = chunk_gated_delta_rule(

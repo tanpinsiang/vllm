@@ -232,3 +232,27 @@ def test_fused_decode_step(spec):
     )
     assert out[-1].count_nonzero() == 0
     torch.testing.assert_close(state[:2], ref_state[:2], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not gdp.rdna_decode.GFX1201, reason="requires gfx1201")
+@torch.inference_mode()
+def test_gfx1201_chunk_prefill(monkeypatch):
+    pytest.importorskip("flydsl")
+    torch.manual_seed(20)
+    inputs = _inputs(513, 3, 12, 12)
+    state = torch.randn(3, 12, 64, 128, device="cuda") * 0.05
+    cu = torch.tensor([0, 17, 17, 513], device="cuda", dtype=torch.int32)
+    args = (*inputs, state, cu)
+    assert gdp._can_chunk(*args)
+    assert not gdp._can_chunk(*_inputs(513, 3, 6, 12), state, cu)
+    chunk = gdp._flydsl_chunk()
+    assert chunk is not None
+    ref = chunk(*args)
+    actual = gdp.gated_delta_net_prefill(*args)
+    for x, y in zip(actual, ref):
+        assert torch.equal(x, y)
+    assert torch.equal(actual[1][1], state[1])
+    monkeypatch.setattr(gdp, "_flydsl_chunk", lambda: None)
+    old = gdp.gated_delta_net_prefill(*args)
+    for x, y in zip(actual, old):
+        assert (x.float() - y.float()).norm() < 0.01 * y.float().norm()
