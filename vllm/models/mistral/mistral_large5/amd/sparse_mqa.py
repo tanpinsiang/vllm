@@ -17,7 +17,7 @@ from vllm.distributed.parallel_state import get_dcp_group
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
-from vllm.models.mistral.mistral_large5.amd import verify_device
+from vllm.models.mistral.mistral_large5.amd import rdna_decode, verify_device
 from vllm.models.mistral.mistral_large5.amd.indexer import MistralLarge5Indexer
 from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
@@ -86,6 +86,46 @@ def rdna_sparse_mqa_fp8_fwd(
     """Use WMMA for the power-of-two FP8 cache written by this backend."""
     if GFX1151 and q.shape[0] >= 16 and attn_sink is None and num_splits in (None, 1):
         prefill = _flydsl_prefill()
+        if prefill is not None:
+            if out is None:
+                out = q.new_empty(q.shape)
+            if out.shape == q.shape and out.stride(-1) == 1:
+                result = prefill(q, kv, indices, sm_scale, topk_length, out, num_splits)
+                if result is not None:
+                    return result
+    return triton_sparse_mqa_fp8_fwd(
+        q, kv, indices, sm_scale, attn_sink, topk_length, out, num_splits
+    )
+
+
+@functools.cache
+def _gfx1201_flydsl_prefill():
+    try:
+        from .gfx1201_sparse_prefill import flydsl_sparse_mqa_fp8_fwd
+    except ImportError:
+        return None
+    return flydsl_sparse_mqa_fp8_fwd
+
+
+def gfx1201_sparse_mqa_fp8_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    attn_sink: torch.Tensor | None = None,
+    topk_length: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    num_splits: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Use WMMA for the power-of-two FP8 cache written by this backend."""
+    if (
+        rdna_decode.GFX1201
+        and q.shape[0] >= 32
+        and q.shape[1] == 8
+        and attn_sink is None
+        and num_splits in (None, 1)
+    ):
+        prefill = _gfx1201_flydsl_prefill()
         if prefill is not None:
             if out is None:
                 out = q.new_empty(q.shape)
@@ -299,6 +339,13 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         if self.is_fp8 and GFX1151:
             self.kernel = rdna_sparse_mqa_fp8_fwd
         self.decode_kernel = self.kernel
+        if (
+            rdna_decode.GFX1201
+            and self.is_fp8
+            and num_heads == 8
+            and self.dcp_world_size == 1
+        ):
+            self.kernel = gfx1201_sparse_mqa_fp8_fwd
         if self.is_fp8 and self.dcp_world_size == 1 and num_heads == 16:
             from vllm.platforms.rocm import on_gfx950
 

@@ -560,12 +560,17 @@ def fp32_router_gemm_dispatch_impl(
     if current_platform.is_rocm():
         from vllm.model_executor.layers.fused_moe.router.rocm_fp32_router_gemm import (  # noqa: E501
             can_use_rocm_fp32_router_gemm,
+            is_gfx1201_nano_router,
             rocm_fp32_router_gemm,
         )
         from vllm.platforms.rocm import get_cdna_version, on_gfx1151
 
         # gfx1250's path (aiter tgemm) has no token limit.
-        if x.shape[0] <= _FP32_ROUTER_GEMM_MAX_TOKENS or get_cdna_version() >= 5:
+        if (
+            x.shape[0] <= _FP32_ROUTER_GEMM_MAX_TOKENS
+            or get_cdna_version() >= 5
+            or is_gfx1201_nano_router(weight, x.shape[0])
+        ):
             x = x.contiguous()
             if can_use_rocm_fp32_router_gemm(x, weight):
                 return rocm_fp32_router_gemm(x, weight)

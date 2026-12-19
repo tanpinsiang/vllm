@@ -10,7 +10,7 @@ gfx1250: aiter tuned GEMM for BF16 weights at any token count.
 import torch
 
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import get_cdna_version, on_gfx1151, on_rdna4
+from vllm.platforms.rocm import get_cdna_version, on_gfx1151, on_gfx1201, on_rdna4
 from vllm.triton_utils import tl, triton
 
 _MAX_TOKENS = 32
@@ -98,6 +98,15 @@ def _launch_config(
     return (8, 256, 2) if wide else (4, 512, 2)
 
 
+def is_gfx1201_nano_router(weight: torch.Tensor, rows: int) -> bool:
+    return (
+        on_gfx1201()
+        and rows <= 4096
+        and weight.shape == (512, 3072)
+        and weight.dtype == torch.float32
+    )
+
+
 def can_use_rocm_fp32_router_gemm(
     hidden_states: torch.Tensor,
     router_weight: torch.Tensor,
@@ -145,6 +154,8 @@ def _validate_inputs(
         raise ValueError("hidden_states and router_weight must be contiguous")
     if router_weight.shape[1] != hidden_states.shape[1]:
         raise ValueError("router_weight and hidden_states hidden sizes differ")
+    if is_gfx1201_nano_router(router_weight, hidden_states.shape[0]):
+        return
     if get_cdna_version() >= 5:
         # aiter tgemm has no token limit; its Gluon a16w16 path needs BF16.
         if (
@@ -200,6 +211,13 @@ def rocm_fp32_router_gemm(
     if on_gfx1151() and num_tokens <= 16:
         # Reuse each router row across the batch. Preserve the RDNA4 K reduction.
         block_m = triton.next_power_of_2(num_tokens)
+    elif is_gfx1201_nano_router(router_weight, num_tokens):
+        # Keep the single-token reduction order across ranks and verify rows.
+        block_k = 512
+        if num_tokens <= 4:
+            block_m = triton.next_power_of_2(num_tokens)
+        elif num_tokens > 16:
+            block_m = 4 if num_tokens <= 128 else 8
     block_k = min(block_k, triton.next_power_of_2(hidden_size))
     grid = (triton.cdiv(num_tokens, block_m) * num_experts,)
     _rocm_fp32_router_gemm_kernel[grid](

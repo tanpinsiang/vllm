@@ -23,7 +23,7 @@ if current_platform.is_rocm():
     GFX1201 = on_gfx1201()
 
 USE_FUSED_DECODE = RDNA4 or GFX1151 or GFX950
-MAX_DECODE_TOKENS = 160 if GFX950 else 16
+MAX_DECODE_TOKENS = 160 if GFX950 else (48 if GFX1201 else 16)
 
 
 @triton.jit(do_not_specialize=["tokens"])

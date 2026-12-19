@@ -108,7 +108,8 @@ def _build_bf16(M: int, N: int, K: int, HAS_BIAS: bool, BIAS_BF16: bool):
         WAVES_K = 4
     else:
         WAVES_K = 2
-    NR = 2 if (not on_gfx1201() and M >= 3 and N % 2 == 0) else 1
+    MIN_ROWS = 5 if on_gfx1201() else 3
+    NR = 2 if M >= MIN_ROWS and N % 2 == 0 else 1
     THREADS_K = 32 * WAVES_K
     BYTES_K = K * 2
     STEP_BYTES = THREADS_K * 16
@@ -248,7 +249,7 @@ def _build_mxfp8(M: int, N: int, K: int, HAS_BIAS: bool, BIAS_BF16: bool):
     STEPS = K // STEP_K
     SW = (K % 2048 == 0) and STEPS > 1
     POW2_STEPS = (STEPS & (STEPS - 1)) == 0
-    PRELOAD_X = M <= 4
+    PRELOAD_X = M <= 4 or (on_gfx1201() and M <= 8)
 
     @flyc.kernel
     def rdna_mxfp8_gemv(
@@ -429,7 +430,7 @@ def flydsl_gemv(
     stream = torch.cuda.current_stream()
 
     if scales is None:
-        if weight.dtype != torch.bfloat16 or m > 4:
+        if weight.dtype != torch.bfloat16 or m > (8 if on_gfx1201() else 4):
             return None
         out = torch.empty((*x.shape[:-1], n), dtype=torch.float32, device=x.device)
         _build_bf16(m, n, k, has_bias, bias_bf16)(

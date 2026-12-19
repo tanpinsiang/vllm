@@ -37,10 +37,10 @@ from vllm.v1.attention.ops import rocm_aiter_mla_sparse, rocm_octave
 def require_sparse_device():
     if not current_platform.is_rocm():
         pytest.skip("requires ROCm")
-    from vllm.platforms.rocm import on_gfx950, on_gfx1151
+    from vllm.platforms.rocm import on_gfx950, on_gfx1151, on_gfx1201
 
-    if not (on_gfx950() or on_gfx1151()):
-        pytest.skip("requires gfx950 or gfx1151")
+    if not (on_gfx950() or on_gfx1151() or on_gfx1201()):
+        pytest.skip("requires gfx950, gfx1151 or gfx1201")
 
 
 def _fp8_reference(x: torch.Tensor, floor: float) -> tuple[torch.Tensor, torch.Tensor]:
@@ -79,7 +79,7 @@ def test_fp8_indexer_decode_uses_wide_logits_offsets(monkeypatch):
 
 
 @pytest.mark.parametrize("heads", [8, 16])  # 32 global heads at TP4 and TP2
-@pytest.mark.parametrize("splits", [1, 4])
+@pytest.mark.parametrize("splits", [1, 4, 16])
 @pytest.mark.parametrize("fp8", [False, True])
 def test_sparse_mqa_packed_rows(heads: int, splits: int, fp8: bool):
     torch.manual_seed(42)
@@ -705,6 +705,104 @@ def test_rdna_prefill_wide_cache(heads):
     assert fn is not None
     torch.manual_seed(405)
     tokens = 65
+    q = torch.randn(tokens, heads, 256, device="cuda", dtype=torch.bfloat16)
+    cache = torch.empty(2, 64, FP8_ROW_BYTES, device="cuda", dtype=torch.uint8)
+    k = torch.randn(128, 256, device="cuda", dtype=q.dtype)
+    write_fp8_rows(
+        k, torch.randn_like(k), cache, torch.arange(128, device="cuda"), scale_floor=0.0
+    )
+    compact = cache.view(128, 1, FP8_ROW_BYTES)
+    # Interleave compact rows on either side of both the signed and unsigned
+    # 32-bit byte limits. Only these rows of the large cache need initialization.
+    gap = (1 << 31) // FP8_ROW_BYTES + 1
+    large = torch.empty(
+        2 * gap + 128, 1, FP8_ROW_BYTES, device="cuda", dtype=torch.uint8
+    )
+    rows = torch.arange(128, device="cuda")
+    dest = rows + (rows % 3) * gap
+    large[dest] = compact
+    idx = torch.randint(0, 128, (tokens, 1, 128), device="cuda", dtype=torch.int32)
+    wide_idx = dest[idx.long()].int()
+
+    def run(kv, ids):
+        out = fn(q, kv, ids, 0.0625, None, torch.empty_like(q), None)
+        assert out is not None
+        return out
+
+    run(large, wide_idx)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run(large, wide_idx)
+    for x in actual:
+        x.fill_(torch.nan)
+    q.normal_()
+    graph.replay()
+    ref = run(compact, idx)
+    for a, b in zip(actual, ref):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "heads"), [(64, 16), (31, 8), (32, 8), (255, 8), (256, 8), (257, 8)]
+)
+def test_gfx1201_fp8_prefill_dispatch(monkeypatch, tokens, heads):
+    from vllm.models.mistral.mistral_large5.amd import sparse_mqa as ops
+
+    if not ops.rdna_decode.GFX1201:
+        pytest.skip("requires gfx1201")
+    pytest.importorskip("flydsl")
+    torch.manual_seed(112)
+    q = torch.randn(tokens, heads + 1, 256, device="cuda", dtype=torch.bfloat16)[
+        :, :heads
+    ]
+    kv = torch.empty(2, 64, FP8_ROW_BYTES, device="cuda", dtype=torch.uint8)
+    k = torch.randn(128, 256, device="cuda", dtype=q.dtype)
+    write_fp8_rows(
+        k, torch.randn_like(k), kv, torch.arange(128, device="cuda"), scale_floor=0.0
+    )
+    kv = kv.view(128, 1, FP8_ROW_BYTES)
+    ids = torch.randint(-1, 128, (tokens, 1, 128), device="cuda", dtype=torch.int32)
+    counts = torch.arange(tokens, device="cuda", dtype=torch.int32)
+    out = torch.empty_like(q)
+    fn = ops._gfx1201_flydsl_prefill()
+    assert fn is not None
+    used = []
+
+    def record(*args):
+        result = fn(*args)
+        used.append(result is not None)
+        return result
+
+    monkeypatch.setattr(ops, "_gfx1201_flydsl_prefill", lambda: record)
+
+    def run(splits):
+        return ops.gfx1201_sparse_mqa_fp8_fwd(
+            q, kv, ids, 0.0625, topk_length=counts, out=out, num_splits=splits
+        )
+
+    run(2)
+    assert not any(used)
+    actual = run(None)
+    assert actual[0] is out
+    assert any(used) == (tokens >= 32 and heads == 8)
+    monkeypatch.setattr(ops, "_gfx1201_flydsl_prefill", lambda: None)
+    ref = ops.triton_sparse_mqa_fp8_fwd(q, kv, ids, 0.0625, topk_length=counts)
+    torch.testing.assert_close(actual[0], ref[0], atol=0.032, rtol=0)
+    for x, y in zip(actual[1:], ref[1:]):
+        torch.testing.assert_close(x, y, atol=1e-5, rtol=1e-5)
+
+
+def test_gfx1201_prefill_wide_cache():
+    heads = 8
+    from vllm.models.mistral.mistral_large5.amd import sparse_mqa as ops
+
+    if not ops.rdna_decode.GFX1201:
+        pytest.skip("requires gfx1201")
+    pytest.importorskip("flydsl")
+    fn = ops._gfx1201_flydsl_prefill()
+    assert fn is not None
+    torch.manual_seed(405)
+    tokens = 257
     q = torch.randn(tokens, heads, 256, device="cuda", dtype=torch.bfloat16)
     cache = torch.empty(2, 64, FP8_ROW_BYTES, device="cuda", dtype=torch.uint8)
     k = torch.randn(128, 256, device="cuda", dtype=q.dtype)

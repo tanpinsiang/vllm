@@ -40,6 +40,7 @@ if current_platform.is_rocm():
         _ON_GFX942,
         _ON_GFX950,
         _ON_GFX1151,
+        _ON_GFX1201,
         _ON_GFX1250,
         _ON_RDNA,
         get_cdna_version,
@@ -48,6 +49,7 @@ else:
     _ON_GFX942 = False
     _ON_GFX950 = False
     _ON_GFX1151 = False
+    _ON_GFX1201 = False
     _ON_GFX1250 = False
     _ON_RDNA = False
 
@@ -63,7 +65,7 @@ _USE_FUSED_PAGED_MQA_LOGITS = _ON_GFX942 or _ON_GFX950 or _ON_RDNA
 
 @functools.cache
 def _rdna_stable_topk():
-    if _ON_RDNA and find_spec("flydsl") is not None:
+    if _ON_RDNA and not _ON_GFX1201 and find_spec("flydsl") is not None:
         from vllm.v1.attention.ops.flydsl_kernels import rdna_stable_topk
 
         return rdna_stable_topk

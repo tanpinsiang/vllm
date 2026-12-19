@@ -334,6 +334,14 @@ class MistralLatentMoE(nn.Module):
             and vllm_config.parallel_config.data_parallel_size == 1
             and not vllm_config.parallel_config.enable_expert_parallel
         )
+        parallel = vllm_config.parallel_config
+        self.merge_reductions = (
+            rdna_decode.GFX1201
+            and reduce_results
+            and parallel.tensor_parallel_size == 2
+            and not parallel.enable_expert_parallel
+            and parallel.data_parallel_size == 1
+        )
         self.experts = FusedMoEFactory(
             num_experts=num_experts,
             top_k=config.num_experts_per_tok,
@@ -353,9 +361,12 @@ class MistralLatentMoE(nn.Module):
             router_logits_dtype=torch.float32,
             routed_experts_cls=ClampedReLU2RoutedExperts,
             # The latent norm is nonlinear; it must see the sum of all TP shards.
-            reduce_results=not self.overlap,
+            reduce_results=not (self.overlap or self.merge_reductions),
         )
         self.overlap = self.overlap and self.experts.moe_config.skip_final_all_reduce
+        self.merge_reductions = (
+            self.merge_reductions and self.experts.moe_config.skip_final_all_reduce
+        )
         if self.overlap:
             self.name = prefix
             layers = vllm_config.compilation_config.static_forward_context
@@ -371,7 +382,7 @@ class MistralLatentMoE(nn.Module):
             clamp_scale=clamp_scale,
             quant_config=quant_config,
             prefix=f"{prefix}.shared_experts",
-            reduce_results=reduce_results,
+            reduce_results=reduce_results and not self.merge_reductions,
         )
 
     def local_route(
@@ -403,9 +414,16 @@ class MistralLatentMoE(nn.Module):
             routed = local
         else:
             routed = self.local_route(router_input, down_proj_input)
-        if self.overlap:
+        if self.merge_reductions:
+            shared = self.shared_experts(ffn_input)
+            pair = torch.cat((routed.flatten(), shared.flatten()))
+            merged = tensor_model_parallel_all_reduce(pair)
+            split = routed.numel()
+            routed = merged[:split].view_as(routed)
+            shared = merged[split:].view_as(shared)
+        elif self.overlap:
             routed = tensor_model_parallel_all_reduce(routed)
         routed, _ = self.routed_expert_up_proj(self.routed_expert_norm(routed))
-        if local is None:
+        if local is None and not self.merge_reductions:
             shared = self.shared_experts(ffn_input)
         return routed, shared

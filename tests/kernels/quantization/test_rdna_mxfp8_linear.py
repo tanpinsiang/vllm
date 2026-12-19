@@ -15,6 +15,7 @@ from vllm.model_executor.kernels.linear.mxfp8.rdna import rdna_gemv
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     dequant_mxfp8_to_bf16,
 )
+from vllm.triton_utils import tl, triton
 
 pytestmark = pytest.mark.skipif(
     not RdnaMxfp8LinearKernel.is_supported()[0], reason="requires gfx1151 or gfx120x"
@@ -32,6 +33,63 @@ def _linear(weight, scales, panels=False):
         kernel.process_weights_after_loading(layer)
     assert layer.weight.dtype == torch.float8_e4m3fn
     return layer, kernel
+
+
+@triton.jit(do_not_specialize=["m"])
+def _dense_wmma(
+    x,
+    w,
+    out,
+    m,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SPLITS: tl.constexpr,
+    STAGGER: tl.constexpr,
+    BK: tl.constexpr,
+):
+    rows = tl.program_id(0) * 16 + tl.arange(0, 16)
+    cols = tl.program_id(1) * 16 + tl.arange(0, 16)
+    split = tl.program_id(2)
+    acc = tl.zeros((16, 16), tl.float32)
+    BLOCKS: tl.constexpr = K // SPLITS // BK
+    for i in range(BLOCKS):
+        if STAGGER:
+            start = (tl.program_id(1) % STAGGER) * (BLOCKS // STAGGER)
+            block = (start + i) % BLOCKS + split * BLOCKS
+        else:
+            block = i * SPLITS + split
+        k = block * BK + tl.arange(0, BK)
+        a = tl.load(x + rows[:, None] * K + k[None, :], rows[:, None] < m, 0)
+        b = tl.load(w + cols[:, None] * K + k[None, :])
+        acc = tl.dot(a, tl.trans(b), acc)
+    tl.store(
+        out + (split * m + rows[:, None]) * N + cols[None, :], acc, rows[:, None] < m
+    )
+
+
+def _wmma_reference(x, dense):
+    # WMMA rounds differently from scalar FP32. Preserve the kernel's K order
+    # while multiplying independently dequantized BF16 weights.
+    from vllm.model_executor.kernels.linear.mxfp8 import rdna
+
+    n, k = dense.shape
+    m = x.numel() // k
+    if m in rdna._WMMA_ROWS.get((x.device, n, k, None, False), ()):
+        from vllm.model_executor.kernels.linear.mxfp8.rdna_wmma import _select_config
+
+        _, stagger, _, splits = _select_config(m, n, k, False)
+        bk = 128
+    elif not rdna._use_skinny_gemm(m, n, k, head=False):
+        return F.linear(x, dense)
+    else:
+        bk = 128 if m <= 16 else 64
+        stagger, splits = (0, 8) if n == 512 else (k // bk, 1)
+    partial = x.new_empty((splits, *x.shape[:-1], n), dtype=torch.float32)
+    _dense_wmma[(triton.cdiv(m, 16), n // 16, splits)](
+        x.contiguous(), dense, partial, m, n, k, splits, stagger, bk, num_warps=1
+    )
+    # FlyDSL adds its splits in order. Triton uses torch.sum.
+    return (sum(partial) if stagger else partial.sum(0)).bfloat16()
 
 
 def test_rdna_mxfp8_decode_codes():
@@ -62,8 +120,10 @@ def test_rdna_mxfp8_decode_codes():
         torch.testing.assert_close(expanded, expected, atol=0, rtol=0, equal_nan=True)
 
 
-@pytest.mark.parametrize("k", [3072, 4096, 6144, 12288])
+@pytest.mark.parametrize("k", [2048, 3072, 4096, 6144, 12288])
 def test_rdna_mxfp8_linear(k):
+    from vllm.platforms.rocm import on_gfx1151, on_gfx1201
+
     torch.manual_seed(42)
     # Binary fractions with small integer numerators keep every possible
     # partial sum exact in FP32. Require identical BF16 rounding, including bias.
@@ -73,40 +133,54 @@ def test_rdna_mxfp8_linear(k):
     s = torch.randint(124, 128, (n, k // 32), device="cuda", dtype=torch.uint8)
     expanded = dequant_mxfp8_to_bf16(w, s)
     layer, kernel = _linear(w, s)
-    x = (torch.randint(-8, 9, (17, k + 1), device="cuda") / 8).bfloat16()
+    x = (torch.randint(-8, 9, (48, k + 1), device="cuda") / 8).bfloat16()
     bias = (torch.randint(-8, 9, (n,), device="cuda") / 8).bfloat16()
     # Avoid device GEMM rounding in the reference at BF16 halfway points.
     reference = F.linear(x[:, :k].double(), expanded.double())
-    for m in (0, 1, 2, 3, 4, 5, 8, 16, 17):
+    for m in (0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 24, 33, 48):
         a = x[None, :m, :k]
         b = bias if m % 2 else None
         actual = kernel.apply_weights(layer, a, b)
-        if 0 < m <= 16:
+        if m and (m <= 16 or on_gfx1201()):
             y = reference[None, :m]
             expected = (y if b is None else y + b).bfloat16()
+        elif on_gfx1151() and m > 16 and b is None:
+            expected = _wmma_reference(a, expanded)
         else:
             expected = F.linear(a, expanded, b)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("k", [3072, 4096])
-def test_rdna_mxfp8_four_rows(k):
-    # Exercise the four-row tiles with general BF16 inputs. Permit only
+@pytest.mark.parametrize("k", [2048, 3072, 4096])
+@pytest.mark.parametrize("m", [4, 8, 12, 24, 48])
+def test_rdna_mxfp8_decode_rows(k, m):
+    from vllm.model_executor.kernels.linear.mxfp8 import rdna
+    from vllm.platforms.rocm import on_gfx1151
+
+    # Exercise decode tiles with general BF16 inputs. Permit only
     # FP32 reduction noise *before* the final BF16 rounding.
     torch.manual_seed(42)
     n = 3072
-    x = torch.randn(4, k, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     q = torch.randint(256, (n, k), device="cuda", dtype=torch.uint8)
     q.masked_fill_((q & 127) == 127, 0)
     w = q.view(torch.float8_e4m3fn)
     s = torch.randint(110, 118, (n, k // 32), device="cuda", dtype=torch.uint8)
-    ref = F.linear(x.double(), dequant_mxfp8_to_bf16(w, s).double())
-    actual = rdna_gemv(x, w, s)
+    dense = dequant_mxfp8_to_bf16(w, s)
+    layer, kernel = _linear(w, s)
+    actual = kernel.apply_weights(layer, x)
+    if (on_gfx1151() and m > 8) or m in rdna._WMMA_ROWS.get(
+        (x.device, n, k, None, False), ()
+    ):
+        expected = _wmma_reference(x, dense)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        return
+    ref = F.linear(x.double(), dense.double())
     lower, upper = (ref - 4e-6).bfloat16(), (ref + 4e-6).bfloat16()
     torch.testing.assert_close(actual, actual.clamp(lower, upper), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("m", [1, 2, 3, 4])
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 6, 8])
 def test_rdna_bf16_logits(m):
     torch.manual_seed(42)
     x = torch.randn(m, 3072, device="cuda", dtype=torch.bfloat16)
@@ -166,8 +240,26 @@ def wmma_backend():
     return rdna
 
 
-def test_rdna_mxfp8_wmma_codes(wmma_backend):
+def test_rdna4_mxfp8_wmma_rows(monkeypatch):
+    from vllm.model_executor.kernels.linear.mxfp8 import rdna
+
+    monkeypatch.setattr(rdna, "_ON_GFX1151", False)
+    monkeypatch.setattr(rdna, "_ON_GFX1201", True)
+    monkeypatch.setattr(rdna.envs, "VLLM_ROCM_MXFP8_WMMA", "auto")
+    assert rdna._wmma_rows(512, 3072, False) == range(9, 49)
+    for n in (2048, 2560, 3072, 6144):
+        assert rdna._wmma_rows(n, 3072, False) == range(8, 49)
+    for k in (2048, 6144):
+        assert rdna._wmma_rows(3072, k, False) == range(8, 49)
+    assert not rdna._wmma_rows(3072, 4096, False)
+    assert not rdna._wmma_rows(3072, 3072, True)
+    monkeypatch.setattr(rdna.envs, "VLLM_BATCH_INVARIANT", True)
+    assert not rdna._wmma_rows(3072, 3072, False)
+
+
+def test_rdna_mxfp8_wmma_codes():
     """Exercise every E4M3/E8M0 pair in both halves of a scale block."""
+    pytest.importorskip("flydsl")
     from vllm.model_executor.kernels.linear.mxfp8.rdna_wmma import flydsl_mxfp8_wmma
 
     n, k = 65536, 1024
