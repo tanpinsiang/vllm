@@ -330,15 +330,21 @@ class MistralLarge5DecoderLayer(nn.Module):
     def forward(
         self, positions: torch.Tensor, residual_streams: torch.Tensor
     ) -> torch.Tensor:
-        normed = self.attention_wide_residual.read_normed(
-            residual_streams, self.input_layernorm
-        )
-        shortcut = None
+        shortcut = local = None
         if isinstance(self.mlp, MistralLatentMoE):
             assert self.mlp.shortcut_wide_residual is not None
             assert self.mlp.shortcut_norm is not None
-            shortcut = self.mlp.shortcut_wide_residual.read_normed(
-                residual_streams, self.mlp.shortcut_norm
+            normed, shortcut = self.attention_wide_residual.read_normed_pair(
+                residual_streams,
+                self.input_layernorm,
+                self.mlp.shortcut_wide_residual,
+                self.mlp.shortcut_norm,
+            )
+            if self.mlp.overlap:
+                local = self.mlp.fork(shortcut)
+        else:
+            normed = self.attention_wide_residual.read_normed(
+                residual_streams, self.input_layernorm
             )
 
         if isinstance(self.self_attn, MistralGDPAttention):
@@ -356,7 +362,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         )
         if isinstance(self.mlp, MistralLatentMoE):
             assert shortcut is not None
-            routed, shared = self.mlp(ffn_input, shortcut, shortcut)
+            routed, shared = self.mlp(ffn_input, shortcut, shortcut, local)
             update = routed + shared
         else:
             update = self.mlp(ffn_input)

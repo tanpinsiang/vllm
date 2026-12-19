@@ -177,6 +177,35 @@ def test_wide_residual_writes_each_stream(dtype):
     torch.testing.assert_close(connection.read(written), expected_read)
 
 
+@pytest.mark.parametrize("rows", [4, 32])
+@torch.inference_mode()
+def test_gfx950_paired_residual_norm_replay(rows):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX950
+    from vllm.models.mistral.mistral_large5.amd.wide_residual import WideResidualReadout
+
+    if not GFX950:
+        pytest.skip("requires gfx950")
+
+    torch.manual_seed(42)
+    with set_current_vllm_config(VllmConfig()), torch.cuda.stream(torch.cuda.Stream()):
+        a, b = (WideResidualReadout(3).cuda() for _ in range(2))
+        u, v = (RMSNorm(3072, dtype=torch.bfloat16).cuda() for _ in range(2))
+        for read, norm in ((a, u), (b, v)):
+            read.read_logit.normal_()
+            norm.weight.normal_()
+        x = torch.randn(rows, 9216, device="cuda", dtype=torch.bfloat16)
+        a.read_normed_pair(x, u, b, v)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            outputs = a.read_normed_pair(x, u, b, v)
+        x.normal_()
+        graph.replay()
+        expected = a.read_normed(x, u), b.read_normed(x, v)
+        torch.testing.assert_close(outputs, expected)
+
+
 @pytest.mark.parametrize("tp_size", [2, 4])
 @pytest.mark.parametrize("precomputed", [False, True])
 def test_mtp_embeddings_are_resolved_before_rank_local_projection(tp_size, precomputed):

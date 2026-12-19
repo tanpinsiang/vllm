@@ -25,6 +25,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
 )
 from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
 from vllm.models.mistral.mistral_large5.amd import is_rdna
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX950
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     HEAD_SIZE,
@@ -600,12 +601,11 @@ class MistralLarge5Indexer(nn.Module):
             raise NotImplementedError(
                 "AMD ML5 does not support PCP or DCP with BF16 indexer keys"
             )
-        # Only MFMA needs a wide head tile. Keep Nano's four heads for RDNA.
-        self.n_heads_padded = (
-            self.n_heads
-            if self.n_heads == 4 and is_rdna()
-            else max(32, triton.next_power_of_2(self.n_heads))
-        )
+        # Nano's four heads fit one 16-wide MFMA tile on CDNA4.
+        if self.n_heads == 4 and (is_rdna() or GFX950):
+            self.n_heads_padded = 16 if GFX950 else 4
+        else:
+            self.n_heads_padded = max(32, triton.next_power_of_2(self.n_heads))
         self.q_amax_floor = float(
             getattr(
                 config,
