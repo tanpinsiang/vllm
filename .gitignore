@@ -215,6 +215,7 @@ CLAUDE.local.md
 
 # Results
 *.csv
+!benchmarks/kernels/nemochonk_gfx950_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv
 
 # Python pickle files
 *.pkl

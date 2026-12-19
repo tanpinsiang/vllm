@@ -90,15 +90,17 @@ def _read_half(
             x = rdna_e4m3_to_float(q)
         else:
             x = q.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-        scale = tl.load(
-            scale_ptr.to(tl.pointer_type(tl.float32))
-            + row[:, None] // 4
-            + (2 * _D) // 4
-            + (part + cols[None, :]) // _GROUP,
-            valid[:, None],
-            0.0,
-        )
-        result = (x * scale).to(tl.bfloat16)
+        scales = scale_ptr.to(tl.pointer_type(tl.float32)) + row[:, None] // 4
+        scales += (2 * _D) // 4 + part // _GROUP
+        if cols.shape[0] == _D:
+            # Load one scale per group, then broadcast across its 128 columns.
+            groups = tl.arange(0, _D // _GROUP)
+            scale = tl.load(scales + groups[None, :], valid[:, None], 0.0)
+            grouped = tl.reshape(x, (x.shape[0], _D // _GROUP, _GROUP))
+            result = tl.reshape((grouped * scale[:, :, None]).to(tl.bfloat16), x.shape)
+        else:
+            scale = tl.load(scales + cols[None, :] // _GROUP, valid[:, None], 0.0)
+            result = (x * scale).to(tl.bfloat16)
     else:
         result = tl.load(addr, valid[:, None], 0)
     return result

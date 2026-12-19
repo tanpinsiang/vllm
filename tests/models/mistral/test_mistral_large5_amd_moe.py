@@ -174,7 +174,7 @@ def test_packed_loader_keeps_e8m0_codes_and_rejects_short_scale():
 
 
 @pytest.mark.parametrize("tp", [2, 4])
-@pytest.mark.parametrize("tokens", [3, 40, 41, 73, 160, 161])
+@pytest.mark.parametrize("tokens", [3, 40, 41, 73, 160, 161, 1024, 4096])
 def test_native_mxfp4_gfx950_matches_tp_sharded_reference(tp, tokens):
     if not MistralMxfp4TritonExperts._supports_current_device():
         pytest.skip("native MXFP4 experts require ROCm gfx950")
@@ -214,6 +214,16 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(tp, tokens):
         q2 = w2[:, :, start // 2 : stop // 2].contiguous()
         a2 = s2[:, :, start // 32 : stop // 32].contiguous()
         actual = fused_mxfp4_experts(x, q1, a1, q2, a2, ids, weights, 16.0)
+        if tokens >= 1024:
+            # Compare prefill tiles to the same routes in decode-sized chunks.
+            chunks = [
+                fused_mxfp4_experts(a, q1, a1, q2, a2, routes, p, 16.0)
+                for a, routes, p in zip(
+                    x.split(128), ids.split(128), weights.split(128), strict=True
+                )
+            ]
+            torch.testing.assert_close(actual, torch.cat(chunks), rtol=0, atol=0)
+            continue
         dense1 = dequantize_mxfp4_e8m0(q1, a1, torch.bfloat16).float()
         dense2 = dequantize_mxfp4_e8m0(q2, a2, torch.bfloat16).float()
         mapped = ids.clamp_min(0).long()
@@ -229,7 +239,10 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(tp, tokens):
         assert actual[-1].count_nonzero() == 0
         tp_actual.append(actual)
         tp_expected.append(expected)
-    torch.testing.assert_close(sum(tp_actual), sum(tp_expected), rtol=0.03, atol=0.01)
+    if tp_actual:
+        torch.testing.assert_close(
+            sum(tp_actual), sum(tp_expected), rtol=0.03, atol=0.01
+        )
 
 
 @pytest.fixture(scope="module")

@@ -235,8 +235,23 @@ def fused_mxfp4_experts(
     routes = tokens * topk
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
-    block_m = 16 if tokens <= 64 else 32
-    decode = tokens <= MAX_DECODE_TOKENS and x.dtype == torch.bfloat16
+    fuse_activation = x.dtype == torch.bfloat16
+    decode = tokens <= MAX_DECODE_TOKENS and fuse_activation
+    # Share the route ordering, but tune (N, K, warps) per projection.
+    if tokens >= 4096:
+        block_m, up_tile, down_tile = 128, (256, 256, 4), (256, 256, 8)
+    elif tokens >= 1024:
+        block_m, up_tile, down_tile = 64, (256, 256, 4), (128, 256, 8)
+    elif decode:
+        block_m = 16
+        if routes == 80:
+            up_tile = down_tile = (128, 256, 4)
+        else:
+            up_tile = (64, 256, 4 if routes < 80 else 2)
+            down_tile = (64, 512, 4)
+    else:
+        block_m = 16 if tokens <= 64 else 32
+        up_tile = down_tile = (64, 128, 4)
     if decode and routes <= 80:
         sorted_ids = expert_ids = num_padded = None
         blocks = routes
@@ -254,8 +269,7 @@ def fused_mxfp4_experts(
             q, s = mxfp8_e4m3_quantize(a.contiguous())
             q, a_scale = q.view(torch.uint8), s.view(torch.uint8)
         out = torch.empty((routes, n), dtype=out_dtype, device=a.device)
-        block_n = 128 if decode and routes >= 80 else 64
-        block_k = 256 if decode else 128
+        block_n, block_k, warps = down_tile if apply_weights else up_tile
         _expert_gemm[(blocks, triton.cdiv(n, block_n))](
             q,
             a_scale,
@@ -268,7 +282,7 @@ def fused_mxfp4_experts(
             topk_ids,
             topk_weights,
             routes,
-            clamp_scale if decode and not apply_weights else None,
+            clamp_scale if fuse_activation and not apply_weights else None,
             *(a_scale.stride() if a_scale is not None else (0, 0)),
             _FP8_MAX,
             _TINY,
@@ -279,12 +293,13 @@ def fused_mxfp4_experts(
             block_m,
             block_n,
             block_k,
-            num_warps=4,
+            num_warps=warps,
+            num_stages=2,
         )
         return out
 
     act = gemm(x, w1, s1, intermediate, hidden, topk, False, x.dtype)
-    if not decode:
+    if not fuse_activation:
         act = clamped_relu2(act, clamp_scale, round_clamp=True)
     down = gemm(act, w2, s2, hidden, intermediate, 1, True, torch.float32)
     return reduce_experts(down, x, topk, output, decode)
