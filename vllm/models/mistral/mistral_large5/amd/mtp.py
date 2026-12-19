@@ -43,6 +43,7 @@ from vllm.models.mistral.mistral_large5.amd.model import (
     prepare_ml5_weights,
 )
 from vllm.models.mistral.mistral_large5.amd.moe import MistralLatentMoE
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1201
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
 )
@@ -226,12 +227,14 @@ class MistralLarge5MTPModel(nn.Module):
         self.layer_offset = layer_offset
         hidden_size = config.hidden_size
 
-        # Placeholder replaced by `load_eagle_model` with the target's embeddings.
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            hidden_size,
-            prefix=maybe_prefix(prefix, "embed_tokens"),
-        )
+        # load_eagle_model installs both shared layers. Avoid 3 GiB of
+        # temporary weights on the last PP stage of Nano on gfx1201.
+        if not GFX1201:
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size,
+                hidden_size,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
+            )
 
         norm_strategy = getattr(config, "mtp_norm_strategy", "eagle")
         self.norm_e: RMSNorm | None = None
@@ -363,12 +366,13 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             vllm_config.quant_config = target_quant_config
 
         # load_eagle_model installs the shared head or its quantized copy.
-        self.lm_head = ParallelLMHead(
-            draft_hf_config.vocab_size,
-            draft_hf_config.hidden_size,
-            quant_config=None,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
+        if not GFX1201:
+            self.lm_head = ParallelLMHead(
+                draft_hf_config.vocab_size,
+                draft_hf_config.hidden_size,
+                quant_config=None,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
         self.logits_processor = LogitsProcessor(
             draft_hf_config.vocab_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
@@ -443,5 +447,7 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         )
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(prepared, mapper=self._packed_weights_mapper())
+        if GFX1201:
+            return loaded
         # embed_tokens and lm_head are shared from the target by `load_eagle_model`.
         return loaded | {"model.embed_tokens.weight", "lm_head.weight"}

@@ -366,7 +366,14 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             rdna_decode.USE_FUSED_DECODE
             and out is not None
             and 0 < mixed_qkv.shape[0] <= 16
-            and slots.shape == (mixed_qkv.shape[0], 1)
+            and (
+                (accepted is None and slots.shape == (mixed_qkv.shape[0], 1))
+                or (
+                    rdna_decode.GFX1201
+                    and accepted is not None
+                    and slots.stride(1) == 1
+                )
+            )
             and self.local_k_heads == self.local_v_heads
             and (self.head_k_dim, self.head_v_dim, self.num_householder) == (128, 64, 3)
             and self.decay_lower_bound is None
@@ -377,8 +384,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 self.A_log,
                 self.dt_bias,
                 self.kv_cache[1],
-                slots[:, 0],
+                slots,
                 out,
+                starts,
+                accepted,
             )
             return out
         q, k, v = self._split_qkv(mixed_qkv)
@@ -487,7 +496,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         assert slots is not None and starts is not None and accepted is not None
         if not has_non_spec:
             # Keep full padded shapes for graph replay; offsets bound real work.
-            output.copy_(self._decode(mixed_qkv, gate_logits, slots, starts, accepted))
+            result = self._decode(
+                mixed_qkv, gate_logits, slots, starts, accepted, out=output
+            )
+            if result is not output:
+                output.copy_(result)
             return
 
         spec_rows = metadata.spec_token_indx

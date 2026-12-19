@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FlyDSL gfx1151 packed MXFP8 linear and BF16 output head decode GEMV."""
+"""FlyDSL RDNA packed MXFP8 linear and BF16 output head decode GEMV."""
 
 import functools
 
@@ -12,9 +12,12 @@ from flydsl._mlir.dialects import gpu, llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import math as fmath
 
+from vllm.platforms.rocm import on_gfx1201
+from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
+
 _SIGN_BYTES = 0x80808080 - (1 << 32)
 _HI16_MASK = 0xFFFF0000 - (1 << 32)
-_NT_LOAD_AUX = 6  # gfx11 slc | dlc
+_NT_LOAD_AUX = 1 if on_gfx1201() else 6  # gfx12 TH_LOAD_NT, gfx11 slc | dlc
 
 
 def _load_elem(ptr, off, dtype):
@@ -101,7 +104,7 @@ def _build_bf16(M: int, N: int, K: int, HAS_BIAS: bool, BIAS_BF16: bool):
         WAVES_K = 4
     else:
         WAVES_K = 2
-    NR = 2 if (M >= 3 and N % 2 == 0) else 1
+    NR = 2 if (not on_gfx1201() and M >= 3 and N % 2 == 0) else 1
     THREADS_K = 32 * WAVES_K
     BYTES_K = K * 2
     STEP_BYTES = THREADS_K * 16
@@ -217,12 +220,14 @@ def _build_bf16(M: int, N: int, K: int, HAS_BIAS: bool, BIAS_BF16: bool):
             grid=(N // NR,), block=(32 * WAVES_K,), stream=stream
         )
 
-    return run
+    return functools.partial(_run_compiled, run) if on_gfx1201() else run
 
 
 @functools.cache
 def _build_mxfp8(M: int, N: int, K: int, HAS_BIAS: bool, BIAS_BF16: bool):
-    if K % 1024 != 0:
+    if on_gfx1201() and K % 1536 == 0:
+        wk, wn = 3, 1
+    elif K % 1024 != 0:
         wk, wn = 1, (4 if N % 4 == 0 else (2 if N % 2 == 0 else 1))
     elif N <= 512:
         wk, wn = (4 if K % 2048 == 0 else 2), 1
@@ -374,7 +379,7 @@ def _build_mxfp8(M: int, N: int, K: int, HAS_BIAS: bool, BIAS_BF16: bool):
             grid=(N // wn,), block=(32 * WAVES,), stream=stream
         )
 
-    return run
+    return functools.partial(_run_compiled, run) if on_gfx1201() else run
 
 
 def flydsl_gemv(
