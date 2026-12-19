@@ -367,7 +367,84 @@ def test_rdna_grouped_experts_replay(nano_experts):
         torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("tokens", [1, 17])
+@pytest.mark.skipif(not rdna_decode.GFX1151, reason="requires gfx1151")
+def test_rdna_prefill_replay(nano_experts, monkeypatch):
+    """Compare graph replay on new routes with the original Triton path."""
+    pytest.importorskip("flydsl")
+    from vllm.models.mistral.mistral_large5.amd import rdna_mxfp4 as rdna
+
+    backend = rdna._flydsl_prefill()
+    assert backend is not None
+    launches = []
+
+    def record(fn):
+        def checked(*args):
+            assert fn(*args)
+            launches.append(fn.__name__)
+            return True
+
+        monkeypatch.setattr(backend, fn.__name__, checked)
+
+    record(backend.flydsl_prefill_matmul)
+    record(backend.flydsl_sum_top10)
+    torch.manual_seed(42)
+    tokens = 131
+    x = torch.randn(tokens, 768, device="cuda", dtype=torch.bfloat16)
+    ids = torch.randint(512, (tokens, 10), device="cuda", dtype=torch.int32)
+    weights = torch.rand(tokens, 10, device="cuda").softmax(-1)
+    args = (x, *nano_experts, ids, weights, 10.0)
+    out = torch.empty_like(x)
+    assert rdna.rdna_mxfp4_experts(*args, output=out) is out
+    assert launches == ["flydsl_prefill_matmul"] * 2 + ["flydsl_sum_top10"]
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        rdna.rdna_mxfp4_experts(*args, output=out)
+    monkeypatch.setattr(rdna, "_flydsl_prefill", lambda: None)
+    for shared in (0, 5, 10):
+        ids[:, :shared] = torch.arange(shared, device="cuda")
+        ids[-1].fill_(-1)
+        x.normal_()
+        out.fill_(float("nan"))
+        graph.replay()
+        expected = rdna.rdna_mxfp4_experts(*args)
+        assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(not rdna_decode.GFX1151, reason="requires gfx1151")
+def test_rdna_prefill_fallbacks(monkeypatch):
+    pytest.importorskip("flydsl")
+    from vllm.models.mistral.mistral_large5.amd import rdna_mxfp4_prefill as p
+
+    assert p.flydsl_prefill_block_size(4096, 768, 768, 4096) == 64
+    assert p.flydsl_prefill_block_size(4096, 736, 736, 4096) is None
+    assert p.flydsl_prefill_block_size(4032, 768, 768, 4032) is None
+
+    def check(blocks, clamp):
+        def empty(*shape, dtype=torch.int32):
+            return torch.empty(shape, device="meta", dtype=dtype)
+
+        return p.flydsl_prefill_matmul(
+            empty(64, 768, dtype=torch.bfloat16),
+            empty(512, 4096, 384, dtype=torch.uint8),
+            empty(512, 4096, 24, dtype=torch.uint8),
+            empty(640, 4096, dtype=torch.bfloat16),
+            empty(64, 10),
+            empty(64, 10, dtype=torch.float32),
+            empty(blocks * 64),
+            empty(blocks),
+            empty(1),
+            clamp,
+            False,
+        )
+
+    assert not check(65536, 10.0)
+    assert not check(512, 0.0)
+    monkeypatch.setattr(p, "_MAX_BUF_BYTES", 1)
+    assert not check(512, 10.0)
+
+
+@pytest.mark.parametrize("tokens", [1, 17, 49])
 def test_rdna_routed_activation_rounds_before_square(rdna, tokens):
     from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import rdna_mxfp4_experts
 

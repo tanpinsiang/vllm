@@ -29,6 +29,17 @@ def _flydsl_decode():
     return flydsl_decode_matmul
 
 
+@functools.cache
+def _flydsl_prefill():
+    if not GFX1151:
+        return None
+    try:
+        from vllm.models.mistral.mistral_large5.amd import rdna_mxfp4_prefill
+    except ImportError:
+        return None
+    return rdna_mxfp4_prefill
+
+
 @triton.jit
 def _scale(scales):
     # E8M0 exponent zero represents the FP32 subnormal 2**-127.
@@ -346,6 +357,7 @@ def rdna_mxfp4_experts(
             topk_ids, groups, routes, triton.next_power_of_2(routes), num_warps=1
         )
     decode = tokens <= 16 or groups is not None
+    prefill = None
     if not decode:
         bm, bn, bk = 16, 64, 64
         if GFX1151:
@@ -353,6 +365,15 @@ def rdna_mxfp4_experts(
                 bm = 64
             elif routes >= 16 * w1.shape[0]:
                 bm = 32
+            if tokens >= 49 and clamp_scale > 0:
+                prefill = _flydsl_prefill()
+                if prefill is not None:
+                    n = w1.shape[1]
+                    tile = prefill.flydsl_prefill_block_size(n, hidden, w2.shape[1], n)
+                    if tile is None:
+                        prefill = None
+                    else:
+                        bm = tile
         sorted_ids, expert_ids, num_padded = moe_align_block_size(
             topk_ids.clamp_min(0), bm, w1.shape[0], pad_sorted_ids=True
         )
@@ -374,6 +395,20 @@ def rdna_mxfp4_experts(
                 down,
                 groups=groups,
             )
+            return out
+        if prefill is not None and prefill.flydsl_prefill_matmul(
+            a,
+            w,
+            scales,
+            out,
+            topk_ids,
+            topk_weights,
+            sorted_ids,
+            expert_ids,
+            num_padded,
+            clamp_scale,
+            down,
+        ):
             return out
         n_tiles = triton.cdiv(n, bn)
         n_first = GFX1151 and blocks <= 65535
@@ -404,4 +439,9 @@ def rdna_mxfp4_experts(
 
     act = matmul(x.contiguous(), w1, s1, False)
     down = matmul(act, w2, s2, True)
+    if prefill is not None and topk == 10 and x.dtype == torch.bfloat16:
+        if output is None:
+            output = x.new_empty(x.shape)
+        if prefill.flydsl_sum_top10(down, tokens, hidden, output):
+            return output
     return reduce_experts(down, x, topk, output, GFX1151 and decode)
