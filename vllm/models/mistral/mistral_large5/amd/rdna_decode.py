@@ -6,6 +6,7 @@ import functools
 
 import torch
 
+from vllm import envs
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.op import exp
 from vllm.triton_utils import tl, tldevice, triton
@@ -22,6 +23,7 @@ if current_platform.is_rocm():
     GFX1151 = on_gfx1151()
     GFX1201 = on_gfx1201()
 
+INVARIANT = GFX1201 and envs.VLLM_ROCM_RDNA_INVARIANT
 USE_FUSED_DECODE = RDNA4 or GFX1151 or GFX950
 MAX_DECODE_TOKENS = 160 if GFX950 else (48 if GFX1201 else 16)
 

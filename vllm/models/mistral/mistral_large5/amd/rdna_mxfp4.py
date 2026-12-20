@@ -12,6 +12,7 @@ from vllm.model_executor.layers.fused_moe.experts.ocp_mx_routed_dequant import (
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
+from vllm.models.mistral.mistral_large5.amd import rdna_decode
 from vllm.models.mistral.mistral_large5.amd.rdna_decode import (
     GFX1151,
     GFX1201,
@@ -254,6 +255,7 @@ def _expert_matmul(
     BK: tl.constexpr,
     N_FIRST: tl.constexpr,
     SCALED: tl.constexpr,
+    ROTATE: tl.constexpr,
 ):
     # Neighboring N tiles share the same gathered activation rows.
     block = tl.program_id(1 if N_FIRST else 0)
@@ -266,7 +268,11 @@ def _expert_matmul(
     n = tl.program_id(0 if N_FIRST else 1) * BN + tl.arange(0, BN)
     wr = expert.to(tl.int64) * N + n
     acc = tl.zeros((BM, BN), tl.float32)
-    for start in range(0, K, BK):
+    for i in range(0, K, BK):
+        start = i
+        if ROTATE:
+            group = tl.program_id(0) * BN // 128
+            start = (start + group * 256) % K
         k = start + tl.arange(0, BK)
         x = tl.load(
             a + rows[:, None] * K + k[None, :],
@@ -366,7 +372,8 @@ def rdna_mxfp4_experts(
     if (
         nano
         and width == 2048
-        and 5 <= tokens <= MAX_DECODE_TOKENS
+        and (rdna_decode.INVARIANT or tokens >= 5)
+        and tokens <= MAX_DECODE_TOKENS
         and clamp_scale > 0
         and x.dtype == torch.bfloat16
         and topk_ids.dtype == torch.int32
@@ -422,7 +429,7 @@ def rdna_mxfp4_experts(
         if (
             nano
             and width == 2048
-            and tokens >= 64
+            and (rdna_decode.INVARIANT or tokens >= 64)
             and w1.shape == (512, 2048, 384)
             and s1.shape == (512, 2048, 24)
             and w2.shape == (512, 768, 1024)
@@ -493,6 +500,7 @@ def rdna_mxfp4_experts(
             bk,
             n_first,
             nano,
+            rdna_decode.INVARIANT and nano and width == 2048 and down,
             num_warps=min(4, bn // 16),
         )
         return out

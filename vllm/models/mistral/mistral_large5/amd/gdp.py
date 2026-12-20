@@ -437,6 +437,12 @@ class MistralGDPAttention(GatedDeltaNetAttention):
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         return self.state_dtype(self.model_config.dtype, self.cache_config)
 
+    def get_prefill_chunk_alignment(self) -> int:
+        # A split inside the 16-token GDP tile changes the recurrent state.
+        if rdna_decode.INVARIANT and self.local_v_heads == 12:
+            return 16
+        return super().get_prefill_chunk_alignment()
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
         # The GDN base assumes equally sized Q and K and no repeated V.
         spec = MambaBase.get_kv_cache_spec(self, vllm_config)
@@ -506,6 +512,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 query_start_loc=starts,
                 max_query_len=slots.size(1),
                 out=torch.empty_like(mixed_qkv),
+            )
+        if out is None and rdna_decode.INVARIANT:
+            out = mixed_qkv.new_empty(
+                mixed_qkv.shape[0], self.local_v_heads, self.head_v_dim
             )
         max_tokens = rdna_decode.MAX_DECODE_TOKENS
         if accepted is not None and rdna_decode.GFX1151:

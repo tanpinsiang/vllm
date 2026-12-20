@@ -7,7 +7,8 @@ import functools
 import torch
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
@@ -130,17 +131,34 @@ def _skinny_gemm(
     BK: tl.constexpr,
     PANEL: tl.constexpr,
     SPLIT_K: tl.constexpr,
+    STAGGER: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     rows = tl.arange(0, BM)
-    cols = pid * BN + tl.arange(0, BN)
+    if STAGGER:
+        # Group 16-column tiles with the same K start.
+        col = tl.arange(0, BN)
+        cols = (
+            pid // STAGGER * (STAGGER * BN)
+            + pid % STAGGER * 16
+            + col // 16 * (STAGGER * 16)
+            + col % 16
+        )
+        rows += tl.program_id(2) * BM
+    else:
+        cols = pid * BN + tl.arange(0, BN)
     if N * STRIDE_W >= 2**31:
         cols = cols.to(tl.int64)
         pid = pid.to(tl.int64)
     acc = tl.zeros((BM, BN), tl.float32)
     for i in range(K // BK // SPLIT_K):
         # Stagger packed rows across memory channels. BF16 rows are padded.
-        if SPLIT_K > 1:
+        if STAGGER:
+            # Match the per-column FlyDSL K order, including split boundaries.
+            steps: tl.constexpr = K // BK // SPLIT_K
+            step = (i + (pid % STAGGER) * (steps // STAGGER)) % steps
+            start = tl.program_id(1) * (K // SPLIT_K) + step * BK
+        elif SPLIT_K > 1:
             start = (i * SPLIT_K + tl.program_id(1)) * BK
         else:
             start = i * BK if S is None else ((i + pid) % (K // BK)) * BK
@@ -153,17 +171,29 @@ def _skinny_gemm(
             tile = tl.reshape(_expand_mxfp8(packed, s), (BK // 32, BN, 32))
             w = tl.reshape(tl.permute(tile, 1, 0, 2), (BN, BK))
         else:
-            w = tl.load(W + cols[:, None] * STRIDE_W + k[None, :])
+            w_ptr = W + cols[:, None] * STRIDE_W + k[None, :]
+            if N % (BN * max(STAGGER, 1)):
+                w = tl.load(w_ptr, cols[:, None] < N, 0)
+            else:
+                w = tl.load(w_ptr)
             if S is not None:
                 groups = start // 32 + tl.arange(0, BK // 32)
-                s = tl.load(S + cols[:, None] * (K // 32) + groups[None, :])
+                s_ptr = S + cols[:, None] * (K // 32) + groups[None, :]
+                if N % (BN * max(STAGGER, 1)):
+                    s = tl.load(s_ptr, cols[:, None] < N, 0)
+                else:
+                    s = tl.load(s_ptr)
                 w = _expand_mxfp8(w, s)
         acc = tl.dot(x, tl.trans(w), acc)
     if SPLIT_K > 1:
         Out += tl.program_id(1) * m * N
     elif Bias is not None:
-        acc += tl.load(Bias + cols)[None, :]
-    tl.store(Out + rows[:, None] * N + cols[None, :], acc, rows[:, None] < m)
+        acc += tl.load(Bias + cols, cols < N, 0)[None, :]
+    tl.store(
+        Out + rows[:, None] * N + cols[None, :],
+        acc,
+        (rows[:, None] < m) & (cols[None, :] < N),
+    )
 
 
 def _use_skinny_gemm(m: int, n: int, k: int, *, head: bool) -> bool:
@@ -221,6 +251,54 @@ def _reduce_splits(Partial, Bias, Out, m, N: tl.constexpr, SPLITS: tl.constexpr)
     tl.store(Out + i, acc, i < m * N)
 
 
+def _use_decode_wmma(m: int) -> bool:
+    # Avoid compiling a FlyDSL specialization for every short prompt. Logits
+    # run outside the forward context and use only the sampled rows.
+    return m <= 48 and (
+        not is_forward_context_available()
+        or get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+    )
+
+
+def _wide_wmma(x, weight, scales, bias, head, stagger, splits):
+    n, k = weight.shape
+    m = x.numel() // k
+    y = x.new_empty((*x.shape[:-1], n), dtype=torch.float32 if head else torch.bfloat16)
+    out = x.new_empty((splits, m, n), dtype=torch.float32) if splits > 1 else y
+    # All K partitions and rotation offsets are multiples of 64.
+    if scales is not None:
+        bm, bn = 128, 32
+    elif n >= 3072:
+        bm, bn = 64, 128
+    else:
+        bm, bn = 128, 64
+    blocks = triton.cdiv(n, bn * stagger) * stagger
+    _skinny_gemm[(blocks, splits, triton.cdiv(m, bm))](
+        x.contiguous(),
+        weight.view(torch.uint8) if scales is not None else weight,
+        scales,
+        bias,
+        out,
+        m,
+        n,
+        k,
+        weight.stride(0),
+        bm,
+        bn,
+        64,
+        False,
+        splits,
+        stagger,
+        num_warps=4,
+        num_stages=2,
+    )
+    if splits > 1:
+        _reduce_splits[(triton.cdiv(m * n, 256),)](
+            out, bias, y, m, n, splits, num_warps=2
+        )
+    return y
+
+
 def use_rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> bool:
     return (
         (_ON_GFX1151 or _RDNA4)
@@ -243,6 +321,11 @@ def use_rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> bool:
 
 
 def rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+    if _ON_GFX1201 and envs.VLLM_ROCM_RDNA_INVARIANT:
+        from .rdna_bf16_wmma import bf16_linear
+
+        if (out := bf16_linear(x, weight, head=True)) is not None:
+            return out
     if not use_rdna_bf16_logits(x, weight):
         return None
     if envs.VLLM_ROCM_LOSSLESS_PACK:
@@ -352,6 +435,25 @@ def _expand_weights(W, S, Out, BLOCK_K: tl.constexpr):
 _WMMA_ROWS: dict[tuple[torch.device, int, int, torch.dtype | None, bool], set[int]] = {}
 
 
+_TP2_SHAPES = {
+    (512, 3072),
+    (2048, 3072),
+    (2560, 3072),
+    (6144, 3072),
+    (3072, 2048),
+    (3072, 6144),
+}
+
+
+def _fixed_wmma(n: int, k: int, panel: bool) -> bool:
+    return (
+        _ON_GFX1201
+        and envs.VLLM_ROCM_RDNA_INVARIANT
+        and not panel
+        and (n, k) in _TP2_SHAPES
+    )
+
+
 def _wmma_rows(n: int, k: int, panel: bool) -> range:
     mode = envs.VLLM_ROCM_MXFP8_WMMA
     if (
@@ -384,6 +486,8 @@ def _prepare_wmma(layer: torch.nn.Module) -> None:
     bias = getattr(layer, "bias", None)
     n, k = weight.shape
     panel = n < 12288 and hasattr(layer, "panel_weight")
+    if _fixed_wmma(n, k, panel):
+        return
     rows = _wmma_rows(n, k, panel)
     if not rows or not weight.is_cuda:
         return
@@ -458,6 +562,15 @@ def _rdna_mxfp8_linear(
     # actual token count inside the op, including during HIP graph capture.
     n, k = weight.shape
     m = x.numel() // k
+    if m and _fixed_wmma(n, k, panel_weight is not None):
+        from .rdna_wmma import _select_config, flydsl_mxfp8_wmma
+
+        if _use_decode_wmma(m):
+            y = flydsl_mxfp8_wmma(x, weight, scales, bias)
+            if y is not None:
+                return y
+        _, stagger, _, splits = _select_config(m, n, k, False)
+        return _wide_wmma(x, weight, scales, bias, False, stagger, splits)
     if 8 <= m <= 48:
         # Wide panels use a different (32-column) K stagger.
         panel = n < 12288 and panel_weight is not None

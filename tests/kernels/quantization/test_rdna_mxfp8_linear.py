@@ -67,6 +67,14 @@ def _dense_wmma(
     )
 
 
+def _uses_flydsl_order(device, m, n, k):
+    from vllm.model_executor.kernels.linear.mxfp8 import rdna
+
+    # Fixed-order projections bypass the per-row warm-up cache.
+    key = (device, n, k, None, False)
+    return rdna._fixed_wmma(n, k, False) or m in rdna._WMMA_ROWS.get(key, ())
+
+
 def _wmma_reference(x, dense):
     # WMMA rounds differently from scalar FP32. Preserve the kernel's K order
     # while multiplying independently dequantized BF16 weights.
@@ -74,7 +82,7 @@ def _wmma_reference(x, dense):
 
     n, k = dense.shape
     m = x.numel() // k
-    if m in rdna._WMMA_ROWS.get((x.device, n, k, None, False), ()):
+    if _uses_flydsl_order(x.device, m, n, k):
         from vllm.model_executor.kernels.linear.mxfp8.rdna_wmma import _select_config
 
         _, stagger, _, splits = _select_config(m, n, k, False)
@@ -154,7 +162,6 @@ def test_rdna_mxfp8_linear(k):
 @pytest.mark.parametrize("k", [2048, 3072, 4096])
 @pytest.mark.parametrize("m", [4, 8, 12, 24, 48])
 def test_rdna_mxfp8_decode_rows(k, m):
-    from vllm.model_executor.kernels.linear.mxfp8 import rdna
     from vllm.platforms.rocm import on_gfx1151
 
     # Exercise decode tiles with general BF16 inputs. Permit only
@@ -169,9 +176,7 @@ def test_rdna_mxfp8_decode_rows(k, m):
     dense = dequant_mxfp8_to_bf16(w, s)
     layer, kernel = _linear(w, s)
     actual = kernel.apply_weights(layer, x)
-    if (on_gfx1151() and m > 8) or m in rdna._WMMA_ROWS.get(
-        (x.device, n, k, None, False), ()
-    ):
+    if (on_gfx1151() and m > 8) or _uses_flydsl_order(x.device, m, n, k):
         expected = _wmma_reference(x, dense)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         return
@@ -529,3 +534,59 @@ def test_rdna_bf16_prefill_fallback():
     ):
         out = rocm_unquantized_gemm_impl(a, b, c)
         torch.testing.assert_close(out, F.linear(a, b, c), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "n,k,mx",
+    [
+        (9216, 3072, False),
+        (3072, 768, False),
+        (768, 3072, False),
+        (48, 3072, False),
+        (132, 3072, False),
+        (131072, 3072, False),
+        (512, 3072, True),
+        (2048, 3072, True),
+        (2560, 3072, True),
+        (6144, 3072, True),
+        (3072, 2048, True),
+        (3072, 6144, True),
+    ],
+)
+def test_gfx1201_tp2_invariant_linear(monkeypatch, n, k, mx):
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.model_executor.kernels.linear.mxfp8 import rdna
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+
+    if not rdna._ON_GFX1201:
+        pytest.skip("requires gfx1201")
+    pytest.importorskip("flydsl")
+    monkeypatch.setattr(rdna.envs, "VLLM_ROCM_RDNA_INVARIANT", True)
+    torch.manual_seed(301)
+    x = torch.randn(257, k, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    head = n == 131072
+    if mx:
+        weight = weight.to(torch.float8_e4m3fn)
+        scales = torch.randint(119, 128, (n, k // 32), device="cuda", dtype=torch.uint8)
+
+    def apply(rows):
+        if mx:
+            return rdna._rdna_mxfp8_linear(rows, weight, scales, None)
+        if head:
+            return rdna.rdna_bf16_logits(rows, weight)
+        return rocm_unquantized_gemm_impl(rows, weight)
+
+    x[4].zero_()
+    x[4, k - 9] = 1
+    ref = apply(x)
+    assert ref.dtype == (torch.float32 if head else torch.bfloat16)
+    expanded = dequant_mxfp8_to_bf16(weight, scales) if mx else weight
+    assert torch.equal(ref[4], expanded[:, k - 9].to(ref.dtype))
+    for m in (1, 4, 5, 8, 9, 12, 24, 48, 49, 92, 129):
+        out = apply(x[3 : 3 + m])
+        assert torch.equal(out.view(torch.uint8), ref[3 : 3 + m].view(torch.uint8)), m
+
+    with override_forward_context(ForwardContext({}, {}, {})):
+        assert not rdna._use_decode_wmma(29)
+        assert torch.equal(apply(x[3:32]), ref[3:32])
