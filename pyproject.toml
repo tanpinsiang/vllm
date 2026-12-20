@@ -292,6 +292,8 @@ thw = "thw"
 tpos = "tpos"
 subtile = "subtile"
 HSA = "HSA"
+# AMD buffer instruction offset enable
+offen = "offen"
 setp = "setp"
 CPY = "CPY"
 thr = "thr"

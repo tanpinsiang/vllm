@@ -517,6 +517,22 @@ def rocm_unquantized_gemm_impl(
 
     cu_count = num_compute_units()
 
+    if (
+        on_gfx950()
+        and cu_count == 256
+        and bias is None
+        and n in (4, 12, 16, 24, 32, 48, 64)
+        and (m, k) in ((768, 3072), (3072, 768), (3072, 1536), (132, 3072))
+        and x.dtype == weight.dtype == torch.bfloat16
+        and envs.VLLM_MISTRAL_BF16_FLYDSL
+        and envs.VLLM_ROCM_USE_SKINNY_GEMM
+        and rocm_aiter_ops.is_tgemm_enabled()
+    ):
+        from vllm.models.mistral.mistral_large5.amd.flydsl_exact_bf16 import try_linear
+
+        if (out := try_linear(x, weight)) is not None:
+            return out
+
     _, fits_wvsplitkrc = wvsplitkrc_dispatch(n, k, m, cu_count)
 
     skinny_operands_compatible = weight.is_contiguous() and (

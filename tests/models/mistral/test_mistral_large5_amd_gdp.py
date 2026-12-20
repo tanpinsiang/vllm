@@ -380,3 +380,64 @@ def test_gfx1201_chunk_prefill(monkeypatch):
     old = gdp.gated_delta_net_prefill(*args)
     for x, y in zip(actual, old):
         assert (x.float() - y.float()).norm() < 0.01 * y.float().norm()
+
+
+@needs_rocm
+@pytest.mark.parametrize(
+    "k,widths,rows",
+    [
+        (3072, (9216, 48), (4,)),
+        (3072, (18432, 96), (4, 16, 24, 32, 48, 64)),
+        (1536, (3072,), (4, 16, 48, 64)),
+        (768, (3072,), (4, 12, 16, 24, 32, 48, 64)),
+        (3072, (768,), (4, 12, 16, 24, 32, 48, 64)),
+        (3072, (132,), (12, 16, 24, 32, 48, 64)),
+    ],
+)
+@torch.inference_mode()
+def test_gfx950_bf16_projection_bytes(monkeypatch, k, widths, rows):
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.utils.platform_utils import num_compute_units
+
+    if not (
+        gdp.rdna_decode.GFX950
+        and rocm_aiter_ops.is_tgemm_enabled()
+        and num_compute_units() == 256
+    ):
+        pytest.skip("requires MI355X with AITER linear enabled")
+
+    from vllm.models.mistral.mistral_large5.amd.flydsl_exact_bf16 import (
+        try_gdp,
+        try_linear,
+    )
+
+    torch.manual_seed(246)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        weights = [
+            torch.randn(n, k, device="cuda", dtype=torch.bfloat16) for n in widths
+        ]
+        project = try_gdp if len(weights) == 2 else try_linear
+        for m in (1, *rows):
+            x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+            monkeypatch.setenv("VLLM_MISTRAL_BF16_FLYDSL", "1")
+            assert (project(x, *weights) is None) == (m == 1)
+            if m == 1:
+                for w in weights:
+                    rocm_unquantized_gemm_impl(x, w)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+                if len(weights) == 2:
+                    outputs = torch.ops.vllm.ml5_gdp_projections(x, *weights)
+                else:
+                    outputs = (
+                        torch.ops.vllm.rocm_unquantized_gemm(x, weights[0], None),
+                    )
+            x.normal_()
+            for out in outputs:
+                out.fill_(float("nan"))
+            graph.replay()
+            monkeypatch.setenv("VLLM_MISTRAL_BF16_FLYDSL", "0")
+            for out, w in zip(outputs, weights, strict=True):
+                ref = rocm_unquantized_gemm_impl(x, w)
+                assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8))
