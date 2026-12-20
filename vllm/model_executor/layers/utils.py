@@ -495,7 +495,14 @@ def rocm_unquantized_gemm_impl(
 
         return linear_batch_invariant(x, weight, bias)
 
-    from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_rdna4
+    from vllm.platforms.rocm import (
+        on_gfx1x,
+        on_gfx9,
+        on_gfx11,
+        on_gfx950,
+        on_gfx1151,
+        on_rdna4,
+    )
 
     n = x.numel() // x.size(-1)
     m = weight.shape[0]
@@ -621,6 +628,10 @@ def rocm_unquantized_gemm_impl(
 
         if (out := try_gemm(x, weight, matmul=True)) is not None:
             return out
+    if n >= 2048 and bias is None and on_gfx1151():
+        from vllm.model_executor.kernels.linear.mxfp8.rdna import rdna_bf16_prefill
+
+        return rdna_bf16_prefill(x, weight)
     return torch.nn.functional.linear(x, weight, bias)
 
 
