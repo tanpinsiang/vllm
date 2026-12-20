@@ -186,6 +186,7 @@ if TYPE_CHECKING:
     VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL: bool = False
     VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS: bool = False
     VLLM_ROCM_ML5_MTP2_GATHER_WARMUP: bool = False
+    VLLM_ROCM_ML5_MTP1_WARMUP_64: bool = False
     VLLM_ROCM_ML5_OVERLAP_64: bool = False
     VLLM_ROCM_ML5_OVERLAP_128: bool = False
     VLLM_ROCM_ML5_GDP_PREFILL: bool = False
@@ -1577,6 +1578,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Warm gfx950 TP1 indexer gathers on the final MTP2 KV cache.
     "VLLM_ROCM_ML5_MTP2_GATHER_WARMUP": lambda: (
         os.getenv("VLLM_ROCM_ML5_MTP2_GATHER_WARMUP", "0").lower() in ("true", "1")
+    ),
+    # Cover single-draft TP1 verification at higher concurrency on gfx950.
+    "VLLM_ROCM_ML5_MTP1_WARMUP_64": lambda: (
+        os.getenv("VLLM_ROCM_ML5_MTP1_WARMUP_64", "0").lower() in ("true", "1")
     ),
     # Allow up to 64 routed rows on the gfx950 single-GPU MoE side stream.
     "VLLM_ROCM_ML5_OVERLAP_64": lambda: (

@@ -763,6 +763,13 @@ def _warmup_mistral_mtp(
             (n, (512, 1024, 2048, 8192)[(n - 1) // 4] + n % 2, contexts.get(n, 8))
             for n in range(1, min(17, model_runner.max_num_reqs))
         ]
+        if envs.VLLM_ROCM_ML5_MTP1_WARMUP_64 and config.num_scheduled_spec_tokens == 1:
+            # Cover both 128x128 and 128x256 MXFP8 remainder tiles.
+            prefills = {17: 12288, 18: 11264}
+            batches.extend(
+                (n, prefills.get(n, 1024 + n % 2), 8)
+                for n in range(17, min(65, model_runner.max_num_reqs))
+            )
     elif (
         parallel.world_size_across_dp == parallel.tensor_parallel_size == 2
         and config.num_scheduled_spec_tokens == 3
