@@ -10,6 +10,7 @@ from weakref import WeakMethod
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm import envs
 from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
     _FP8_MAX,
     _TINY,
@@ -58,7 +59,11 @@ from vllm.model_executor.model_loader.reload.layerwise import (
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.models.mistral.mistral_large5.amd import is_rdna
 from vllm.models.mistral.mistral_large5.amd.mlp import clamped_relu2
-from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX950, MAX_DECODE_TOKENS
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import (
+    GFX950,
+    GFX1151,
+    MAX_DECODE_TOKENS,
+)
 from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import (
     _activate,
     rdna_mxfp4_experts,
@@ -452,6 +457,21 @@ class MistralMxfp4FlydslExperts(MistralMxfp4TritonExperts):
 class MistralMxfp4RdnaExperts(MistralMxfp4TritonExperts):
     run_experts = staticmethod(rdna_mxfp4_experts)
 
+    def prepare_w2(self, weight: torch.Tensor, scales: torch.Tensor) -> None:
+        # Reset the bound kernel on reload, including a failed repack.
+        self.run_experts = rdna_mxfp4_experts
+        try:
+            from .rdna_mxfp4_zskip_gfx1151 import repack_w2_k_major, try_w2
+
+            packed, packed_scales = repack_w2_k_major(weight, scales)
+        except (ImportError, torch.OutOfMemoryError):
+            return
+
+        def run_w2(a, out, ids, weights, groups):
+            return try_w2(a, packed, packed_scales, out, ids, weights, groups)
+
+        self.run_experts = partial(rdna_mxfp4_experts, try_w2=run_w2)
+
     @staticmethod
     def _supports_current_device() -> bool:
         return is_rdna()
@@ -619,6 +639,16 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
             self.moe_kernel = mk.FusedMoEKernel(
                 MoEPrepareAndFinalizeNoDPEPModular(),
                 self.experts_cls(self.moe, self.moe_quant_config),
+            )
+        if (
+            GFX1151
+            and envs.VLLM_MISTRAL_GFX1151_W2_ZSKIP
+            and self.moe.moe_backend == "auto"
+            and (e, h, i, self.moe.experts_per_token) == (512, 768, 4096, 10)
+            and isinstance(self.moe_kernel.fused_experts, MistralMxfp4RdnaExperts)
+        ):
+            self.moe_kernel.fused_experts.prepare_w2(
+                layer.w2_weight, layer.w2_weight_scale
             )
         layer._already_called_process_weights_after_loading = True
 

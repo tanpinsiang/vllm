@@ -3,6 +3,7 @@
 """Packed W4A16 routed experts for Mistral Large 5 on RDNA."""
 
 import functools
+from collections.abc import Callable
 
 import torch
 
@@ -358,6 +359,7 @@ def rdna_mxfp4_experts(
     clamp_scale: float,
     *,
     output: torch.Tensor | None = None,
+    try_w2: Callable[..., bool] | None = None,
 ) -> torch.Tensor:
     tokens, hidden = x.shape
     if not tokens:
@@ -470,6 +472,17 @@ def rdna_mxfp4_experts(
         dtype = torch.float32 if down else x.dtype
         out = torch.empty((routes, n), device=x.device, dtype=dtype)
         if decode:
+            if (
+                try_w2 is not None
+                and GFX1151
+                and down
+                and tokens == 4
+                and groups is not None
+                and a.dtype == torch.bfloat16
+                and topk_weights.dtype == torch.float32
+                and try_w2(a, out, topk_ids, topk_weights, groups)
+            ):
+                return out
             _decode_matmul(
                 a,
                 w,

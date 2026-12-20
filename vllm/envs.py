@@ -169,6 +169,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_MHA: bool = True
     VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: bool = False
     VLLM_ROCM_ML5_INDEXER_PREFILL: Literal["off", "cached", "sampled"] = "off"
+    VLLM_MISTRAL_GFX1151_W2_ZSKIP: bool = False
     VLLM_ROCM_ML5_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_WIDE_PREFILL: bool = False
     VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL: bool = False
@@ -1500,6 +1501,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gfx1201 TP2. Auto uses PCIe push or mapped host memory up to 512 KiB.
     "VLLM_ROCM_RDNA_ALLREDUCE": env_with_choices(
         "VLLM_ROCM_RDNA_ALLREDUCE", "off", ["off", "auto", "push", "shm"]
+    ),
+    # Prepare exact-zero skipping for grouped four-row gfx1151 W2.
+    "VLLM_MISTRAL_GFX1151_W2_ZSKIP": lambda: (
+        os.getenv("VLLM_MISTRAL_GFX1151_W2_ZSKIP", "0").lower() in ("true", "1")
     ),
     # Fuse the width-four causal convolution into the gfx1151 GDP prefill.
     "VLLM_ROCM_ML5_GDP_PREFILL": lambda: (
