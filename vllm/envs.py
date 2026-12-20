@@ -179,6 +179,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: bool = False
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
+    VLLM_MISTRAL_WIDE_RES_FLYDSL: bool = True
     VLLM_ROCM_LOSSLESS_PACK: bool = False
     VLLM_ROCM_MXFP8_WMMA: str = "auto"
     VLLM_ROCM_FP8_PADDING: bool = True
@@ -1556,6 +1557,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # By default is enabled.
     "VLLM_ROCM_USE_AITER_TRITON_GEMM": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_TRITON_GEMM", "True").lower() in ("true", "1")
+    ),
+    "VLLM_MISTRAL_WIDE_RES_FLYDSL": lambda: (
+        os.getenv("VLLM_MISTRAL_WIDE_RES_FLYDSL", "1").lower() in ("true", "1")
     ),
     # Retain lossless bf16x12 decode copies on gfx1151 and gfx1201.
     "VLLM_ROCM_LOSSLESS_PACK": lambda: (

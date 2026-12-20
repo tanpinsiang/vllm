@@ -289,3 +289,81 @@ def test_mtp_prefix_masks_truncated_logits():
     torch.testing.assert_close(logits[:, :4], hidden_states)
     assert logits.size(1) == 8
     assert torch.isneginf(logits[:, 4:]).all()
+
+
+@torch.inference_mode()
+def test_gfx950_wide_residual_bytes():
+
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        _mxfp8_e4m3_quantize_triton as quantize,
+    )
+    from vllm.models.mistral.mistral_large5.amd.wide_residual import FUSED_WIDE
+
+    if not FUSED_WIDE:
+        pytest.skip("requires gfx950 with AITER and fused residuals")
+    import aiter
+
+    torch.manual_seed(130)
+    with set_current_vllm_config(VllmConfig()), torch.cuda.stream(torch.cuda.Stream()):
+        attn, ffn, reader, short = (
+            WideResidualConnection(3, 0.1).cuda() for _ in range(4)
+        )
+        eps = 1e-5
+        norm, other = (
+            RMSNorm(3072, eps=eps, dtype=torch.bfloat16).cuda() for _ in range(2)
+        )
+        for layer in (attn, ffn, reader, short, norm, other):
+            for param in layer.parameters():
+                param.normal_()
+
+        # Returning the intermediate attention write would add a BF16 rounding
+        # boundary absent from the compiled decoder.
+        @torch.compile(fullgraph=True, options={"deterministic": True})
+        def incumbent(s, x, a, b):
+            h = attn.write(s, x)
+            return ffn.read(h), ffn.write(h, a + b)
+
+        def fused(s, x, a, b):
+            h, mixed, _, _ = attn.write_read_norm(s, x, None, ffn, norm, ffn=True)
+            streams, y, _, z = ffn.write_read_norm(
+                h, a, b, reader, norm, shortcut=short, shortcut_norm=other
+            )
+            draft = torch.ops.vllm.ml5_draft_norm_quant(x, norm.weight, eps)
+            added = torch.ops.vllm.ml5_draft_add_norm(a, b, x, norm.weight, eps)
+            return mixed, streams, y, z, *draft, *added
+
+        for rows in (4, 1, 32, 64, 512):
+            inputs = [
+                torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+                for width in (9216, 3072, 3072, 3072)
+            ]
+            if rows == 4:
+                for t in inputs:
+                    torch._dynamo.mark_dynamic(t, 0)
+            fused(*inputs)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+                outputs = fused(*inputs)
+            for t in inputs:
+                t.normal_()
+            graph.replay()
+            _, x, a, b = inputs
+            mixed, streams = incumbent(*inputs)
+            y, z = reader.read_normed_pair(streams, norm, short, other)
+            draft = aiter.rms_norm(x, norm.weight, eps)
+            out, residual = torch.empty_like(a), torch.empty_like(x)
+            aiter.rmsnorm2d_fwd_with_add(out, a + b, x, residual, norm.weight, eps, 0)
+            expected = (
+                aiter.rms_norm(mixed, norm.weight, eps),
+                streams,
+                y,
+                z,
+                draft,
+                *quantize(draft),
+                out,
+                residual,
+            )
+            for got, ref in zip(outputs, expected, strict=True):
+                assert torch.equal(got.view(torch.uint8), ref.view(torch.uint8))
