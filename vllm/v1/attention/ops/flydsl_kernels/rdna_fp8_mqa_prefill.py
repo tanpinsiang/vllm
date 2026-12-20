@@ -203,7 +203,8 @@ def _decode_k16_to_wmma_pair(v4, half):
 
 
 @functools.cache
-def _build_mqa_prefill_gfx1151(CONTIG_W: bool):
+def _build_mqa_prefill_gfx1151(CONTIG_W: bool, TOPK_ONLY: bool = False):
+    out_aux = 0 if TOPK_ONLY else _SLC_STORE_AUX
     BM_Q, WN, NT = 16, 8, 2
     BM_QH = BM_Q * 4
     MT = BM_QH // 16
@@ -306,8 +307,12 @@ def _build_mqa_prefill_gfx1151(CONTIG_W: bool):
                     soff_mt = fx.Int32(mt) * mt_soff_step
                     for nt in range_constexpr(NT):
                         soff = soff_mt + fx.Int32(nt * 64)
-                        _raw_store_i32(out_rsrc, voff_r01_cc, neg_inf_i32, soff)
-                        _raw_store_i32(out_rsrc, voff_r23_cc, neg_inf_i32, soff)
+                        _raw_store_i32(
+                            out_rsrc, voff_r01_cc, neg_inf_i32, soff, out_aux
+                        )
+                        _raw_store_i32(
+                            out_rsrc, voff_r23_cc, neg_inf_i32, soff, out_aux
+                        )
             else:
                 for mt in range_constexpr(MT):
                     q_base = m_blk + fx.Int32(mt * 4)
@@ -317,15 +322,21 @@ def _build_mqa_prefill_gfx1151(CONTIG_W: bool):
                         if (n_wave_g + col_loc) < n:
                             soff = soff_mt + fx.Int32(nt * 64)
                             if (q_base + half) < m:
-                                _raw_store_i32(out_rsrc, voff_r01_cc, neg_inf_i32, soff)
+                                _raw_store_i32(
+                                    out_rsrc, voff_r01_cc, neg_inf_i32, soff, out_aux
+                                )
                             if (q_base + fx.Int32(2) + half) < m:
-                                _raw_store_i32(out_rsrc, voff_r23_cc, neg_inf_i32, soff)
+                                _raw_store_i32(
+                                    out_rsrc, voff_r23_cc, neg_inf_i32, soff, out_aux
+                                )
 
         if not wg_active:
-            for ns in range(n_strip):
-                n_wave_g = n_start + ns * fx.Int32(BN) + wave * fx.Int32(NT * 16)
-                if n_wave_g < n:
-                    write_masked(n_wave_g, (n_wave_g + fx.Int32(NT * 16)) <= n)
+            # Stable top-k scans only the valid range of each row.
+            if const_expr(not TOPK_ONLY):
+                for ns in range(n_strip):
+                    n_wave_g = n_start + ns * fx.Int32(BN) + wave * fx.Int32(NT * 16)
+                    if n_wave_g < n:
+                        write_masked(n_wave_g, (n_wave_g + fx.Int32(NT * 16)) <= n)
         else:
             # Reuse the bounds for whole-wave skips and unmasked tiles.
             lo_min = in_r.select(lv, fx.Int32(0x7FFFFFFF))
@@ -588,12 +599,14 @@ def _build_mqa_prefill_gfx1151(CONTIG_W: bool):
                                         voff_r01_cc,
                                         val01.bitcast(fx.Int32),
                                         soff,
+                                        out_aux,
                                     )
                                     _raw_store_i32(
                                         out_rsrc,
                                         voff_r23_cc,
                                         val23.bitcast(fx.Int32),
                                         soff,
+                                        out_aux,
                                     )
                         else:
                             for mt in range_constexpr(MT):
@@ -629,12 +642,14 @@ def _build_mqa_prefill_gfx1151(CONTIG_W: bool):
                                             voff_r01_cc,
                                             val01.bitcast(fx.Int32),
                                             soff,
+                                            out_aux,
                                         )
                                         _raw_store_i32(
                                             out_rsrc,
                                             voff_r23_cc,
                                             val23.bitcast(fx.Int32),
                                             soff,
+                                            out_aux,
                                         )
                                     elif col_g < n:
                                         val01 = (half == fx.Int32(0)).select(
@@ -646,6 +661,7 @@ def _build_mqa_prefill_gfx1151(CONTIG_W: bool):
                                                 voff_r01_cc,
                                                 val01.bitcast(fx.Int32),
                                                 soff,
+                                                out_aux,
                                             )
                                         val23 = (half == fx.Int32(0)).select(
                                             out_vals[2], out_vals[3]
@@ -656,6 +672,7 @@ def _build_mqa_prefill_gfx1151(CONTIG_W: bool):
                                                 voff_r23_cc,
                                                 val23.bitcast(fx.Int32),
                                                 soff,
+                                                out_aux,
                                             )
 
     @flyc.jit
@@ -702,16 +719,13 @@ def _build_mqa_prefill_gfx1151(CONTIG_W: bool):
     return functools.partial(_run_compiled, launch)
 
 
-def flydsl_fp8_mqa_prefill_logits_gfx1151(
+def _supports_mqa_prefill(
     q: torch.Tensor,
     kv: tuple[torch.Tensor, torch.Tensor],
     weights: torch.Tensor,
     lo: torch.Tensor,
     hi: torch.Tensor,
-    *,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor | None:
-    """Compute exact FP32 FP8 MQA prefill indexer logits on gfx1151 via FlyDSL WMMA."""
+) -> bool:
     k, scale = kv
     if (
         not q.is_cuda
@@ -730,12 +744,11 @@ def flydsl_fp8_mqa_prefill_logits_gfx1151(
         or lo.numel() != q.shape[0]
         or hi.numel() != q.shape[0]
     ):
-        return None
+        return False
 
-    m = q.shape[0]
     n = k.shape[0]
     # Each descriptor covers just one tile. Tile bases use 64-bit addresses.
-    if (
+    return not (
         scale.dtype != torch.float32
         or weights.dtype != torch.float32
         or lo.dtype != torch.int32
@@ -754,8 +767,24 @@ def flydsl_fp8_mqa_prefill_logits_gfx1151(
                 k.stride(0),
             )
         )
-    ):
+    )
+
+
+def flydsl_fp8_mqa_prefill_logits_gfx1151(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    *,
+    topk_only: bool = False,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Compute exact FP32 FP8 MQA prefill indexer logits on gfx1151 via FlyDSL WMMA."""
+    if not _supports_mqa_prefill(q, kv, weights, lo, hi):
         return None
+    k, scale = kv
+    m, n = q.shape[0], k.shape[0]
     scale = scale.reshape(-1).contiguous()
     lo = lo.reshape(-1).contiguous()
     hi = hi.reshape(-1).contiguous()
@@ -782,7 +811,7 @@ def flydsl_fp8_mqa_prefill_logits_gfx1151(
     grid_m = (m + bm_q - 1) // bm_q
     grid_n = (n + wg_n - 1) // wg_n
 
-    fn = _build_mqa_prefill_gfx1151(weights.is_contiguous())
+    fn = _build_mqa_prefill_gfx1151(weights.is_contiguous(), topk_only)
     fn(
         q.data_ptr(),
         k.data_ptr(),

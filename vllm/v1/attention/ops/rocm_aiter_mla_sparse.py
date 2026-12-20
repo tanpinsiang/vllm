@@ -75,6 +75,48 @@ def _indexer_topk_ops(stable: bool, k: int, stride: int):
     return torch.ops._C
 
 
+def _try_gfx1151_prefill_group(
+    metadata: DeepseekV32IndexerPrefillMetadata,
+    start: int,
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    indices: torch.Tensor,
+) -> int:
+    """Consume adjacent query slices that share one KV gather, or none."""
+    from vllm.v1.attention.ops.flydsl_kernels.rdna_fused_idxtopk_prefill import (
+        try_indexer_prefill,
+    )
+
+    chunks = metadata.chunks
+    first = chunks[start]
+    end = start + 1
+    while end < len(chunks):
+        nxt = chunks[end]
+        if not (
+            nxt.skip_kv_gather
+            and nxt.total_seq_lens == first.total_seq_lens
+            and nxt.token_start == chunks[end - 1].token_end
+        ):
+            break
+        end += 1
+    rows = slice(first.token_start, chunks[end - 1].token_end)
+    lo, hi = first.cu_seqlen_ks, first.cu_seqlen_ke
+    if end > start + 1:
+        lo = torch.cat([c.cu_seqlen_ks for c in chunks[start:end]])
+        hi = torch.cat([c.cu_seqlen_ke for c in chunks[start:end]])
+    used = try_indexer_prefill(
+        q[rows],
+        kv,
+        weights[rows],
+        lo,
+        hi,
+        indices[rows, :2048],
+        sampled=envs.VLLM_ROCM_ML5_INDEXER_PREFILL == "sampled",
+    )
+    return end if used else start
+
+
 def _decode_logits_workspace(num_rows: int, max_model_len: int) -> torch.Tensor:
     from vllm.model_executor.layers.indexer_topk import RADIX_TOPK_WORKSPACE_SIZE
 
@@ -1780,7 +1822,25 @@ def rocm_aiter_sparse_attn_indexer(
         prefill_q, prefill_weights = q_fp8, weights
         if (indices := prefill_metadata.shardq_gather_indices) is not None:
             prefill_q, prefill_weights = q_fp8[indices], weights[indices]
-        for chunk in prefill_metadata.chunks:
+        fused_prefill = (
+            _ON_GFX1151
+            and envs.VLLM_ROCM_ML5_INDEXER_PREFILL != "off"
+            and envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB >= 64
+            and envs.VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL
+            and stable_topk
+            and topk_tokens == 2048
+            and candidate_blocks is None
+            and dcp_world_size == 1
+            and not pcp_chunks
+            and not pcp_partitioned
+            and prefill_metadata.shardq_gather_indices is None
+            and compress_ratio == 1
+            and find_spec("flydsl") is not None
+        )
+        consumed = 0
+        for i, chunk in enumerate(prefill_metadata.chunks):
+            if i < consumed:
+                continue
             deinterleave_idx = chunk.pcp_deinterleave_idx
             local_length = chunk.total_seq_lens
             cu_lens, token_to_seq = chunk.cu_seq_lens, chunk.token_to_seq
@@ -1844,6 +1904,17 @@ def rocm_aiter_sparse_attn_indexer(
                 k_scale = dcp_gather_kv_rows(
                     k_scale, deinterleave_idx, gathered_scale, out_scale
                 )
+            if fused_prefill:
+                consumed = _try_gfx1151_prefill_group(
+                    prefill_metadata,
+                    i,
+                    prefill_q,
+                    (k_fp8, k_scale.view(torch.float32)),
+                    prefill_weights,
+                    topk_indices_buffer,
+                )
+                if consumed > i:
+                    continue
             logits = rocm_fp8_mqa_logits(
                 prefill_q[chunk.token_start : chunk.token_end],
                 (k_fp8, k_scale.view(torch.float32)),
