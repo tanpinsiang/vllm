@@ -390,6 +390,26 @@ def rdna_mxfp4_experts(
         down = grouped_wmma(x, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale)
         return reduce_experts(down, x, topk, output, True)
 
+    if GFX1151 and 5 <= tokens <= 48 and _flydsl_decode() is not None:
+        from .rdna_mxfp4_flydsl_gfx1151 import (
+            rdna_mxfp4_experts_gfx1151_batch,
+            supports_gfx1151_batch_moe,
+        )
+
+        if (
+            output is None
+            or (
+                output.dtype == x.dtype
+                and output.is_contiguous()
+                and output.numel() == x.numel()
+            )
+        ) and supports_gfx1151_batch_moe(
+            x, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale
+        ):
+            return rdna_mxfp4_experts_gfx1151_batch(
+                x, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale, output=output
+            )
+
     min_rows = 4 if width == 2048 else 3
     groups = None
     if (

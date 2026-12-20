@@ -453,7 +453,9 @@ def test_rdna_nano_mxfp4_experts(nano_experts, tokens):
     grouped = (
         GFX1201 or (GFX1151 and w1.shape[1] == 4096)
     ) and _flydsl_decode() is not None
-    grouped_wmma = grouped and GFX1201 and w1.shape[1] == 2048 and tokens >= 5
+    grouped_wmma = (
+        grouped and tokens >= 5 and ((GFX1201 and w1.shape[1] == 2048) or GFX1151)
+    )
     # Dequantize one routed expert at a time to bound reference memory.
     ref = torch.zeros(tokens, 10, 768, device="cuda")
     for e in pool.tolist():
@@ -513,10 +515,67 @@ def test_rdna_grouped_experts_replay(nano_experts):
         ids[:, :shared] = torch.arange(shared, device="cuda")
         ids[-1].fill_(-1)
         graph.replay()
-        # Compare equal reduction orders. RDNA4 TP2 uses WMMA from five rows.
-        chunk = 8 if GFX1201 and nano_experts[0].shape[1] == 2048 else 1
+        # Compare equal reduction orders within the WMMA dispatch range.
+        chunk = 8 if GFX1151 or nano_experts[0].shape[1] == 2048 else 1
         ref = torch.cat([run(slice(i, i + chunk)) for i in range(0, 16, chunk)])
         torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not rdna_decode.GFX1151, reason="requires gfx1151")
+def test_gfx1151_short_prefill_dispatch(nano_experts):
+    if nano_experts[0].shape[1] != 4096:
+        pytest.skip("requires full-width weights")
+    pytest.importorskip("flydsl")
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4_flydsl_gfx1151 import (
+        supports_gfx1151_batch_moe,
+    )
+    from vllm.models.mistral.mistral_large5.amd.sparse_mqa import SparseMQAMetadata
+
+    x = torch.empty(32, 768, dtype=torch.bfloat16, device="cuda")
+    ids = torch.empty(32, 10, dtype=torch.int32, device="cuda")
+    weights = torch.empty_like(ids, dtype=torch.float32)
+    for requests in (1, 16):
+        starts = torch.arange(0, 33, 32 // requests, device="cuda")
+        md = SparseMQAMetadata(32, ids, ids, ids, ids, starts)
+        ctx = ForwardContext({}, {"attn": md}, {})
+        with override_forward_context(ctx):
+            assert supports_gfx1151_batch_moe(x, *nano_experts, ids, weights, 16.0) == (
+                requests > 1
+            )
+
+
+@pytest.mark.skipif(not rdna_decode.GFX1151, reason="requires gfx1151")
+def test_gfx1151_batch_experts_invariant(nano_experts, monkeypatch):
+    if nano_experts[0].shape[1] != 4096:
+        pytest.skip("requires full-width weights")
+    pytest.importorskip("flydsl")
+    from vllm.models.mistral.mistral_large5.amd import rdna_mxfp4 as rdna
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("expected grouped WMMA")
+
+    monkeypatch.setattr(rdna, "_decode_matmul", unexpected)
+    torch.manual_seed(42)
+    x = torch.randn(48, 768, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(48, 10, device="cuda").softmax(-1)
+    ids = torch.arange(480, device="cuda", dtype=torch.int32).view(48, 10)
+    # Hot experts span three row tiles. Keep sparse and padded routes too.
+    ids[:, :5] = torch.arange(507, 512, device="cuda")
+    ids[0].fill_(-1)
+    ids[1, -1] = -1
+
+    def run(rows):
+        out = rdna.rdna_mxfp4_experts(
+            x[rows], *nano_experts, ids[rows], weights[rows], 16.0
+        )
+        return out.view(torch.int16)
+
+    expected = run(slice(None))
+    assert not expected[0].count_nonzero()
+    for m in range(5, 49):
+        rows = torch.randperm(m, device="cuda")
+        assert torch.equal(run(rows), expected[rows]), m
 
 
 @pytest.mark.skipif(not rdna_decode.GFX1201, reason="requires gfx1201")
