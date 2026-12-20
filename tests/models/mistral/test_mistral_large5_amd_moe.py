@@ -753,6 +753,7 @@ def test_gfx1201_expert_prefill(nano_experts, monkeypatch):
         pytest.skip("requires gfx1201 TP2")
     pytest.importorskip("flydsl")
     torch.manual_seed(44)
+    monkeypatch.setattr(ops, "_gfx1201_compact_prefill", lambda: None)
     impl = ops._gfx1201_prefill()
     assert impl is not None
     called = []
@@ -808,3 +809,68 @@ def test_gfx1201_tp2_invariant_experts(monkeypatch):
         assert torch.equal(run(m).view(torch.int16), ref[:m].view(torch.int16)), m
     monkeypatch.setattr(ops, "_gfx1201_prefill", lambda: None)
     assert torch.equal(run(256), ref)
+
+
+@pytest.mark.skipif(not rdna_decode.GFX1201, reason="requires gfx1201")
+@pytest.mark.parametrize("invariant", [False, True])
+def test_gfx1201_compact_prefill(nano_experts, monkeypatch, invariant):
+    """Match aligned prefill bit for bit, including padding and graph replay."""
+    if nano_experts[0].shape[1] != 2048:
+        pytest.skip("requires TP2 weights")
+    pytest.importorskip("flydsl")
+    from vllm.models.mistral.mistral_large5.amd import rdna_mxfp4 as ops
+
+    monkeypatch.setattr(rdna_decode, "INVARIANT", invariant)
+    compact = ops._gfx1201_compact_prefill()
+    assert compact is not None
+    calls = []
+
+    def record(*args):
+        result = compact(*args)
+        assert result is not None
+        calls.append(args[0].shape[0])
+        return result
+
+    monkeypatch.setattr(ops, "_gfx1201_compact_prefill", lambda: record)
+    torch.manual_seed(505)
+    x = (torch.randint(-32, 33, (4096, 768), device="cuda") / 64).bfloat16()
+    weights = torch.rand(4096, 10, device="cuda").softmax(-1)
+    ranks = torch.arange(1, 513, device="cuda", dtype=torch.float32)
+    distributions = {
+        "uniform": torch.ones_like(ranks),
+        "zipf": ranks.pow(-0.8),
+        "bimodal": torch.where(ranks <= 32, 16.0, 1.0),
+        "hot128": ranks.rsqrt() * (ranks <= 128),
+    }
+
+    def run(ids, output=None):
+        m = ids.shape[0]
+        return ops.rdna_mxfp4_experts(
+            x[:m], *nano_experts, ids, weights[:m], 16.0, output=output
+        )
+
+    def aligned(ids):
+        with monkeypatch.context() as mp:
+            mp.setattr(ops, "_gfx1201_compact_prefill", lambda: None)
+            return run(ids)
+
+    for name, p in distributions.items():
+        ids = torch.multinomial(p.expand(4096, -1), 10).int()
+        for m in (64, 256, 1024, 4096):
+            ref = aligned(ids[:m])
+            out = run(ids[:m])
+            assert torch.equal(out.view(torch.int16), ref.view(torch.int16)), (name, m)
+    assert calls == [64, 256, 1024, 4096] * len(distributions)
+
+    ids = ids[:256]
+    out = torch.empty_like(x[:256])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(ids, out)
+    for tail in (0, 3, 10):
+        ids[:] = torch.arange(10, device="cuda")
+        ids[:137, 10 - tail :] = -1
+        x.neg_()
+        out.fill_(float("nan"))
+        graph.replay()
+        assert torch.equal(out.view(torch.int16), aligned(ids).view(torch.int16))
