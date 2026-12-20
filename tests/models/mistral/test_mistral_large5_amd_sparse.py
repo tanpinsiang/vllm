@@ -428,6 +428,50 @@ def test_gfx1151_indexer_prefill_exact(m: int, n: int):
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
+@pytest.mark.parametrize("n", [73728, 73729, 131072])
+def test_gfx1151_fused_indexer_replay(n):
+    """A changed fallback queue must select the same ordered indices on replay."""
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151")
+    from vllm.v1.attention.ops.flydsl_kernels.rdna_fp8_mqa_prefill import (
+        flydsl_fp8_mqa_prefill_logits_gfx1151,
+    )
+    from vllm.v1.attention.ops.flydsl_kernels.rdna_fused_idxtopk_prefill import (
+        try_indexer_prefill,
+    )
+    from vllm.v1.attention.ops.flydsl_kernels.rdna_stable_topk import (
+        top_k_per_row_prefill,
+    )
+
+    torch.manual_seed(42)
+    m = 513
+    q = torch.randn(m, 5, 128, device="cuda").to(torch.float8_e4m3fn)[:, :4]
+    k = torch.randn(n, 192, device="cuda").to(q.dtype)[:, :128]
+    scale = torch.rand(n, device="cuda")
+    weights = torch.randn(m, 8, device="cuda")[:, ::2]
+    lo = torch.arange(m, device="cuda", dtype=torch.int32)
+    hi = lo + n - m + 1
+    hi[:4] = lo[:4] + torch.tensor([0, 2047, 2048, 2049], device="cuda")
+    args = q, (k, scale), weights, lo, hi
+    out = torch.empty((m, 2052), dtype=torch.int32, device="cuda")[:, :2048]
+    ref = torch.empty_like(out)
+    assert try_indexer_prefill(*args, out, sampled=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        try_indexer_prefill(*args, out, sampled=True)
+    for step in [3, 1]:
+        # Zero-weight rows tie across all columns, including the cutoff.
+        weights[::step].zero_()
+        out.fill_(-77)
+        graph.replay()
+        scores = flydsl_fp8_mqa_prefill_logits_gfx1151(*args)
+        assert scores is not None
+        top_k_per_row_prefill(scores, lo, hi, ref, m, n, 1, 2048)
+        assert torch.equal(ref, out)
+
+
 def test_gfx1151_indexer_prefill_wide_replay():
     """Exercise 64-bit base offsets and a replay with new keys and bounds."""
     from vllm.platforms.rocm import on_gfx1151

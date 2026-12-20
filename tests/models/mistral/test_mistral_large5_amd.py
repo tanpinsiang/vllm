@@ -180,6 +180,90 @@ def test_wide_residual_writes_each_stream(dtype):
     torch.testing.assert_close(connection.read(written), expected_read)
 
 
+@pytest.mark.parametrize(
+    "writes,store,dual",
+    [
+        (0, False, True),
+        (1, False, False),
+        (1, True, True),
+        (2, True, True),
+        (2, False, False),
+    ],
+)
+@torch.inference_mode()
+def test_gfx1151_wide_residual_prefill_replay(writes, store, dual):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151
+
+    if not GFX1151:
+        pytest.skip("requires gfx1151")
+    pytest.importorskip("flydsl")
+    from vllm.models.mistral.mistral_large5.amd.rdna_wide_residual import _step
+
+    torch.manual_seed(42)
+    with set_current_vllm_config(VllmConfig()), torch.cuda.stream(torch.cuda.Stream()):
+        a, b = (WideResidualConnection(3, 0.125).cuda() for _ in range(2))
+        u, v = (RMSNorm(3072, dtype=torch.bfloat16).cuda() for _ in range(2))
+        for connection, norm in ((a, u), (b, v)):
+            for p in connection.parameters():
+                p.zero_()
+            norm.weight.normal_()
+        streams = torch.empty(257, 9216, device="cuda", dtype=torch.bfloat16)
+        attn, routed, shared = (
+            torch.randn(257, 3072, device="cuda", dtype=torch.bfloat16)
+            for _ in range(3)
+        )
+        pending = None
+        if writes == 1:
+            pending = (a, attn, None, None, None)
+        elif writes == 2:
+            pending = (a, attn, b, routed, shared)
+
+        def run():
+            return _step(
+                streams,
+                pending=pending,
+                read0=a,
+                norm0=u,
+                read1=b if dual else None,
+                norm1=v if dual else None,
+                store_streams=store,
+                round_streams_bf16=writes == 2,
+            )
+
+        streams.zero_()
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            written, first, second = run()
+        streams.normal_()
+        graph.replay()
+        # Zero logits give exact read, write and retention factors.
+        expected = streams.float().view(-1, 3, 3072)
+        if writes:
+            expected = expected * 0.9375 + attn.float()[:, None, :]
+        if writes == 2:
+            expected = expected * 0.9375 + (routed.float() + shared.float())[:, None, :]
+        if store or writes == 2:
+            expected = expected.bfloat16().float()
+        if store:
+            assert torch.equal(written, expected.flatten(1))
+        mix = 0.5 * expected.sum(1)
+        for out, norm in ((first, u), (second, v)):
+            if out is None:
+                assert not dual
+                continue
+            inv = torch.rsqrt(
+                mix.square().mean(1, keepdim=True) + norm.variance_epsilon
+            )
+            ref = (mix * inv * norm.weight).bfloat16()
+            # Different FP32 reduction trees can round to adjacent BF16 values.
+            assert (
+                out.view(torch.int16).int() - ref.view(torch.int16)
+            ).abs().max() <= 1
+
+
 @pytest.mark.parametrize("rows", [4, 32])
 @torch.inference_mode()
 def test_gfx950_paired_residual_norm_replay(rows):

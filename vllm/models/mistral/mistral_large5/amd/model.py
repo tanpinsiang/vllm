@@ -3,6 +3,7 @@
 """Mistral Large 5 decoder and Pixtral wrapper for AMD gfx950."""
 
 from collections.abc import Callable, Iterable, Sequence
+from importlib.util import find_spec
 from typing import ClassVar, cast
 
 import regex as re
@@ -10,6 +11,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
@@ -63,6 +65,7 @@ from vllm.models.mistral.mistral_large5.amd.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts import (
     ML5_MXFP4_MOE_METHODS,
 )
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
 )
@@ -659,6 +662,30 @@ def prepare_ml5_weights(
     )
 
 
+_WIDE_PREFILL_MIN_ROWS = 256
+
+
+def _use_wide_prefill(vllm_config: VllmConfig) -> bool:
+    if not GFX1151 or not envs.VLLM_ROCM_ML5_WIDE_PREFILL:
+        return False
+    model = vllm_config.model_config
+    config = model.hf_text_config
+    # Keep even a full batch of speculative decode below the dispatch threshold.
+    decode_rows = vllm_config.scheduler_config.max_num_seqs * (
+        1 + vllm_config.num_speculative_tokens
+    )
+    return (
+        max(decode_rows, vllm_config.compilation_config.max_cudagraph_capture_size or 0)
+        < _WIDE_PREFILL_MIN_ROWS
+        and vllm_config.parallel_config.pipeline_parallel_size == 1
+        and model.dtype == torch.bfloat16
+        and not getattr(config, "residual_in_fp32", False)
+        and config.num_residual_streams == 3
+        and config.hidden_size == 3072
+        and find_spec("flydsl") is not None
+    )
+
+
 class MistralLarge5ForCausalLM(
     nn.Module,
     MistralLarge5HybridState,
@@ -683,6 +710,19 @@ class MistralLarge5ForCausalLM(
         self.model = MistralLarge5Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        self.wide_prefill: nn.Module | None = None
+        if _use_wide_prefill(vllm_config):
+            from vllm.compilation.backends import set_model_tag
+            from vllm.models.mistral.mistral_large5.amd.rdna_wide_residual import (
+                WideResidualPrefill,
+            )
+
+            with set_model_tag("ml5_wide_prefill"):
+                self.wide_prefill = WideResidualPrefill(
+                    vllm_config=vllm_config,
+                    model=self.model,
+                    prefix=maybe_prefix(prefix, "wide_prefill"),
+                )
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
@@ -785,6 +825,19 @@ class MistralLarge5ForCausalLM(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        if self.wide_prefill is not None and intermediate_tensors is None:
+            inputs = inputs_embeds if inputs_embeds is not None else input_ids
+            if (
+                inputs is not None
+                and inputs.is_cuda
+                and inputs.ndim == (1 if inputs_embeds is None else 2)
+                and inputs.shape[0] >= _WIDE_PREFILL_MIN_ROWS
+                and (
+                    inputs_embeds is None
+                    or (inputs.shape[1] == 3072 and inputs.dtype == torch.bfloat16)
+                )
+            ):
+                return self.wide_prefill(input_ids, positions, inputs_embeds)
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
@@ -879,6 +932,26 @@ class MistralLarge5ForConditionalGeneration(  # unref: ignore[unused-class]
                 vllm_config.model_config.hf_text_config.rms_norm_eps
             )
         self._sync_moe_metadata_from_language_model()
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor | IntermediateTensors:
+        # Pixtral normally calls the language model's trunk directly.
+        if (
+            self.language_model.wide_prefill is not None
+            and intermediate_tensors is None
+        ):
+            return self.language_model(
+                input_ids, positions, inputs_embeds=inputs_embeds
+            )
+        return super().forward(
+            input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
+        )
 
     def _sync_moe_metadata_from_language_model(self) -> None:
         lm = self.language_model

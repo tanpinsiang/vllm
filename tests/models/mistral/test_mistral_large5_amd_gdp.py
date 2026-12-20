@@ -380,3 +380,53 @@ def test_gfx1201_chunk_prefill(monkeypatch):
     old = gdp.gated_delta_net_prefill(*args)
     for x, y in zip(actual, old):
         assert (x.float() - y.float()).norm() < 0.01 * y.float().norm()
+
+
+@pytest.mark.skipif(not gdp.rdna_decode.GFX1151, reason="requires gfx1151")
+@pytest.mark.parametrize("tokens,history", [(256, 3), (513, 6), (8192, 3)])
+@torch.inference_mode()
+def test_gfx1151_conv_prefill(tokens, history):
+    pytest.importorskip("flydsl")
+    from vllm.models.mistral.mistral_large5.amd.rdna_gdp_chunk import (
+        try_gdp_conv_prefill,
+    )
+
+    torch.manual_seed(42)
+    h, dim = 24, 16896
+    options = dict(dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(dim, 4, **options)
+    conv = torch.randn(8, history, dim, **options).transpose(1, 2)
+    if history == 6:
+        conv = conv.contiguous()
+    ssm = torch.randn(8, h, 64, 128, device="cuda")
+    ref_conv, ref_ssm = conv.clone(), ssm.clone()
+    slots = torch.tensor([[2, 1], [3, 0]], device="cuda", dtype=torch.int32)[:, 0]
+    starts = torch.tensor([0, 2, tokens], device="cuda", dtype=torch.int32)
+    out = torch.empty(tokens, h, 64, **options)
+    for continuation in (False, True):
+        x = torch.randn(tokens, 18432, **options)[:, :dim]
+        g = -torch.rand(tokens, h, device="cuda")
+        beta = torch.rand(tokens, h, 3, device="cuda")
+        has = torch.tensor([True, continuation], device="cuda")
+        ref = gdp.causal_conv1d_fn(
+            x.T, w, None, ref_conv[::2], starts, slots.contiguous(), has
+        ).T
+        q, k, v = ref.split((h * 128, h * 384, h * 192), dim=-1)
+        initial = ref_ssm[::2][slots]
+        initial.masked_fill_(~has[:, None, None, None], 0)
+        expected, final = gdp.gated_delta_net_prefill(
+            q.view(tokens, h, 128),
+            k.view(tokens, h, 3, 128),
+            v.view(tokens, h, 3, 64),
+            g,
+            beta,
+            initial,
+            starts,
+        )
+        ref_ssm[::2][slots] = final
+        assert try_gdp_conv_prefill(
+            x, w, conv[::2], g, beta, ssm[::2], slots, has, starts, out
+        )
+        assert torch.equal(out, expected)
+        assert torch.equal(conv, ref_conv)
+        assert torch.equal(ssm, ref_ssm)
