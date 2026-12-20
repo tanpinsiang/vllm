@@ -171,6 +171,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_ML5_INDEXER_PREFILL: Literal["off", "cached", "sampled"] = "off"
     VLLM_MISTRAL_GFX1151_W2_ZSKIP: bool = False
     VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: bool = False
+    VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_WIDE_PREFILL: bool = False
     VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL: bool = False
@@ -1510,6 +1511,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable optional R9700 dense BF16 projections during plain prefill.
     "VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL": lambda: (
         os.getenv("VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL", "0").lower() in ("true", "1")
+    ),
+    # Fuse R9700 prefill convolution, GDP and gated output normalization.
+    "VLLM_ROCM_ML5_GFX1201_GDP_PREFILL": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_GDP_PREFILL", "0").lower() in ("true", "1")
     ),
     # Fuse the width-four causal convolution into the gfx1151 GDP prefill.
     "VLLM_ROCM_ML5_GDP_PREFILL": lambda: (

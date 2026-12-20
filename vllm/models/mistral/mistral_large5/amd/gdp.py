@@ -154,6 +154,18 @@ def _gfx1201_flydsl_chunk():
 
 
 @functools.cache
+def _gfx1201_flydsl_fused():
+    try:
+        from .gfx1201_gdp_fused import (
+            gdp_conv_norm_prefill_flydsl,
+            gdp_conv_norm_prefill_supported,
+        )
+    except ImportError:
+        return None
+    return gdp_conv_norm_prefill_flydsl, gdp_conv_norm_prefill_supported
+
+
+@functools.cache
 def _flydsl_chunk():
     try:
         from .rdna_gdp_chunk import gdp_prefill_flydsl
@@ -396,6 +408,14 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             torch.empty(self.local_v_heads, dtype=torch.float32)
         )
         self.A_log = nn.Parameter(torch.empty(self.local_v_heads, dtype=torch.float32))
+        self.fuse_gfx1201_prefill = (
+            rdna_decode.GFX1201
+            and envs.VLLM_ROCM_ML5_GFX1201_GDP_PREFILL
+            and not rdna_decode.INVARIANT
+            and not envs.VLLM_BATCH_INVARIANT
+            and self.local_k_heads == self.local_v_heads == 12
+            and _gfx1201_flydsl_fused() is not None
+        )
         self.o_norm = RMSNormGated(
             self.output_dim // self.tp_size,
             eps=config.rms_norm_eps,
@@ -779,6 +799,78 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         output[non_spec_rows] = non_spec_output
         output[len(spec_rows) + len(non_spec_rows) :].zero_()
 
+    def _forward_core_fused(
+        self,
+        mixed_qkv: torch.Tensor,
+        gate_logits: torch.Tensor,
+        gate: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        """Fuse conv, GDP and gated RMSNorm only for pure gfx1201 prefill."""
+        metadata_map = get_forward_context().attn_metadata
+        metadata = (
+            metadata_map.get(self.prefix) if isinstance(metadata_map, dict) else None
+        )
+        if (
+            isinstance(metadata, GDNAttentionMetadata)
+            and metadata.num_prefills > 0
+            and not metadata.num_decode_tokens
+            and not metadata.num_spec_decodes
+            and metadata.num_prefill_tokens >= 512
+            and self.local_k_heads == self.local_v_heads == 12
+            and (self.head_k_dim, self.head_v_dim, self.num_householder) == (128, 64, 3)
+            and not self.o_norm.norm_before_gate
+            and self.o_norm.activation in ("silu", "swish")
+            and self.o_norm.group_size == self.head_v_dim
+            and (fused := _gfx1201_flydsl_fused()) is not None
+        ):
+            prefill_slots = metadata.prefill_state_indices
+            prefill_starts = metadata.prefill_query_start_loc
+            has_state = metadata.prefill_has_initial_state
+            assert prefill_slots is not None and prefill_starts is not None
+            assert has_state is not None
+            n = metadata.num_prefills
+            prefill_slots = prefill_slots[:n]
+            prefill_starts = prefill_starts[: n + 1]
+            has_state = has_state[:n]
+            end = metadata.num_prefill_tokens
+            conv_state, conv_weight = self._conv_state_and_weight()
+            g, beta = self._gates(gate_logits[:end])
+            run_fused, is_supported = fused
+            if is_supported(
+                mixed_qkv[:end],
+                conv_weight,
+                conv_state,
+                gate[:end],
+                self.o_norm.weight,
+                g,
+                beta,
+                self.kv_cache[1],
+                output[:end],
+                prefill_starts,
+                heads=self.local_v_heads,
+                min_tokens=512,
+            ):
+                run_fused(
+                    mixed_qkv[:end],
+                    conv_weight,
+                    conv_state,
+                    gate[:end],
+                    self.o_norm.weight,
+                    g,
+                    beta,
+                    self.kv_cache[1],
+                    prefill_slots,
+                    has_state,
+                    prefill_starts,
+                    output[:end],
+                    rms_norm_eps=self.o_norm.eps,
+                )
+                output[end:].zero_()
+                return
+        self._forward_core(mixed_qkv, gate_logits, output)
+        output.copy_(self.o_norm(output, gate))
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -795,6 +887,16 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         gate_logits, _ = self.w_decay_beta(hidden_states)
         output = hidden_states.new_empty(hidden_states.size(0), output_dim)
+        if self.fuse_gfx1201_prefill and hidden_states.shape[0] >= 512:
+            torch.ops.vllm.mistral_large5_amd_gdp_attention(
+                mixed_qkv,
+                gate_logits,
+                output,
+                layer_name=_encode_layer_name(self.prefix),
+                gate=gate,
+            )
+            output, _ = self.o_proj(output)
+            return output
         torch.ops.vllm.mistral_large5_amd_gdp_attention(
             mixed_qkv,
             gate_logits,
@@ -811,9 +913,13 @@ def mistral_large5_amd_gdp_attention(
     gate_logits: torch.Tensor,
     output: torch.Tensor,
     layer_name: LayerNameType,
+    gate: torch.Tensor | None = None,
 ) -> None:
     layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
-    layer._forward_core(mixed_qkv, gate_logits, output)
+    if gate is not None and layer.fuse_gfx1201_prefill:
+        layer._forward_core_fused(mixed_qkv, gate_logits, gate, output)
+    else:
+        layer._forward_core(mixed_qkv, gate_logits, output)
 
 
 direct_register_custom_op(
