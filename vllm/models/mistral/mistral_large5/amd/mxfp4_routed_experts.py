@@ -4,6 +4,7 @@
 
 from collections.abc import Callable, Hashable
 from functools import partial
+from importlib import import_module
 from typing import Any, cast
 from weakref import WeakMethod
 
@@ -63,6 +64,8 @@ from vllm.models.mistral.mistral_large5.amd.mlp import clamped_relu2
 from vllm.models.mistral.mistral_large5.amd.rdna_decode import (
     GFX950,
     GFX1151,
+    GFX1201,
+    INVARIANT,
     MAX_DECODE_TOKENS,
 )
 from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import (
@@ -615,6 +618,7 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         )
         _validate_pair(layer.w13_weight, layer.w13_weight_scale, e, i, h)
         _validate_pair(layer.w2_weight, layer.w2_weight_scale, e, h, i)
+        run_k_major = None
         if (
             GFX950
             and self.moe.moe_backend == "auto"
@@ -657,6 +661,29 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                     for dst, src in zip(self.decode_w2, decode_pair, strict=True):
                         dst.copy_(src)
                 init_logger(__name__).info_once("Using gfx1151 K-major W2 zero-skip")
+        elif (
+            GFX1201
+            and INVARIANT
+            and envs.VLLM_MISTRAL_GFX1201_W2_ZSKIP
+            and self.moe.moe_parallel_config.tp_size == 2
+            and self.moe.moe_backend == "auto"
+            and (e, h, i, self.moe.experts_per_token) == (512, 768, 2048, 10)
+        ):
+            try:
+                kernel = import_module(".rdna_mxfp4_zskip_gfx1201", __package__)
+            except ImportError as exc:
+                init_logger(__name__).warning_once(
+                    "gfx1201 K-major W2 unavailable, keeping row-major weights: %s", exc
+                )
+            else:
+                # K-major replaces W2, so both decode and prefill must use it.
+                run_k_major = kernel.rdna_mxfp4_experts_zskip_gfx1201
+                weight, scale = kernel.repack_w2_k_major(
+                    layer.w2_weight, layer.w2_weight_scale
+                )
+                replace_parameter(layer, "w2_weight", weight)
+                replace_parameter(layer, "w2_weight_scale", scale)
+                init_logger(__name__).info_once("Using gfx1201 K-major W2 zero-skip")
         # On reload, layerwise processing copies into the original kernel tensors.
         # Keep the existing kernel's scale pointers bound to that storage.
         if self.moe_kernel is None:
@@ -666,6 +693,8 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                 experts.run_experts = partial(
                     rdna_mxfp4_experts, decode_w2=self.decode_w2
                 )
+            elif run_k_major is not None:
+                experts.run_experts = run_k_major
             self.moe_kernel = mk.FusedMoEKernel(
                 MoEPrepareAndFinalizeNoDPEPModular(),
                 experts,
