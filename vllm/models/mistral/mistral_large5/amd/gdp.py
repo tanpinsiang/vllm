@@ -170,6 +170,18 @@ def _gfx1201_flydsl_fused():
 
 
 @functools.cache
+def _gfx950_flydsl_fused():
+    try:
+        from .gfx950_gdp_fused import (
+            gdp_prefill_fused_gfx950,
+            gdp_prefill_fused_gfx950_supported,
+        )
+    except ImportError:
+        return None
+    return gdp_prefill_fused_gfx950, gdp_prefill_fused_gfx950_supported
+
+
+@functools.cache
 def _flydsl_chunk():
     try:
         from .rdna_gdp_chunk import gdp_prefill_flydsl
@@ -758,6 +770,54 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             prefill_starts = prefill_starts[: metadata.num_prefills + 1]
             has_state = has_state[: metadata.num_prefills]
         prefill_end = metadata.num_prefill_tokens
+        if (
+            rdna_decode.GFX950
+            and envs.VLLM_ROCM_ML5_GFX950_GDP_PREFILL
+            and not envs.VLLM_BATCH_INVARIANT
+            and not rdna_decode.INVARIANT
+            and prefill_end >= 256
+            and (fused := _gfx950_flydsl_fused()) is not None
+        ):
+            run_fused, is_supported = fused
+            ssm_state = self.kv_cache[1]
+            g, beta = self._gates(gate_logits[:prefill_end])
+            if is_supported(
+                mixed_qkv[:prefill_end],
+                conv_weight,
+                conv_state,
+                g,
+                beta,
+                ssm_state,
+                output[:prefill_end],
+                heads=self.local_v_heads,
+            ):
+                from vllm.third_party.flash_linear_attention.ops.index import (
+                    prepare_chunk_offsets,
+                )
+
+                step_starts, chunk_indices = _prefill_chunks(
+                    prefill_starts, self.num_householder
+                )
+                chunk_offsets = prepare_chunk_offsets(step_starts, FLA_CHUNK_SIZE).to(
+                    torch.int32
+                )
+                run_fused(
+                    mixed_qkv[:prefill_end],
+                    conv_weight,
+                    conv_state,
+                    g,
+                    beta,
+                    ssm_state,
+                    prefill_slots,
+                    has_state,
+                    prefill_starts,
+                    output[:prefill_end],
+                    step_starts,
+                    chunk_indices,
+                    chunk_offsets,
+                )
+                output[prefill_end:].zero_()
+                return
         q, k, v = gdp_conv_prep(
             mixed_qkv[:prefill_end],
             conv_weight,
