@@ -376,6 +376,99 @@ def test_gfx1151_fused_indexer_prefill_logits(m, n):
 
 
 @pytest.mark.parametrize(
+    ("m", "n"), [(17, 2049), (96, 8192), (33, 8193), (8, 106496), (128, 131072)]
+)
+def test_gfx1151_indexer_prefill_exact(m: int, n: int):
+    """Match the previous kernel's bits and ordered selections, including ties."""
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151")
+    from vllm.v1.attention.ops.flydsl_kernels.rdna_fp8_mqa_prefill import (
+        flydsl_fp8_mqa_prefill_logits_gfx1151,
+    )
+    from vllm.v1.attention.ops.flydsl_kernels.rdna_stable_topk import (
+        top_k_per_row_prefill,
+    )
+    from vllm.v1.attention.ops.rocm_rdna_mqa_logits import (
+        _triton_fp8_mqa_logits,
+        try_rdna_fp8_mqa_logits,
+    )
+
+    torch.manual_seed(42)
+    q = torch.randn(m, 6, 128, device="cuda").to(torch.float8_e4m3fn)[:, :4]
+    k = torch.randn(n, 192, device="cuda").to(q.dtype)[:, :128]
+    scale = torch.rand(n, 1, device="cuda")
+    w = torch.randn(m, 4, device="cuda")
+    if n == 8192:
+        k.copy_(k[:16].repeat(n // 16, 1))
+        scale.fill_(0.25)
+        w = torch.randn(m, 8, device="cuda")[:, ::2]
+    lo = torch.arange(m, device="cuda", dtype=torch.int32)
+    hi = lo + n - m + 1
+    hi[0] = 0
+    args = q, (k, scale), w, lo, hi
+    expected = _triton_fp8_mqa_logits(*args, "gfx1151")
+    logits = flydsl_fp8_mqa_prefill_logits_gfx1151(*args)
+    assert logits is not None
+    assert torch.equal(logits.view(torch.int32), expected.view(torch.int32))
+
+    def indices(scores, sentinel):
+        out = torch.full((m, 2048), sentinel, device="cuda", dtype=torch.int32)
+        top_k_per_row_prefill(scores, lo, hi, out, m, n, 1, 2048)
+        return out
+
+    assert torch.equal(indices(logits, -77), indices(expected, -99))
+    # Non-unit inner strides must still take the Triton path.
+    k_strided = k.T.contiguous().T
+    args = q, (k_strided, scale), w, lo, hi
+    assert flydsl_fp8_mqa_prefill_logits_gfx1151(*args) is None
+    actual = try_rdna_fp8_mqa_logits(*args)
+    assert actual is not None
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+def test_gfx1151_indexer_prefill_wide_replay():
+    """Exercise 64-bit base offsets and a replay with new keys and bounds."""
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151")
+    from vllm.v1.attention.ops.flydsl_kernels.rdna_fp8_mqa_prefill import (
+        flydsl_fp8_mqa_prefill_logits_gfx1151,
+    )
+    from vllm.v1.attention.ops.rocm_rdna_mqa_logits import _triton_fp8_mqa_logits
+
+    torch.manual_seed(43)
+    m, n = 32, 4096
+    offset = (1 << 32) + 128
+    sizes = [m * 4 * 128, n * 128, m * n * 4]
+    arena = torch.empty(offset + sum(sizes), device="cuda", dtype=torch.uint8)
+    q_bytes, k_bytes, out_bytes = arena[offset:].split(sizes)
+    q = q_bytes.view(torch.float8_e4m3fn).view(m, 4, 128)
+    k = k_bytes.view(q.dtype).view(n, 128)
+    out = out_bytes.view(torch.float32).view(m, n)
+    q.copy_(torch.randn(q.shape, device="cuda"))
+    k.zero_()
+    scale = torch.rand(n, device="cuda")
+    w = torch.randn(m, 4, device="cuda")
+    lo = torch.zeros(m, device="cuda", dtype=torch.int32)
+    hi = lo + 2048
+    args = q, (k, scale), w, lo, hi
+    assert flydsl_fp8_mqa_prefill_logits_gfx1151(*args, out=out) is out
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flydsl_fp8_mqa_prefill_logits_gfx1151(*args, out=out)
+    for end in (2047, 2049, n):
+        k.copy_(torch.randn(k.shape, device="cuda"))
+        hi.fill_(end)
+        out.fill_(float("nan"))
+        graph.replay()
+        expected = _triton_fp8_mqa_logits(*args, "gfx1151")
+        assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize(
     ("tokens", "heads"), [(4, 8), (4, 16), (32, 8), (64, 16), (160, 8)]
 )
 def test_gfx950_sparse_mqa_split_merge_replay(tokens: int, heads: int):

@@ -120,6 +120,30 @@ def try_rdna_fp8_mqa_logits(
     if arch not in {"gfx1151", "gfx1201"}:
         return None
 
+    if arch == "gfx1151":
+        try:
+            from vllm.v1.attention.ops.flydsl_kernels.rdna_fp8_mqa_prefill import (
+                flydsl_fp8_mqa_prefill_logits_gfx1151,
+            )
+        except ImportError:
+            pass
+        else:
+            out = flydsl_fp8_mqa_prefill_logits_gfx1151(q, kv, weights, lo, hi)
+            if out is not None:
+                logger.info_once("Using FlyDSL FP8 MQA prefill logits on gfx1151")
+                return out
+    return _triton_fp8_mqa_logits(q, kv, weights, lo, hi, arch)
+
+
+def _triton_fp8_mqa_logits(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    arch: str,
+) -> torch.Tensor:
+    k, scale = kv
     m, h, d = q.shape
     n = k.shape[0]
     # Use FP8 dots on RDNA4. RDNA3.5 benefits from BF16 pre-conversion,
