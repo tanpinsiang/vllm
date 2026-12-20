@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mistral Large 5's routed latent shortcut and shared MLP for ROCm."""
 
+from collections.abc import Callable
 from functools import partial
 from typing import Literal
 
@@ -11,7 +12,11 @@ from transformers import PreTrainedConfig
 
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -25,6 +30,9 @@ from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
+from vllm.model_executor.layers.fused_moe.router.custom_routing_router import (
+    CustomRoutingRouter,
+)
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
@@ -138,6 +146,48 @@ def sigmoid_bias_routing(
         weights = weights.masked_fill(is_padding[:, None], 0.0)
         ids = ids.masked_fill(is_padding[:, None], -1)
     return weights.contiguous(), ids.contiguous()
+
+
+def _tp2_route(
+    hidden_states: torch.Tensor,
+    gating_output: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    *,
+    gate: GateLinear,
+    route: Callable,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply the gate inside the MoE op, where the row count is concrete.
+
+    local_route passes the replicated gate input here instead of logits.
+    Only the gate and sigmoid selection are sharded. Every rank still runs
+    its own expert projection on the full batch in original token order.
+    """
+    x = gating_output
+    rows = x.shape[0]
+    # Above 4096 the replicated gate uses a different reduction tree.
+    if not (512 <= rows <= 4096 and x.dtype == torch.bfloat16):
+        logits, _ = gate(x)
+        return route(hidden_states, logits, topk, renormalize)
+
+    count = (rows + 1) // 2
+    start = get_tensor_model_parallel_rank() * count
+    shard = slice(start, start + count)
+    mask = get_moe_padding_mask(rows)
+    logits, _ = gate(x[shard])
+    weights, ids = route(
+        hidden_states[shard],
+        logits,
+        topk,
+        renormalize,
+        is_padding=None if mask is None else mask[shard],
+    )
+    # Bitcast, never quantize. At 4096 tokens each rank sends 160 KiB.
+    packed = torch.cat((weights.view(torch.int32), ids), dim=1)
+    if packed.shape[0] < count:
+        packed = torch.nn.functional.pad(packed, (0, 0, 0, 1))
+    full = tensor_model_parallel_all_gather(packed, dim=0)[:rows]
+    return full[:, :topk].contiguous().view(torch.float32), full[:, topk:].contiguous()
 
 
 class ClampedReLU2TritonExperts(TritonExperts):
@@ -368,6 +418,20 @@ class MistralLatentMoE(nn.Module):
         self.merge_reductions = (
             self.merge_reductions and self.experts.moe_config.skip_final_all_reduce
         )
+        self.tp2_router = (
+            self.merge_reductions
+            and hidden_size == 3072
+            and num_experts == 512
+            and config.num_experts_per_tok == 10
+            and custom_router is not None
+            and parallel.prefill_context_parallel_size == 1
+            and not self.experts.routed_experts.quant_method.is_monolithic
+            and isinstance(self.experts.router, CustomRoutingRouter)
+        )
+        if self.tp2_router:
+            self.experts.router.custom_routing_function = partial(
+                _tp2_route, gate=self.gate, route=custom_router
+            )
         if self.overlap:
             self.name = prefix
             layers = vllm_config.compilation_config.static_forward_context
@@ -391,9 +455,13 @@ class MistralLatentMoE(nn.Module):
         router_input: torch.Tensor,
         down_proj_input: torch.Tensor | QuantizedActivation,
     ) -> torch.Tensor:
-        logits, _ = self.gate(router_input)
+        if self.tp2_router:
+            # Defer the dynamic shard decision to the custom routing callback.
+            gate_input = router_input
+        else:
+            gate_input, _ = self.gate(router_input)
         x, _ = self.routed_expert_down_proj(down_proj_input)
-        return self.experts(x, logits)
+        return self.experts(x, gate_input)
 
     def fork(self, shortcut: torch.Tensor) -> torch.Tensor:
         return torch.ops.vllm.ml5_fork(
