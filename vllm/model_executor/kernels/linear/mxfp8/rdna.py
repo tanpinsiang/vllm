@@ -543,7 +543,10 @@ def _prepare_wmma(layer: torch.nn.Module) -> None:
 def rdna_bf16_prefill(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Dense BF16 projection shared by unquantized and expanded weights."""
     try:
-        from .rdna_bf16_prefill import flydsl_dense_bf16_gemm
+        if _ON_GFX1201:
+            from .gfx1201_bf16_prefill import flydsl_dense_bf16_gemm
+        else:
+            from .rdna_bf16_prefill import flydsl_dense_bf16_gemm
     except ImportError:
         return torch.nn.functional.linear(x, weight)
     out = flydsl_dense_bf16_gemm(x, weight)
@@ -626,7 +629,16 @@ def _rdna_mxfp8_linear(
     _expand_weights[(weight.numel() // _BLOCK_K,)](
         weight.view(torch.uint8), scales, expanded, _BLOCK_K
     )
-    if _ON_GFX1151 and m >= 2048 and bias is None:
+    if bias is None and (
+        (m >= 2048 and _ON_GFX1151)
+        or (
+            m == 4096
+            and _ON_GFX1201
+            and envs.VLLM_ROCM_RDNA_BF16_PREFILL
+            and not envs.VLLM_ROCM_RDNA_INVARIANT
+            and not envs.VLLM_BATCH_INVARIANT
+        )
+    ):
         return rdna_bf16_prefill(x, expanded)
     return torch.nn.functional.linear(x, expanded, bias)
 

@@ -635,7 +635,15 @@ def rocm_unquantized_gemm_impl(
 
         if (out := try_gemm(x, weight, matmul=True)) is not None:
             return out
-    if n >= 2048 and bias is None and on_gfx1151():
+    if bias is None and (
+        (n >= 2048 and on_gfx1151())
+        or (
+            n == 4096
+            and on_gfx1201()
+            and envs.VLLM_ROCM_RDNA_BF16_PREFILL
+            and not envs.VLLM_ROCM_RDNA_INVARIANT
+        )
+    ):
         from vllm.model_executor.kernels.linear.mxfp8.rdna import rdna_bf16_prefill
 
         return rdna_bf16_prefill(x, weight)

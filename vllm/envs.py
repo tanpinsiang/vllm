@@ -138,6 +138,7 @@ if TYPE_CHECKING:
     VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_ROCM_RDNA_GDP_PREFILL: bool = False
+    VLLM_ROCM_RDNA_BF16_PREFILL: bool = False
     VLLM_ROCM_RDNA_INVARIANT: bool = False
     VLLM_ROCM_RDNA_ALLREDUCE: str = "off"
     VLLM_SKIP_P2P_CHECK: bool = True
@@ -1565,6 +1566,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Optional gfx1201 prefill for 4096-row batches.
     "VLLM_ROCM_RDNA_GDP_PREFILL": lambda: (
         os.getenv("VLLM_ROCM_RDNA_GDP_PREFILL", "0").lower() in ("true", "1")
+    ),
+    # Optional gfx1201 prefill for 4096-row batches.
+    "VLLM_ROCM_RDNA_BF16_PREFILL": lambda: (
+        os.getenv("VLLM_ROCM_RDNA_BF16_PREFILL", "0").lower() in ("true", "1")
     ),
     # Fixed reduction order for Mistral Large 5 TP2 on gfx1201.
     "VLLM_ROCM_RDNA_INVARIANT": lambda: (
