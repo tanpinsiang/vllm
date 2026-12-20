@@ -635,12 +635,21 @@ def _build_skinny_wk_dtvb_gfx12(
     return functools.partial(_run_compiled, go)
 
 
+def _supported_shape(m: int, n: int, k: int) -> bool:
+    # Raw buffer instructions use signed 32-bit byte offsets.
+    return (
+        m >= 256
+        and ((n, k) == (48, 3072) or (n, k) in _TILES)
+        and max(m * k, n * k, m * n) * 2 < 1 << 31
+    )
+
+
 def flydsl_dense_bf16_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | None:
     if (
         x.ndim != 2
         or w.ndim != 2
         or x.shape[1] != w.shape[1]
-        or x.shape[0] != 4096
+        or not _supported_shape(x.shape[0], w.shape[0], x.shape[1])
         or x.dtype != torch.bfloat16
         or w.dtype != torch.bfloat16
         or not x.is_contiguous()
@@ -656,10 +665,7 @@ def flydsl_dense_bf16_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | N
     if (n, k) == (48, 3072):
         fn = _build_skinny_wk_dtvb_gfx12(m, n, k, A_AUX=0)
     else:
-        tile = _TILES.get((n, k))
-        if tile is None:
-            return None
-        m_waves, waves, group = tile
+        m_waves, waves, group = _TILES[n, k]
         fn = _build_dtvb_bf16_gemm_gfx12(
             m,
             n,
@@ -681,7 +687,7 @@ def flydsl_dense_bf16_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | N
 
 
 def select_config(m: int, n: int, k: int):
-    if m == 4096 and ((n, k) == (48, 3072) or (n, k) in _TILES):
+    if _supported_shape(m, n, k):
         return flydsl_dense_bf16_gemm
     return None
 
