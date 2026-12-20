@@ -75,7 +75,7 @@ def _indexer_topk_ops(stable: bool, k: int, stride: int):
     return torch.ops._C
 
 
-def _try_gfx1151_prefill_group(
+def _try_rdna_prefill_group(
     metadata: DeepseekV32IndexerPrefillMetadata,
     start: int,
     q: torch.Tensor,
@@ -84,10 +84,6 @@ def _try_gfx1151_prefill_group(
     indices: torch.Tensor,
 ) -> int:
     """Consume adjacent query slices that share one KV gather, or none."""
-    from vllm.v1.attention.ops.flydsl_kernels.rdna_fused_idxtopk_prefill import (
-        try_indexer_prefill,
-    )
-
     chunks = metadata.chunks
     first = chunks[start]
     end = start + 1
@@ -101,6 +97,21 @@ def _try_gfx1151_prefill_group(
             break
         end += 1
     rows = slice(first.token_start, chunks[end - 1].token_end)
+    if _ON_GFX1201:
+        if rows.stop - rows.start < 512:
+            return start
+        from .flydsl_kernels.rdna_fused_idxtopk_prefill_gfx1201 import (
+            try_indexer_prefill_gfx1201 as try_indexer_prefill,
+        )
+
+        sampled = True
+    else:
+        from vllm.v1.attention.ops.flydsl_kernels.rdna_fused_idxtopk_prefill import (
+            try_indexer_prefill,
+        )
+
+        sampled = envs.VLLM_ROCM_ML5_INDEXER_PREFILL == "sampled"
+
     lo, hi = first.cu_seqlen_ks, first.cu_seqlen_ke
     if end > start + 1:
         lo = torch.cat([c.cu_seqlen_ks for c in chunks[start:end]])
@@ -112,7 +123,7 @@ def _try_gfx1151_prefill_group(
         lo,
         hi,
         indices[rows, :2048],
-        sampled=envs.VLLM_ROCM_ML5_INDEXER_PREFILL == "sampled",
+        sampled=sampled,
     )
     return end if used else start
 
@@ -1823,8 +1834,10 @@ def rocm_aiter_sparse_attn_indexer(
         if (indices := prefill_metadata.shardq_gather_indices) is not None:
             prefill_q, prefill_weights = q_fp8[indices], weights[indices]
         fused_prefill = (
-            _ON_GFX1151
-            and envs.VLLM_ROCM_ML5_INDEXER_PREFILL != "off"
+            (
+                (_ON_GFX1151 and envs.VLLM_ROCM_ML5_INDEXER_PREFILL != "off")
+                or (_ON_GFX1201 and envs.VLLM_ROCM_ML5_GFX1201_IDX_PREFILL)
+            )
             and envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB >= 64
             and envs.VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL
             and stable_topk
@@ -1905,7 +1918,7 @@ def rocm_aiter_sparse_attn_indexer(
                     k_scale, deinterleave_idx, gathered_scale, out_scale
                 )
             if fused_prefill:
-                consumed = _try_gfx1151_prefill_group(
+                consumed = _try_rdna_prefill_group(
                     prefill_metadata,
                     i,
                     prefill_q,

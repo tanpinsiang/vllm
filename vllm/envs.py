@@ -172,6 +172,7 @@ if TYPE_CHECKING:
     VLLM_MISTRAL_GFX1151_W2_ZSKIP: bool = False
     VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: bool = False
+    VLLM_ROCM_ML5_GFX1201_IDX_PREFILL: bool = False
     VLLM_MISTRAL_WIDE_RES_FLYDSL: bool = False
     VLLM_MISTRAL_BF16_FLYDSL: bool = False
     VLLM_ROCM_ML5_MTP2_GATHER_WARMUP: bool = False
@@ -1519,6 +1520,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fuse R9700 prefill convolution, GDP and gated output normalization.
     "VLLM_ROCM_ML5_GFX1201_GDP_PREFILL": lambda: (
         os.getenv("VLLM_ROCM_ML5_GFX1201_GDP_PREFILL", "0").lower() in ("true", "1")
+    ),
+    # Fuse R9700 prefill FP8 indexer logits and stable top-2048 selection.
+    "VLLM_ROCM_ML5_GFX1201_IDX_PREFILL": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_IDX_PREFILL", "0").lower() in ("true", "1")
     ),
     # Enable optional gfx950 ML5 wide residual and draft fusions.
     "VLLM_MISTRAL_WIDE_RES_FLYDSL": lambda: (
