@@ -21,6 +21,13 @@ _GFX12_TH_RT = 0  # regular temporal (cached in L0/L1/L2/IC)
 _GFX12_TH_NT = 1  # non-temporal
 
 
+def _row_buffer(tensor, rows, width):
+    # RDNA raw buffer bounds mask loads and stores past the last BF16 row.
+    return fx.get_iter(
+        fx.rocdl.make_buffer_tensor(tensor, num_records_bytes=rows * (2 * width))
+    )
+
+
 def _raw_load_v4i32_soff(ptr, voff_bytes, soff_bytes, aux=0):
     rsrc = fx.rocdl.get_buffer_rsrc(ptr)
     i32 = ir.IntegerType.get_signless(32)
@@ -112,7 +119,6 @@ _TILES = {
 
 @functools.cache
 def _build_dtvb_bf16_gemm_gfx12(
-    M: int,
     N: int,
     K: int,
     WM: int = 1,
@@ -137,11 +143,8 @@ def _build_dtvb_bf16_gemm_gfx12(
     BN = WN * NT * 16
     STEPS = K // 64
     assert STEPS >= 2 and (STEPS % 2) == 0
-    M_TAIL = (M % BM) != 0
     N_TAIL = (N % BN) != 0
-    GRID_M = (M + BM - 1) // BM
     GRID_N = (N + BN - 1) // BN
-    TOTAL_TILES = GRID_M * GRID_N
 
     WAVES = WM * WN
     THREADS = WAVES * 32
@@ -156,8 +159,12 @@ def _build_dtvb_bf16_gemm_gfx12(
     assert TOT_LDS_DW * 4 <= 65536, f"LDS overflow: {TOT_LDS_DW * 4} B"
 
     @flyc.kernel
-    def dtvb_bf16_gemm_gfx12(x: fx.Tensor, w: fx.Tensor, y: fx.Tensor):
-        xp, wp, yp = [fx.get_iter(fx.rocdl.make_buffer_tensor(t)) for t in (x, w, y)]
+    def dtvb_bf16_gemm_gfx12(
+        x: fx.Tensor, w: fx.Tensor, y: fx.Tensor, rows: fx.Int32, grid_m: fx.Int32
+    ):
+        xp = _row_buffer(x, rows, K)
+        wp = fx.get_iter(fx.rocdl.make_buffer_tensor(w))
+        yp = _row_buffer(y, rows, N)
 
         shared = fx.SharedAllocator()
         lds_spaces = ir.ArrayAttr.get(
@@ -174,8 +181,8 @@ def _build_dtvb_bf16_gemm_gfx12(
         cc = lane % fx.Int32(16)
         half = lane // fx.Int32(16)
 
-        if const_expr(SWIZZLE_MODE == "N" and GROUP_SIZE > 1 and GRID_M > 1):
-            grp_sz = fx.Int32(GROUP_SIZE * GRID_M)
+        if const_expr(SWIZZLE_MODE == "N" and GROUP_SIZE > 1):
+            grp_sz = grid_m * fx.Int32(GROUP_SIZE)
             gid = pid // grp_sz
             first_n = gid * fx.Int32(GROUP_SIZE)
             rem_n = fx.Int32(GRID_N) - first_n
@@ -184,13 +191,13 @@ def _build_dtvb_bf16_gemm_gfx12(
             pid_n = first_n + (in_grp % gn)
             raw_m = in_grp // gn
             pid_m = ((gid & fx.Int32(1)) != fx.Int32(0)).select(
-                fx.Int32(GRID_M - 1) - raw_m, raw_m
+                (grid_m - fx.Int32(1)) - raw_m, raw_m
             )
         elif const_expr(SWIZZLE_MODE == "M" and GROUP_SIZE > 1 and GRID_N > 1):
             grp_sz = fx.Int32(GROUP_SIZE * GRID_N)
             gid = pid // grp_sz
             first_m = gid * fx.Int32(GROUP_SIZE)
-            rem_m = fx.Int32(GRID_M) - first_m
+            rem_m = grid_m - first_m
             gm = (rem_m < fx.Int32(GROUP_SIZE)).select(rem_m, fx.Int32(GROUP_SIZE))
             in_grp = pid - gid * grp_sz
             pid_m = first_m + (in_grp % gm)
@@ -214,7 +221,7 @@ def _build_dtvb_bf16_gemm_gfx12(
         def swiz(r, c):
             return (c ^ (r & fx.Int32(7))) if const_expr(USE_XOR) else c
 
-        if const_expr(A_EXACT and not M_TAIL):
+        if const_expr(A_EXACT):
             a_g_base = (m_blk + ld_r0) * fx.Int32(K * 2) + ld_c0 * fx.Int32(16)
             a_st_base = ld_r0 * fx.Int32(ROW_DW) + swiz(ld_r0, ld_c0) * fx.Int32(4)
         else:
@@ -225,8 +232,7 @@ def _build_dtvb_bf16_gemm_gfx12(
                 ac = cid % fx.Int32(8)
                 ar_l = (ar < fx.Int32(BM)).select(ar, fx.Int32(BM - 1))
                 ra = m_blk + ar_l
-                ra_c = (ra < fx.Int32(M)).select(ra, fx.Int32(M - 1))
-                a_g_offs.append(ra_c * fx.Int32(K * 2) + ac * fx.Int32(16))
+                a_g_offs.append(ra * fx.Int32(K * 2) + ac * fx.Int32(16))
                 a_st_offs.append(ar_l * fx.Int32(ROW_DW) + swiz(ar_l, ac) * fx.Int32(4))
 
         if const_expr(not N_TAIL):
@@ -270,10 +276,10 @@ def _build_dtvb_bf16_gemm_gfx12(
             return s * fx.Int32(128)
 
         def issue_a(kb):
-            if const_expr(A_EXACT and not M_TAIL):
+            if const_expr(A_EXACT):
                 return [
                     _raw_load_v4i32_soff(
-                        xp, a_g_base, kb + fx.Int32(it * RPI * K * 2), 0
+                        xp, a_g_base + fx.Int32(it * RPI * K * 2), kb, 0
                     )
                     for it in range_constexpr(A_LD)
                 ]
@@ -285,7 +291,7 @@ def _build_dtvb_bf16_gemm_gfx12(
         def store_a(ar, buf):
             boff = buf * STAGE_DW
             for it in range_constexpr(A_LD):
-                if const_expr(A_EXACT and not M_TAIL):
+                if const_expr(A_EXACT):
                     fx.ptr_store(
                         ar[it],
                         smem_ptr + (a_st_base + fx.Int32(boff + it * RPI * ROW_DW)),
@@ -411,13 +417,13 @@ def _build_dtvb_bf16_gemm_gfx12(
                 if cond_c:
                     for j in range_constexpr(8):
                         ro = rb + fx.Int32(j)
-                        if const_expr(not M_TAIL) or (ro < fx.Int32(M)):
-                            _store_raw_i32(yp, ro * n_half + cp, pl[j], OUT_AUX)
+                        _store_raw_i32(yp, ro * n_half + cp, pl[j], OUT_AUX)
 
     @flyc.jit
-    def go(x: fx.Tensor, w: fx.Tensor, y: fx.Tensor, stream: fx.Stream):
-        dtvb_bf16_gemm_gfx12(x, w, y).launch(
-            grid=(TOTAL_TILES, 1), block=(THREADS,), stream=stream
+    def go(x: fx.Tensor, w: fx.Tensor, y: fx.Tensor, rows: fx.Int32, stream: fx.Stream):
+        grid_m = (rows + (BM - 1)) // BM
+        dtvb_bf16_gemm_gfx12(x, w, y, rows, grid_m).launch(
+            grid=(grid_m * GRID_N, 1), block=(THREADS,), stream=stream
         )
 
     return functools.partial(_run_compiled, go)
@@ -425,7 +431,6 @@ def _build_dtvb_bf16_gemm_gfx12(
 
 @functools.cache
 def _build_skinny_wk_dtvb_gfx12(
-    M: int,
     N: int,
     K: int,
     BM: int = 32,
@@ -442,9 +447,7 @@ def _build_skinny_wk_dtvb_gfx12(
     K_PART = K // WAVES_K
     STEPS = K_PART // BK
     assert STEPS >= 2
-    M_TAIL = (M % BM) != 0
     N_TAIL = N < BN
-    GRID_M = (M + BM - 1) // BM
     THREADS = WAVES_K * 32
     ROW_DW = 32
     WAVE_DW = BM * ROW_DW
@@ -455,8 +458,10 @@ def _build_skinny_wk_dtvb_gfx12(
     A_LD = BM // 4
 
     @flyc.kernel
-    def skinny_wk_dtvb_gfx12(x: fx.Tensor, w: fx.Tensor, y: fx.Tensor):
-        xp, wp, yp = [fx.get_iter(fx.rocdl.make_buffer_tensor(t)) for t in (x, w, y)]
+    def skinny_wk_dtvb_gfx12(x: fx.Tensor, w: fx.Tensor, y: fx.Tensor, rows: fx.Int32):
+        xp = _row_buffer(x, rows, K)
+        wp = fx.get_iter(fx.rocdl.make_buffer_tensor(w))
+        yp = _row_buffer(y, rows, N)
         shared = fx.SharedAllocator()
         lds_spaces = ir.ArrayAttr.get(
             [ir.Attribute.parse("#gpu.address_space<workgroup>")]
@@ -477,15 +482,8 @@ def _build_skinny_wk_dtvb_gfx12(
         wave_lds = wk * fx.Int32(WAVE_DW)
         r4, c8 = lane // fx.Int32(8), lane % fx.Int32(8)
 
-        # Keep the scalar offset uniform by adding k_base_b to voff.
-        if const_expr(not M_TAIL):
-            a_g_base = (m_blk + r4) * fx.Int32(K * 2) + k_base_b + c8 * fx.Int32(16)
-        else:
-            a_g_offs = []
-            for it in range_constexpr(A_LD):
-                ra = m_blk + r4 + fx.Int32(it * 4)
-                ra_c = (ra < fx.Int32(M)).select(ra, fx.Int32(M - 1))
-                a_g_offs.append(ra_c * fx.Int32(K * 2) + k_base_b + c8 * fx.Int32(16))
+        # Keep the row in the checked vector offset, only K in the scalar offset.
+        a_g_base = (m_blk + r4) * fx.Int32(K * 2) + k_base_b + c8 * fx.Int32(16)
 
         if const_expr(not N_TAIL):
             b_g_base = cc * fx.Int32(K * 2) + k_base_b + half * fx.Int32(16)
@@ -519,15 +517,10 @@ def _build_skinny_wk_dtvb_gfx12(
                 accs[mt][nt].fill(0)
 
         def issue_a(skb):
-            if const_expr(not M_TAIL):
-                return [
-                    _raw_load_v4i32_soff(
-                        xp, a_g_base, skb + fx.Int32(it * 4 * K * 2), A_AUX
-                    )
-                    for it in range_constexpr(A_LD)
-                ]
             return [
-                _raw_load_v4i32_soff(xp, a_g_offs[it], skb, A_AUX)
+                _raw_load_v4i32_soff(
+                    xp, a_g_base + fx.Int32(it * 4 * K * 2), skb, A_AUX
+                )
                 for it in range_constexpr(A_LD)
             ]
 
@@ -623,13 +616,13 @@ def _build_skinny_wk_dtvb_gfx12(
                     _f32_to_bf16_u16_rtne(s1) << fx.Int32(16)
                 )
                 ro = m_blk + r_loc
-                if const_expr(not M_TAIL) or (ro < fx.Int32(M)):
-                    _store_raw_i32(yp, ro * fx.Int32(n_half) + c_pair, packed, OUT_AUX)
+                _store_raw_i32(yp, ro * fx.Int32(n_half) + c_pair, packed, OUT_AUX)
 
     @flyc.jit
-    def go(x: fx.Tensor, w: fx.Tensor, y: fx.Tensor, stream: fx.Stream):
-        skinny_wk_dtvb_gfx12(x, w, y).launch(
-            grid=(GRID_M, 1), block=(THREADS,), stream=stream
+    def go(x: fx.Tensor, w: fx.Tensor, y: fx.Tensor, rows: fx.Int32, stream: fx.Stream):
+        grid_m = (rows + (BM - 1)) // BM
+        skinny_wk_dtvb_gfx12(x, w, y, rows).launch(
+            grid=(grid_m, 1), block=(THREADS,), stream=stream
         )
 
     return functools.partial(_run_compiled, go)
@@ -663,11 +656,10 @@ def flydsl_dense_bf16_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | N
     m, k = x.shape
     n = w.shape[0]
     if (n, k) == (48, 3072):
-        fn = _build_skinny_wk_dtvb_gfx12(m, n, k, A_AUX=0)
+        fn = _build_skinny_wk_dtvb_gfx12(n, k, A_AUX=0)
     else:
         m_waves, waves, group = _TILES[n, k]
         fn = _build_dtvb_bf16_gemm_gfx12(
-            m,
             n,
             k,
             WM=m_waves,
@@ -681,6 +673,7 @@ def flydsl_dense_bf16_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | N
         x.view(-1).view(torch.int32),
         w.view(-1).view(torch.int32),
         y.view(-1),
+        m,
         torch.cuda.current_stream(x.device),
     )
     return y
