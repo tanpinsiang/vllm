@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.model import ModelDType
@@ -150,6 +151,15 @@ def _gfx1201_flydsl_chunk():
     except ImportError:
         return None
     return gdp_prefill_flydsl
+
+
+@functools.cache
+def _gfx1201_fused_prefill():
+    try:
+        from .gfx1201_gdp_fused import try_prefill
+    except ImportError:
+        return None
+    return try_prefill
 
 
 @functools.cache
@@ -351,6 +361,17 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         self.num_v_heads = config.linear_num_value_heads
         self.local_k_heads = num_key_heads // self.tp_size
         self.local_v_heads = self.num_v_heads // self.tp_size
+        self.fuse_prefill_norm = (
+            rdna_decode.GFX1201
+            and not rdna_decode.INVARIANT
+            and not envs.VLLM_BATCH_INVARIANT
+            and envs.VLLM_ROCM_RDNA_GDP_PREFILL
+            and self.tp_size == 2
+            and not self.num_spec
+            and self.local_k_heads == self.local_v_heads == 12
+            and (self.head_k_dim, self.head_v_dim, self.num_householder) == (128, 64, 3)
+            and _gfx1201_fused_prefill() is not None
+        )
 
         self.q_dim = num_key_heads * self.head_k_dim
         self.k_dim = self.q_dim * self.num_householder
@@ -763,8 +784,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             gate_logits,
             output,
             layer_name=_encode_layer_name(self.prefix),
+            gate=gate if self.fuse_prefill_norm else None,
         )
-        output, _ = self.o_proj(self.o_norm(output, gate))
+        if not self.fuse_prefill_norm:
+            output = self.o_norm(output, gate)
+        output, _ = self.o_proj(output)
         return output
 
 
@@ -774,9 +798,26 @@ def mistral_large5_amd_gdp_attention(
     gate_logits: torch.Tensor,
     output: torch.Tensor,
     layer_name: LayerNameType,
+    gate: torch.Tensor | None = None,
 ) -> None:
-    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    ctx = get_forward_context()
+    layer = ctx.no_compile_layers[_resolve_layer_name(layer_name)]
+    if gate is not None and isinstance(ctx.attn_metadata, dict):
+        meta = ctx.attn_metadata.get(layer.prefix)
+        if (
+            isinstance(meta, GDNAttentionMetadata)
+            and meta.num_prefills == 1
+            and not meta.num_decode_tokens
+            and not meta.num_spec_decodes
+            and meta.num_prefill_tokens == 4096
+        ):
+            try_prefill = _gfx1201_fused_prefill()
+            assert try_prefill is not None
+            if try_prefill(layer, meta, mixed_qkv, gate_logits, gate, output):
+                return
     layer._forward_core(mixed_qkv, gate_logits, output)
+    if gate is not None:
+        output.copy_(layer.o_norm(output, gate))
 
 
 direct_register_custom_op(
