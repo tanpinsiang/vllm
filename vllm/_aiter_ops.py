@@ -1482,6 +1482,22 @@ def _rocm_aiter_fused_allreduce_rmsnorm_impl(
     use_1stage = aiter_ar.use_1stage_fused_ar_rms(input_)
 
     if not use_1stage:
+        if (
+            envs.VLLM_ROCM_GFX950_LARGE_AR
+            and aiter_ar.should_mi355x_large_ar(input_)
+            and input_.shape == residual.shape
+            and input_.dtype == residual.dtype == weight.dtype == torch.bfloat16
+            and input_.ndim >= 1
+            and input_.device == residual.device == weight.device
+            and input_.shape[-1] in (768, 3072)
+            and weight.shape == (input_.shape[-1],)
+            and residual.is_contiguous()
+            and weight.is_contiguous()
+            and residual.data_ptr() % 16 == weight.data_ptr() % 16 == 0
+        ):
+            return aiter_ar.mi355x_fused_ar_rms(
+                input_, residual, weight, epsilon, gemma_norm=gemma_norm
+            )
         from vllm.distributed import get_tp_group
 
         device_comm = get_tp_group().device_communicator

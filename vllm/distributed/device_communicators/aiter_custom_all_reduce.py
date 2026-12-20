@@ -41,6 +41,21 @@ class AiterCustomAllreduce:
             kwargs["enable_register_for_capturing"] = False
         self._impl = _AiterCustomAllreduce(group, device, max_size=max_size, **kwargs)
         self._register_graph_buffers = register_graph_buffers
+        self._mi355x_large_ar = None
+
+        from vllm import envs
+
+        if envs.VLLM_ROCM_GFX950_LARGE_AR and not self._impl.disabled:
+            from vllm.platforms.rocm import on_gfx950
+
+            if on_gfx950() and group.size() == 2:
+                try:
+                    from .mi355x_large_ar import MI355XLargeAllReduce
+                except ImportError:
+                    return
+                comm = MI355XLargeAllReduce(group, device)
+                if not comm.disabled:
+                    self._mi355x_large_ar = comm
 
     @property
     def aiter_ca(self):
@@ -63,13 +78,35 @@ class AiterCustomAllreduce:
             and getattr(type(self._impl), "defers_capture_registration", False)
         )
 
+    def should_mi355x_large_ar(self, inp: torch.Tensor) -> bool:
+        comm = self._mi355x_large_ar
+        return comm is not None and comm.should_use(inp)
+
+    def mi355x_fused_ar_rms(
+        self,
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        epsilon: float,
+        gemma_norm: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self._mi355x_large_ar is not None
+        return self._mi355x_large_ar.fused_allreduce_rmsnorm(
+            inp, residual, weight, epsilon, gemma_norm=gemma_norm
+        )
+
     def should_custom_ar(self, inp: torch.Tensor) -> bool:
+        if self.should_mi355x_large_ar(inp):
+            return True
         # AITER's own check accepts any dtype, but its kernel then raises.
         if inp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
             return False
         return self._impl.should_custom_ar(inp)
 
     def custom_all_reduce(self, inp: torch.Tensor) -> torch.Tensor | None:
+        if self.should_mi355x_large_ar(inp):
+            assert self._mi355x_large_ar is not None
+            return self._mi355x_large_ar.all_reduce(inp)
         return self._impl.custom_all_reduce(inp)
 
     def should_custom_ag(self, inp: torch.Tensor) -> bool:
@@ -127,6 +164,9 @@ class AiterCustomAllreduce:
         return self._impl.capture()
 
     def close(self) -> None:
+        if self._mi355x_large_ar is not None:
+            self._mi355x_large_ar.close()
+            self._mi355x_large_ar = None
         self._impl.close()
 
     @property
