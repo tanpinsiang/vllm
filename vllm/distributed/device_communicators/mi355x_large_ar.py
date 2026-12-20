@@ -14,6 +14,8 @@ import ctypes
 import functools
 import subprocess
 import tempfile
+from collections.abc import Iterator
+from contextvars import ContextVar
 from pathlib import Path
 
 import torch
@@ -21,6 +23,19 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 _CODED_RING = 3
+_OVERLAPPED_INPUT: ContextVar[torch.Tensor | None] = ContextVar(
+    "mi355x_overlapped_input", default=None
+)
+
+
+@contextlib.contextmanager
+def overlap_shared_reduction(shared: torch.Tensor) -> Iterator[None]:
+    """Reserve CUs for routed experts only during this shared reduction."""
+    token = _OVERLAPPED_INPUT.set(shared)
+    try:
+        yield
+    finally:
+        _OVERLAPPED_INPUT.reset(token)
 
 
 @functools.cache
@@ -182,6 +197,9 @@ class MI355XLargeAllReduce:
         )
 
     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
+        shared = _OVERLAPPED_INPUT.get()
+        overlap = shared is not None and shared.data_ptr() == inp.data_ptr()
+        blocks, threads = (32, 256) if overlap else (128, 512)
         out = torch.empty_like(inp)
         stream = torch.cuda.current_stream(self.device).cuda_stream
         err = self.lib.mi355x_ar_launch(
@@ -195,8 +213,8 @@ class MI355XLargeAllReduce:
             self._seq_ctrs,
             self.rank,
             _CODED_RING,
-            128,
-            512,
+            blocks,
+            threads,
             4096,
             ctypes.c_void_p(stream),
         )

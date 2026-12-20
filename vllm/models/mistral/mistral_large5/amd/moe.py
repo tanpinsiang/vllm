@@ -259,10 +259,24 @@ def _use_side_stream(rows: int, max_rows: int) -> bool:
     )
 
 
+def _use_prefill_late_fork(moe: "MistralLatentMoE", rows: int) -> bool:
+    # At width 3072, 16384 BF16 rows reach the 96 MiB collective limit.
+    return (
+        moe.prefill_overlap
+        and 4096 <= rows <= 16384
+        and not BreakableCUDAGraphCapture.is_active()
+        and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+    )
+
+
 def _fork(shortcut: torch.Tensor, latent: int, name: LayerNameType) -> torch.Tensor:
     ctx = get_forward_context()
     moe = ctx.no_compile_layers[_resolve_layer_name(name)]
-    if not _use_side_stream(shortcut.shape[0], moe.overlap_max_rows):
+    rows = shortcut.shape[0]
+    if _use_prefill_late_fork(moe, rows):
+        # The join fills this buffer after the shared reduction is enqueued.
+        return shortcut.new_empty((rows, latent))
+    if not _use_side_stream(rows, moe.overlap_max_rows):
         return moe.local_route(shortcut, shortcut)
 
     # The join keeps this input live until the side stream finishes.
@@ -281,6 +295,21 @@ def _fork_fake(
     return shortcut.new_empty((shortcut.shape[0], latent))
 
 
+def _prefill_shared_reduce(shared: torch.Tensor, name: LayerNameType) -> torch.Tensor:
+    moe = get_forward_context().no_compile_layers[_resolve_layer_name(name)]
+    if not _use_prefill_late_fork(moe, shared.shape[0]):
+        return tensor_model_parallel_all_reduce(shared)
+
+    from vllm.distributed.device_communicators.mi355x_large_ar import (
+        overlap_shared_reduction,
+    )
+
+    # Let the side stream wait for the shared GEMMs without waiting for their sum.
+    moe.start.record()
+    with overlap_shared_reduction(shared):
+        return tensor_model_parallel_all_reduce(shared)
+
+
 def _join_inplace(
     local: torch.Tensor,
     shared: torch.Tensor,
@@ -290,12 +319,26 @@ def _join_inplace(
     # Declare local mutated to order its consumers after the side-stream wait.
     ctx = get_forward_context()
     moe = ctx.no_compile_layers[_resolve_layer_name(name)]
-    if _use_side_stream(local.shape[0], moe.overlap_max_rows):
-        moe.done.wait()
-        local.record_stream(torch.cuda.current_stream())
+    rows = local.shape[0]
+    if _use_prefill_late_fork(moe, rows):
+        with torch.cuda.stream(moe.side):
+            moe.start.wait()
+            local.copy_(moe.local_route(shortcut, shortcut))
+            moe.done.record()
+        shortcut.record_stream(moe.side)
+        local.record_stream(moe.side)
+    elif not _use_side_stream(rows, moe.overlap_max_rows):
+        return
+    moe.done.wait()
+    local.record_stream(torch.cuda.current_stream())
 
 
 direct_register_custom_op(op_name="ml5_fork", op_func=_fork, fake_impl=_fork_fake)
+direct_register_custom_op(
+    op_name="ml5_prefill_shared_reduce",
+    op_func=_prefill_shared_reduce,
+    fake_impl=lambda shared, name: torch.empty_like(shared),
+)
 direct_register_custom_op(
     op_name="ml5_join_inplace",
     op_func=_join_inplace,
@@ -433,6 +476,20 @@ class MistralLatentMoE(nn.Module):
             self.experts.router.custom_routing_function = partial(
                 _tp2_route, gate=self.gate, route=custom_router
             )
+        self.prefill_overlap = (
+            self.overlap
+            and envs.VLLM_ROCM_ML5_PREFILL_OVERLAP
+            and envs.VLLM_ROCM_GFX950_LARGE_AR
+            and envs.VLLM_MISTRAL_GFX950_MOE_PREFILL == "flydsl"
+            and (hidden_size, latent_size, num_experts) == (3072, 768, 512)
+            and config.num_experts_per_tok == 10
+            and config.moe_intermediate_size == 4096
+            and clamp_scale == 16.0
+            and reduce_results
+            and parallel.tensor_parallel_size == 2
+            and parallel.world_size_across_dp == 2
+            and parallel.prefill_context_parallel_size == 1
+        )
         if self.overlap:
             self.overlap_max_rows = (
                 64
@@ -461,7 +518,8 @@ class MistralLatentMoE(nn.Module):
             clamp_scale=clamp_scale,
             quant_config=quant_config,
             prefix=f"{prefix}.shared_experts",
-            reduce_results=reduce_results and not self.merge_reductions,
+            reduce_results=reduce_results
+            and not (self.merge_reductions or self.prefill_overlap),
         )
 
     def local_route(
@@ -491,6 +549,10 @@ class MistralLatentMoE(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if local is not None:
             shared = self.shared_experts(ffn_input)
+            if self.prefill_overlap:
+                shared = torch.ops.vllm.ml5_prefill_shared_reduce(
+                    shared, _encode_layer_name(self.name)
+                )
             torch.ops.vllm.ml5_join_inplace(
                 local, shared, router_input, _encode_layer_name(self.name)
             )
@@ -509,4 +571,6 @@ class MistralLatentMoE(nn.Module):
         routed, _ = self.routed_expert_up_proj(self.routed_expert_norm(routed))
         if local is None and not self.merge_reductions:
             shared = self.shared_experts(ffn_input)
+            if self.prefill_overlap:
+                shared = tensor_model_parallel_all_reduce(shared)
         return routed, shared
