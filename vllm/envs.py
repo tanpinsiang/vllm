@@ -1514,7 +1514,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_RDNA_ALLREDUCE_LARGE": lambda: os.getenv(
         "VLLM_ROCM_RDNA_ALLREDUCE_LARGE", "0"
     ),
-    # Prepare exact-zero skipping for grouped four-row gfx1151 W2.
+    # Use K-major W2 weights for gfx1151 zero-skip decode and WMMA prefill.
     "VLLM_MISTRAL_GFX1151_W2_ZSKIP": lambda: (
         os.getenv("VLLM_MISTRAL_GFX1151_W2_ZSKIP", "0").lower() in ("true", "1")
     ),

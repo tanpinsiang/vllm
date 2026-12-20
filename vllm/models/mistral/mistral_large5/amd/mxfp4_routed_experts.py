@@ -11,6 +11,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
+from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
     _FP8_MAX,
     _TINY,
@@ -457,21 +458,6 @@ class MistralMxfp4FlydslExperts(MistralMxfp4TritonExperts):
 class MistralMxfp4RdnaExperts(MistralMxfp4TritonExperts):
     run_experts = staticmethod(rdna_mxfp4_experts)
 
-    def prepare_w2(self, weight: torch.Tensor, scales: torch.Tensor) -> None:
-        # Reset the bound kernel on reload, including a failed repack.
-        self.run_experts = rdna_mxfp4_experts
-        try:
-            from .rdna_mxfp4_zskip_gfx1151 import repack_w2_k_major, try_w2
-
-            packed, packed_scales = repack_w2_k_major(weight, scales)
-        except (ImportError, torch.OutOfMemoryError):
-            return
-
-        def run_w2(a, out, ids, weights, groups):
-            return try_w2(a, packed, packed_scales, out, ids, weights, groups)
-
-        self.run_experts = partial(rdna_mxfp4_experts, try_w2=run_w2)
-
     @staticmethod
     def _supports_current_device() -> bool:
         return is_rdna()
@@ -481,6 +467,12 @@ class MistralMxfp4RdnaExperts(MistralMxfp4TritonExperts):
         weight_key: QuantKey | None, activation_key: QuantKey | None
     ) -> bool:
         return weight_key == kMxfp4Static and activation_key is None
+
+
+class MistralMxfp4RdnaZskipExperts(MistralMxfp4RdnaExperts):
+    run_experts = staticmethod(  # ty: ignore[incompatible-attribute-override]
+        partial(rdna_mxfp4_experts, w2_k_major=True)
+    )
 
 
 class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
@@ -632,6 +624,23 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                 for name, tensor in zip(names, packed, strict=True):
                     replace_parameter(layer, name, tensor)
                 self.experts_cls = MistralMxfp4FlydslExperts
+        elif (
+            GFX1151
+            and envs.VLLM_MISTRAL_GFX1151_W2_ZSKIP
+            and self.moe.moe_backend == "auto"
+            and (e, h, self.moe.experts_per_token) == (512, 768, 10)
+            and i == 4096
+        ):
+            try:
+                from .rdna_mxfp4_zskip_gfx1151 import repack_w2_k_major
+            except ImportError:
+                pass
+            else:
+                w2_km, s2_km = repack_w2_k_major(layer.w2_weight, layer.w2_weight_scale)
+                replace_parameter(layer, "w2_weight", w2_km)
+                replace_parameter(layer, "w2_weight_scale", s2_km)
+                self.experts_cls = MistralMxfp4RdnaZskipExperts
+                init_logger(__name__).info_once("Using gfx1151 K-major W2 zero-skip")
         # On reload, layerwise processing copies into the original kernel tensors.
         # Keep the existing kernel's scale pointers bound to that storage.
         if self.moe_kernel is None:
@@ -639,16 +648,6 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
             self.moe_kernel = mk.FusedMoEKernel(
                 MoEPrepareAndFinalizeNoDPEPModular(),
                 self.experts_cls(self.moe, self.moe_quant_config),
-            )
-        if (
-            GFX1151
-            and envs.VLLM_MISTRAL_GFX1151_W2_ZSKIP
-            and self.moe.moe_backend == "auto"
-            and (e, h, i, self.moe.experts_per_token) == (512, 768, 4096, 10)
-            and isinstance(self.moe_kernel.fused_experts, MistralMxfp4RdnaExperts)
-        ):
-            self.moe_kernel.fused_experts.prepare_w2(
-                layer.w2_weight, layer.w2_weight_scale
             )
         layer._already_called_process_weights_after_loading = True
 

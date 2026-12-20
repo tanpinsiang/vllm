@@ -3,7 +3,6 @@
 """Packed W4A16 routed experts for Mistral Large 5 on RDNA."""
 
 import functools
-from collections.abc import Callable
 
 import torch
 
@@ -369,7 +368,7 @@ def rdna_mxfp4_experts(
     clamp_scale: float,
     *,
     output: torch.Tensor | None = None,
-    try_w2: Callable[..., bool] | None = None,
+    w2_k_major: bool = False,
 ) -> torch.Tensor:
     tokens, hidden = x.shape
     if not tokens:
@@ -378,6 +377,12 @@ def rdna_mxfp4_experts(
     routes = tokens * topk
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
+    if w2_k_major:
+        from .rdna_mxfp4_zskip_gfx1151 import rdna_mxfp4_experts_zskip_gfx1151
+
+        return rdna_mxfp4_experts_zskip_gfx1151(
+            x, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale, output=output
+        )
     nano_shape = (topk, hidden, w1.shape[0]) == (10, 768, 512)
     width = w1.shape[1]
     nano = GFX1201 and nano_shape and width in (2048, 4096)
@@ -494,17 +499,6 @@ def rdna_mxfp4_experts(
         dtype = torch.float32 if down else x.dtype
         out = torch.empty((routes, n), device=x.device, dtype=dtype)
         if decode:
-            if (
-                try_w2 is not None
-                and GFX1151
-                and down
-                and tokens == 4
-                and groups is not None
-                and a.dtype == torch.bfloat16
-                and topk_weights.dtype == torch.float32
-                and try_w2(a, out, topk_ids, topk_weights, groups)
-            ):
-                return out
             _decode_matmul(
                 a,
                 w,
