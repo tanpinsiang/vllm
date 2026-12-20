@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.layers.fused_moe.experts.ocp_mx_routed_dequant import (
     _e2m1_to_f32,
 )
@@ -348,6 +349,15 @@ def _gfx1201_prefill():
     return gfx1201_experts
 
 
+@functools.cache
+def _gfx1201_compact_prefill():
+    try:
+        from .gfx1201_experts_v7 import compact_prefill
+    except ImportError:
+        return None
+    return compact_prefill
+
+
 def rdna_mxfp4_experts(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -462,6 +472,18 @@ def rdna_mxfp4_experts(
             prefill = _gfx1201_prefill()
             if prefill is not None:
                 bm = 64
+                if (
+                    64 < tokens <= 4096
+                    and envs.VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL
+                    and not rdna_decode.INVARIANT
+                    and not envs.VLLM_BATCH_INVARIANT
+                    and (compact := _gfx1201_compact_prefill()) is not None
+                ):
+                    result = compact(
+                        x, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale, output
+                    )
+                    if result is not None:
+                        return result
         sorted_ids, expert_ids, num_padded = moe_align_block_size(
             topk_ids.clamp_min(0), bm, w1.shape[0], pad_sorted_ids=True
         )
