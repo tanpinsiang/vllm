@@ -439,6 +439,14 @@ class MistralLatentMoE(nn.Module):
                 if parallel.world_size_across_dp == 1 and envs.VLLM_ROCM_ML5_OVERLAP_64
                 else 32
             )
+            if (
+                envs.VLLM_ROCM_ML5_OVERLAP_128
+                and parallel.world_size_across_dp == 1
+                and vllm_config.speculative_config is not None
+                and vllm_config.speculative_config.method == "mtp"
+                and vllm_config.num_scheduled_spec_tokens == 1
+            ):
+                self.overlap_max_rows = 128
             self.name = prefix
             layers = vllm_config.compilation_config.static_forward_context
             if prefix in layers:
