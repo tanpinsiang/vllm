@@ -681,6 +681,41 @@ def warmup_kernels(
         acceptance_estimator.warmup()
 
 
+def _warmup_bf16_sparse_mqa(model_runner: GPUModelRunner) -> None:
+    from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
+        MistralSparseMQAAttention,
+    )
+    from vllm.models.mistral.mistral_large5.amd.sparse_mqa_triton import (
+        triton_sparse_mqa_fwd,
+    )
+    from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+
+    for layer in model_runner.get_model().modules():
+        if not isinstance(layer, MistralSparseMQAAttention) or layer.indexer is None:
+            continue
+        cache = layer.attn.kv_cache
+        if cache.dtype != torch.bfloat16:
+            continue
+        rows, _ = flat_kv_row_view(cache[:, 0], cache.shape[2])
+        q = cache.new_zeros((1, layer.num_heads, layer.head_dim))
+        indices = layer.indexer.topk_indices_buffer[:1].unsqueeze(1)
+        counts = indices.new_zeros((1,))
+        # Cache extension can change the flattened row count's alignment.
+        # Zero valid indices let us warm both views without reading KV.
+        aligned = rows.shape[0] // 16 * 16
+        for size in (aligned, aligned - 1):
+            for splits in (1, 2, 4, 8, 16):
+                triton_sparse_mqa_fwd(
+                    q,
+                    rows[:size].unsqueeze(1),
+                    indices,
+                    layer.scaling,
+                    topk_length=counts,
+                    num_splits=splits,
+                )
+        break
+
+
 def _warmup_mistral_mtp(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
@@ -691,29 +726,43 @@ def _warmup_mistral_mtp(
         current_platform.is_rocm()
         and current_platform.is_device_capability((9, 5))
         and model_runner.model_config.quantization == "mistral_large5"
-        and config.parallel_config.world_size_across_dp == 1
         and config.kernel_config.enable_jit_warmup
         and config.speculative_config is not None
         and config.speculative_config.method == "mtp"
     ):
         return
 
-    # The paged indexer specializes on splits derived from the unpadded
-    # verification row count. Pair those rows with aligned and odd prefills
-    # across MXFP8 tile sizes and both sides of the sparse top-k boundary.
+    parallel = config.parallel_config
     start = time.perf_counter()
+    if parallel.world_size_across_dp == 1:
+        # The paged indexer specializes on the unpadded verification row count.
+        # Eight-token seed prompts cover sparse MQA's 16/32/64/128-row splits.
+        contexts = {1: 8192, 3: 2049, 5: 2040}
+        batches = [
+            (n, (512, 1024, 2048, 8192)[(n - 1) // 4] + n % 2, contexts.get(n, 8))
+            for n in range(1, min(17, model_runner.max_num_reqs))
+        ]
+    elif (
+        parallel.world_size_across_dp == parallel.tensor_parallel_size == 2
+        and config.num_scheduled_spec_tokens == 3
+        and config.cache_config.cache_dtype == "bfloat16"
+    ):
+        # Cover both route-count alignments on either side of the 1024-row
+        # expert tile switch. Each MTP3 verification adds four rows.
+        batches = [(4, 512, 8), (1, 513, 8), (1, 1024, 8), (4, 1024, 8), (1, 1025, 8)]
+        _warmup_bf16_sparse_mqa(model_runner)
+    else:
+        return
+
     warmed = 0
-    # Eight-token seed prompts cover sparse MQA's 16/32/64/128-row splits.
-    contexts = {1: 8192, 3: 2049, 5: 2040}
-    for n in range(1, min(17, model_runner.max_num_reqs)):
-        prefill = (512, 1024, 2048, 8192)[(n - 1) // 4] + n % 2
+    for n, prefill, context in batches:
         warmed += run_mixed_prefill_decode_warmup(
             model_runner,
             worker_execute_model,
             worker_sample_tokens,
             prefill + n * model_runner.decode_query_len,
             num_decode_reqs=n,
-            decode_prompt_len=contexts.get(n, 8),
+            decode_prompt_len=context,
         )
     logger.info(
         "Warmed %d mixed MTP batches in %.2f s", warmed, time.perf_counter() - start
