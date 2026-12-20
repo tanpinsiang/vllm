@@ -65,7 +65,6 @@ from vllm.models.mistral.mistral_large5.amd.rdna_decode import (
     GFX950,
     GFX1151,
     GFX1201,
-    INVARIANT,
     MAX_DECODE_TOKENS,
 )
 from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import (
@@ -663,25 +662,13 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                 init_logger(__name__).info_once("Using gfx1151 K-major W2 zero-skip")
         elif (
             GFX1201
-            and INVARIANT
-            and (
-                envs.VLLM_MISTRAL_GFX1201_W2_ZSKIP
-                or envs.VLLM_MISTRAL_GFX1201_W2_ZSKIP_ALLWIDTH
-            )
+            and envs.VLLM_MISTRAL_GFX1201_W2_ZSKIP
             and self.moe.moe_parallel_config.tp_size == 2
             and self.moe.moe_backend == "auto"
             and (e, h, i, self.moe.experts_per_token) == (512, 768, 2048, 10)
         ):
-            all_widths = envs.VLLM_MISTRAL_GFX1201_W2_ZSKIP_ALLWIDTH
-            if all_widths and envs.VLLM_MISTRAL_GFX1201_W2_ZSKIP:
-                raise ValueError("Select only one gfx1201 W2 zero-skip implementation")
-            module = (
-                ".rdna_mxfp4_zskip_gfx1201_allwidth"
-                if all_widths
-                else ".rdna_mxfp4_zskip_gfx1201"
-            )
             try:
-                kernel = import_module(module, __package__)
+                kernel = import_module(".rdna_mxfp4_zskip_gfx1201", __package__)
             except ImportError as exc:
                 init_logger(__name__).warning_once(
                     "gfx1201 K-major W2 unavailable, keeping row-major weights: %s", exc
@@ -694,9 +681,7 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                 )
                 replace_parameter(layer, "w2_weight", weight)
                 replace_parameter(layer, "w2_weight_scale", scale)
-                init_logger(__name__).info_once(
-                    "Using gfx1201 K-major W2 zero-skip from %s", module
-                )
+                init_logger(__name__).info_once("Using gfx1201 K-major W2 zero-skip")
         # On reload, layerwise processing copies into the original kernel tensors.
         # Keep the existing kernel's scale pointers bound to that storage.
         if self.moe_kernel is None:
