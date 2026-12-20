@@ -1,39 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Deterministic (stable) per-row top-k kernel in FlyDSL for RDNA (gfx1151, gfx1201).
+"""Stable wave32 indexer selection for RDNA.
 
-Output contract:
-- Selects the top-k elements per row (by float32 score descending), breaking all
-  ties deterministically to the smallest column index.
-- Output indices are emitted in strictly ascending column-index order
-  (out[0] < out[1] < ... < out[k-1]), relative to row_start (0-based for decode,
-  row_start-relative for prefill).
-- Rows shorter than k emit [0, 1, ..., row_len - 1, -1, ..., -1].
-- Zero output-slot atomics; bitwise identical across runs and CUDA graph replays.
-
-Algorithm overview (pure wave32 FlyDSL, <= 32 KB LDS):
-- Short rows (`row_len <= k`): coalesced `v4i32` store of `[0..row_len-1, -1..]`.
-- Pass 1: 11-bit monotonic fp16 histogram (2048 bins) with dedicated single-value
-  bins for NaN (0), +inf (31), exact 0.0 (1024), and -inf (2047). Exact 0.0 and
-  -inf accumulate in wave registers before a single LDS atomic, eliminating
-  contention on tie-heavy ReLU indexer rows.
-- Path B (common finite threshold bin with `bin_size <= 2000`):
-  - Pass 2 streams the row in ascending index order using a 1-instruction fp32
-    lower-bound reject `~(x < thresh_lo)` and a packed 3-bit ballot/mbcnt wave32
-    prefix scan, storing `bin <= thresh_bin` candidates into LDS (`cand_idx`,
-    `bin_desc`) in strictly ascending index order.
-  - In-LDS exact 32-bit threshold refinement checks if all `bin_desc` share the
-    same top 14 bits (~98% of rows): if so, a single 11-bit pass over bits 17..7
-    isolates the exact threshold when `r1_cnt == 1` (else a 7-bit pass resolves
-    the remaining bits); otherwise a general 11-11-10 pass runs in LDS.
-  - In-LDS deterministic compaction writes the exact `k` winners in ascending
-    index order via coalesced `v4i32` stores.
-- Path A (exact single-value special bin: 0.0 / -inf / +inf / NaN) and Path C
-  (adversarial finite bin with `bin_size > 2000`):
-  - Path A already knows exact `ord_t`; Path C resolves exact 32-bit `ord_t` via
-    global 11-11-10 radix histogram.
-  - Deterministic streaming emit in ascending index order with early exit once
-    `k` winners are emitted.
+The histogram finds the cutoff bin. Refine that bin at FP32 precision
+in LDS, or rescan global memory if the bin is too large. Prefix scans
+emit keys in ascending row-relative order, breaking ties by lower index.
 """
 
 from __future__ import annotations
@@ -66,7 +37,7 @@ _NUM_BINS = 2048
 
 
 def _base_view(t: torch.Tensor) -> torch.Tensor:
-    """Fixed shape to avoid recompilation as sequence lengths change."""
+    """Keep the pointer and avoid shape-specific compilation."""
     return t.as_strided((1,), (1,))
 
 
@@ -156,7 +127,7 @@ def _raw_load_v4i32(bt, voff_bytes, aux=0):
 
 @flyc.jit
 def _load_4_guarded(bt, base, row_len):
-    """Use scalar loads for the final partial vector."""
+    """Load four dwords with scalar loads at the tail."""
     out = fx.make_rmem_tensor(4, fx.Int32)
     if base + fx.Int32(4) <= row_len:
         v = _raw_load_v4i32(bt, base * fx.Int32(4))
@@ -201,7 +172,7 @@ def _ord_signed_f32_from_bits(bits):
 
 
 def _bits_to_bin11_nonzero(bits):
-    """Map fp32 bits other than signed zero and -inf to a bin."""
+    """Bin an FP32 score other than signed zero or negative infinity."""
     abs_bits = bits & fx.Int32(0x7FFFFFFF)
     fval = bits.bitcast(fx.Float32)
     h = fval.to(fx.Float16).bitcast(fx.Int16).to(fx.Int32) & fx.Int32(0xFFFF)
@@ -230,7 +201,7 @@ def _bits_to_bin11(bits):
 def _thresh_bin_lower_f32(thresh_bin):
     """Sound fp32 lower bound for a finite `thresh_bin` in [32, 1023] U [1025, 2016].
 
-    If x < bound, its bin is strictly greater than thresh_bin.
+    For x < bound, _bits_to_bin11(x) > thresh_bin.
     """
     desc16_max = (thresh_bin << fx.Int32(5)) | fx.Int32(31)
     h_pos_min = (desc16_max ^ fx.Int32(0x7FFF)) & fx.Int32(0x7FFF)
@@ -281,7 +252,7 @@ def _block_excl_scan_i32(
 def _block_excl_scan_bit(
     pred, lds_wave, wave_off, lane, wave, num_waves: fx.Constexpr[int]
 ):
-    """Exclusive prefix sum of predicate via ballot and mbcnt."""
+    """Exclusive predicate prefix sum using wave32 ballot and mbcnt."""
     mask = _ballot32(pred)
     w_excl_lane = _mbcnt_lo(mask, 0)
     w_tot = _ctpop32(mask)
@@ -327,7 +298,7 @@ def _block_excl_scan_small4(
 def _block_excl_scan_pair_small4(
     c_cnt, e_cnt, lds_wave, wave_off, lane, wave, num_waves: fx.Constexpr[int]
 ):
-    """Scan two counts in [0, 4] with one barrier."""
+    """Scan two counts in [0, 4] using three ballot bits each."""
     cm0 = _ballot32((c_cnt & fx.Int32(1)) != fx.Int32(0))
     cm1 = _ballot32((c_cnt & fx.Int32(2)) != fx.Int32(0))
     cm2 = _ballot32((c_cnt & fx.Int32(4)) != fx.Int32(0))
@@ -431,7 +402,7 @@ def _build_stable_topk_kernel(
         max_cols: fx.Int32,
         next_n: fx.Int32,
     ):
-        # Total LDS allocation is 32,704 bytes.
+        # The five arrays use at most 32,704 bytes of LDS.
         shared = fx.SharedAllocator()
         hist = (
             shared.allocate(fx.Array[fx.Int32, _NUM_BINS, 16])
@@ -521,9 +492,7 @@ def _build_stable_topk_kernel(
             ) * fx.Int64(4)
             logits_bt = _make_bt(logits_base, row_len * fx.Int32(4))
 
-            # ------------------------------------------------------------------
             # Pass 1: 11-bit monotonic histogram (2048 bins)
-            # ------------------------------------------------------------------
             for i in range_constexpr(_NUM_BINS // THREADS):
                 hist[tid + fx.Int32(i * THREADS)] = fx.Int32(0)
             if tid < fx.Int32(8):
@@ -602,10 +571,8 @@ def _build_stable_topk_kernel(
                 | (thresh_bin == fx.Int32(_BIN_NAN))
             )
 
-            # ------------------------------------------------------------------
             # Path B: Ascending-order Pass 2 + fast 1-pass in-LDS refinement
             #         + LDS compaction + coalesced v4i32 store
-            # ------------------------------------------------------------------
             if (~is_exact_special) & (bin_size <= fx.Int32(MAX_BIN_CAND)):
                 thresh_lo = _thresh_bin_lower_f32(thresh_bin)
                 cand_total = fx.Int32(0)
@@ -745,7 +712,7 @@ def _build_stable_topk_kernel(
 
                 gpu.barrier()
 
-                # Refine the threshold using exact 32-bit scores in LDS.
+                # Refine the threshold at full precision in LDS.
                 rem_k = fx.Int32(TOPK) - count_gt_bin
                 ord_t = fx.Int32(0)
                 need_eq = fx.Int32(1)
@@ -766,7 +733,7 @@ def _build_stable_topk_kernel(
                     gpu.barrier()
 
                     if scalars[6] == fx.Int32(0):
-                        # First refine using bits 17..7.
+                        # First narrow the search with bits 17..7.
                         for i in range_constexpr(_NUM_BINS // THREADS):
                             hist[tid + fx.Int32(i * THREADS)] = fx.Int32(0)
                         gpu.barrier()
@@ -795,7 +762,7 @@ def _build_stable_topk_kernel(
                         pat_hi7 = _shrui(pat, 7)
 
                         if r1_cnt == fx.Int32(1):
-                            # A unique match needs no further pass.
+                            # A unique match needs no second pass.
                             it = tid
                             while it < bin_total:
                                 d = bin_desc[it]
@@ -996,10 +963,8 @@ def _build_stable_topk_kernel(
                     _raw_store_v4i32(out_bt, base_c * fx.Int32(4), vec)
                     v_it = v_it + fx.Int32(THREADS)
             else:
-                # ------------------------------------------------------------------
                 # Path A (exact special bin: 0.0 / -inf / +inf / NaN)
                 # OR Path C (adversarial finite bin with bin_size > MAX_BIN_CAND)
-                # ------------------------------------------------------------------
                 ord_t = fx.Int32(0)
                 need_eq = fx.Int32(TOPK) - count_gt_bin
                 if is_exact_special:
@@ -1122,7 +1087,7 @@ def _build_stable_topk_kernel(
                     ord_t = (gpat | g2_bin) ^ fx.Int32(0x7FFFFFFF)
                     need_eq = fx.Int32(TOPK) - g2_gt
 
-                # Emit in index order until TOPK winners are found.
+                # Reuse hist for the sorted output.
                 eq_cur = fx.Int32(0)
                 out_cur = fx.Int32(0)
                 cs = fx.Int32(0)
@@ -1209,7 +1174,7 @@ def _build_stable_topk_kernel(
     return functools.partial(_run_compiled, run)
 
 
-def flydsl_stable_top_k_per_row_decode(
+def top_k_per_row_decode(
     logits: torch.Tensor,
     next_n: int,
     seq_lens: torch.Tensor,
@@ -1244,7 +1209,7 @@ def flydsl_stable_top_k_per_row_decode(
     )
 
 
-def flydsl_stable_top_k_per_row_prefill(
+def top_k_per_row_prefill(
     logits: torch.Tensor,
     row_starts: torch.Tensor,
     row_ends: torch.Tensor,
@@ -1277,3 +1242,7 @@ def flydsl_stable_top_k_per_row_prefill(
         1,
         torch.cuda.current_stream(),
     )
+
+
+flydsl_stable_top_k_per_row_decode = top_k_per_row_decode
+flydsl_stable_top_k_per_row_prefill = top_k_per_row_prefill

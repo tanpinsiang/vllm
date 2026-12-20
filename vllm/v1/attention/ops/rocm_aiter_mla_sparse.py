@@ -64,12 +64,15 @@ _USE_FUSED_PAGED_MQA_LOGITS = _ON_GFX942 or _ON_GFX950 or _ON_RDNA
 
 
 @functools.cache
-def _rdna_stable_topk():
-    if _ON_RDNA and not _ON_GFX1201 and find_spec("flydsl") is not None:
+def _indexer_topk_ops(stable: bool, k: int, stride: int):
+    if not stable or stride != 1:
+        return torch.ops._C
+    supported = k == 2048 if _ON_GFX1201 else _ON_RDNA and 0 < k <= 2048 and k % 4 == 0
+    if supported and find_spec("flydsl") is not None:
         from vllm.v1.attention.ops.flydsl_kernels import rdna_stable_topk
 
         return rdna_stable_topk
-    return None
+    return torch.ops._C
 
 
 def _decode_logits_workspace(num_rows: int, max_model_len: int) -> torch.Tensor:
@@ -1708,14 +1711,11 @@ def rocm_aiter_sparse_attn_indexer(
     num_decode_tokens = layer_attn_metadata.num_decode_tokens
     pcp_partitioned = layer_attn_metadata.pcp_partitioned
     topk_indices_buffer[: hidden_states.shape[0]] = -1
-    # Atomic emit order and arbitrary tie breaks can change sparse attention
-    # past topk_tokens. Both stable paths prefer smaller indices on ties.
-    rdna_stable = (
-        _rdna_stable_topk()
-        if stable_topk and 0 < topk_tokens <= 2048 and topk_tokens % 4 == 0
-        else None
-    )
-    stable_topk = bool(
+    # The unstable top-k kernels emit in atomic order and pick among tied
+    # scores at random. The sparse attention sums in index order, so outputs
+    # past index_topk keys then differ run to run. Stable selection emits
+    # keys in ascending index order and prefers the lowest index on ties.
+    aiter_stable_topk = bool(
         stable_topk and rocm_aiter_ops.is_stable_indexer_top_k_supported()
     )
 
@@ -1881,7 +1881,7 @@ def rocm_aiter_sparse_attn_indexer(
 
             num_rows = logits.shape[0]
 
-            if stable_topk or rocm_aiter_ops.is_indexer_top_k_supported(
+            if aiter_stable_topk or rocm_aiter_ops.is_indexer_top_k_supported(
                 is_prefill=True,
                 compress_ratio=compress_ratio,
                 num_rows=num_rows,
@@ -1894,15 +1894,11 @@ def rocm_aiter_sparse_attn_indexer(
                     chunk.cu_seqlen_ke,
                     topk_indices,
                     topk_tokens,
-                    stable=stable_topk,
+                    stable=aiter_stable_topk,
                 )
             else:
-                top_k_per_row_prefill = (
-                    rdna_stable.flydsl_stable_top_k_per_row_prefill
-                    if rdna_stable is not None and logits.stride(1) == 1
-                    else torch.ops._C.top_k_per_row_prefill
-                )
-                top_k_per_row_prefill(
+                ops = _indexer_topk_ops(stable_topk, topk_tokens, logits.stride(1))
+                ops.top_k_per_row_prefill(
                     logits,
                     chunk.cu_seqlen_ks,
                     chunk.cu_seqlen_ke,
@@ -2007,7 +2003,7 @@ def rocm_aiter_sparse_attn_indexer(
             max_compressed_seq_len = decode_max_model_len
         else:
             max_compressed_seq_len = layer_attn_metadata.max_seq_len // compress_ratio
-        if stable_topk or (
+        if aiter_stable_topk or (
             rocm_aiter_ops.is_indexer_top_k_supported(
                 is_prefill=False,
                 compress_ratio=compress_ratio,
@@ -2027,15 +2023,11 @@ def rocm_aiter_sparse_attn_indexer(
                 decode_metadata.seq_lens.reshape(-1),
                 topk_indices,
                 topk_tokens,
-                stable=stable_topk,
+                stable=aiter_stable_topk,
             )
         else:
-            top_k_per_row_decode = (
-                rdna_stable.flydsl_stable_top_k_per_row_decode
-                if rdna_stable is not None and logits.stride(1) == 1
-                else torch.ops._C.top_k_per_row_decode
-            )
-            top_k_per_row_decode(
+            ops = _indexer_topk_ops(stable_topk, topk_tokens, logits.stride(1))
+            ops.top_k_per_row_decode(
                 logits,
                 next_n,
                 decode_metadata.seq_lens,
