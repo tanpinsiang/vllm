@@ -174,6 +174,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_RDNA_SORTED_PREFILL: bool = False
     VLLM_MISTRAL_GFX1151_W2_ZSKIP: bool = False
     VLLM_MISTRAL_GFX1201_W2_ZSKIP: bool = False
+    VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL: bool = False
@@ -1545,6 +1546,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ROCM_GFX950_LARGE_AR": lambda: (
         os.getenv("VLLM_ROCM_GFX950_LARGE_AR", "0").lower() in ("true", "1")
+    ),
+    # Enable optional Strix (gfx1151) dynamic-M short dense BF16 and
+    # bit-exact fused MXFP8 prefill WMMA projections (1024 <= M < 4096).
+    "VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL", "0").lower()
+        in ("true", "1")
     ),
     # Enable optional R9700 dense BF16 projections during plain prefill.
     "VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL": lambda: (

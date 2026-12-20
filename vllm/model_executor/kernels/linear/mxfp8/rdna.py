@@ -541,8 +541,22 @@ def _prepare_wmma(layer: torch.nn.Module) -> None:
         logger.warning("MXFP8 WMMA unavailable for %s", weight.shape, exc_info=True)
 
 
+@functools.cache
+def _gfx1151_short_dense_module():
+    try:
+        return import_module(".rdna_short_prefill", __package__)
+    except ImportError:
+        return None
+
+
 def rdna_bf16_prefill(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Dense BF16 projection shared by unquantized and expanded weights."""
+    if _ON_GFX1151 and envs.VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL:
+        module = _gfx1151_short_dense_module()
+        if module is not None:
+            out = module.flydsl_dense_bf16_gemm(x, weight)
+            if out is not None:
+                return out
     try:
         from .rdna_bf16_prefill import flydsl_dense_bf16_gemm
     except ImportError:
@@ -677,11 +691,23 @@ def _rdna_mxfp8_linear(
         _use_skinny_gemm(m, n, k, head=False) and (n != 512 or bias is None)
     ):
         return rdna_gemv(x, weight, scales, bias)
+    short_prefill = (
+        _ON_GFX1151
+        and m >= 1024
+        and bias is None
+        and envs.VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL
+    )
+    if short_prefill and m < 4096:
+        module = _gfx1151_short_dense_module()
+        if module is not None:
+            out = module.flydsl_mxfp8_prefill_gemm(x.reshape(-1, k), weight, scales)
+            if out is not None:
+                return out.view(*x.shape[:-1], n)
     expanded = torch.empty_like(weight, dtype=torch.bfloat16)
     _expand_weights[(weight.numel() // _BLOCK_K,)](
         weight.view(torch.uint8), scales, expanded, _BLOCK_K
     )
-    if _ON_GFX1151 and m >= 2048 and bias is None:
+    if short_prefill or (_ON_GFX1151 and m >= 2048 and bias is None):
         return rdna_bf16_prefill(x, expanded)
     if (
         _ON_GFX1201
@@ -758,6 +784,14 @@ class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
                 packed = tile.transpose(1, 2).contiguous().view_as(data)
                 layer.register_buffer(name, packed, persistent=False)
         _prepare_wmma(layer)
+        if (
+            _ON_GFX1151
+            and envs.VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL
+            and layer.weight.is_cuda
+        ):
+            module = _gfx1151_short_dense_module()
+            if module is not None:
+                module.prewarm_all_rdna_prefill(layer.weight.device)
 
     def apply_weights(
         self,
