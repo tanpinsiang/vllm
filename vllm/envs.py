@@ -178,6 +178,7 @@ if TYPE_CHECKING:
     VLLM_MISTRAL_BF16_FLYDSL: bool = False
     VLLM_MISTRAL_GFX950_MOE_PREFILL: Literal["off", "flydsl"] = "off"
     VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL: bool = False
+    VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL: bool = False
     VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS: bool = False
     VLLM_ROCM_ML5_MTP2_GATHER_WARMUP: bool = False
     VLLM_ROCM_ML5_OVERLAP_64: bool = False
@@ -1547,6 +1548,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL": lambda: (
         os.getenv("VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL", "0").lower() in ("true", "1")
+    ),
+    "VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL": lambda: (
+        os.getenv("VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL", "0").lower() in ("true", "1")
     ),
     "VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS": lambda: (
         os.getenv("VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS", "0").lower() in ("true", "1")
