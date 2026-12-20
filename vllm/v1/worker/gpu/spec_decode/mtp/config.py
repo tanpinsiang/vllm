@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any, get_args
 
+import vllm.envs as envs
 from vllm.config.speculative import MTPModelTypes
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -33,6 +35,17 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
     @classmethod
     def specialize(cls, spec: "SpeculativeConfig") -> type[SpeculatorConfig]:
         if not spec.use_multi_module_mtp():
+            if (
+                envs.VLLM_MISTRAL_MTP_SUFFIX_ASSIST
+                and spec.num_speculative_tokens == 3
+                and spec.draft_model_config is not None
+                and spec.draft_model_config.hf_config.model_type == "mistral_large5_mtp"
+                and current_platform.is_rocm()
+            ):
+                from vllm.platforms.rocm import on_gfx950
+
+                if on_gfx950() and find_spec(_SUFFIX_MODULE) is not None:
+                    return _SuffixMTPSpeculatorConfig
             return cls
         # Imported lazily since it imports this module.
         from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.config import (
@@ -145,3 +158,14 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
         if draft is None:
             return []
         return [getattr(draft.hf_config, "index_share_for_mtp_iteration", False)]
+
+
+_SUFFIX_MODULE = "vllm.v1.worker.gpu.spec_decode.mtp.suffix_speculator"
+
+
+class _SuffixMTPSpeculatorConfig(MTPSpeculatorConfig):
+    speculator_class = f"{_SUFFIX_MODULE}.SuffixMTPSpeculator"
+    prefer_dense_token_history = True
+
+    def hash_factors(self) -> list[Any]:
+        return [*super().hash_factors(), self.speculator_class]

@@ -184,6 +184,7 @@ if TYPE_CHECKING:
     VLLM_MISTRAL_GFX1151_DRAFT_VOCAB: str | None = None
     VLLM_MISTRAL_WIDE_RES_FLYDSL: bool = False
     VLLM_MISTRAL_BF16_FLYDSL: bool = False
+    VLLM_MISTRAL_MTP_SUFFIX_ASSIST: bool = False
     VLLM_MISTRAL_GFX950_MOE_PREFILL: Literal["off", "flydsl"] = "off"
     VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL: bool = False
     VLLM_MISTRAL_GFX950_FP8_MQA_PREFILL: bool = False
@@ -1578,6 +1579,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use optional gfx950 exact BF16 projections on qualified ML5 shapes.
     "VLLM_MISTRAL_BF16_FLYDSL": lambda: (
         os.getenv("VLLM_MISTRAL_BF16_FLYDSL", "0").lower() in ("true", "1")
+    ),
+    # Optional greedy suffix assist for ML5 MTP3 on gfx950.
+    "VLLM_MISTRAL_MTP_SUFFIX_ASSIST": lambda: (
+        os.getenv("VLLM_MISTRAL_MTP_SUFFIX_ASSIST", "0").lower() in ("true", "1")
     ),
     # Optional bit-exact gfx950 ML5 MXFP4 prefill path (M > 160 only).
     "VLLM_MISTRAL_GFX950_MOE_PREFILL": env_with_choices(
