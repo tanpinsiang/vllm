@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: bool = False
     VLLM_MISTRAL_WIDE_RES_FLYDSL: bool = False
+    VLLM_MISTRAL_BF16_FLYDSL: bool = False
     VLLM_ROCM_ML5_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_WIDE_PREFILL: bool = False
     VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL: bool = False
@@ -1520,6 +1521,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable optional gfx950 ML5 wide residual and draft fusions.
     "VLLM_MISTRAL_WIDE_RES_FLYDSL": lambda: (
         os.getenv("VLLM_MISTRAL_WIDE_RES_FLYDSL", "0").lower() in ("true", "1")
+    ),
+    # Use optional gfx950 exact BF16 projections on qualified ML5 shapes.
+    "VLLM_MISTRAL_BF16_FLYDSL": lambda: (
+        os.getenv("VLLM_MISTRAL_BF16_FLYDSL", "0").lower() in ("true", "1")
     ),
     # Fuse the width-four causal convolution into the gfx1151 GDP prefill.
     "VLLM_ROCM_ML5_GDP_PREFILL": lambda: (

@@ -5,6 +5,7 @@
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass
+from importlib import import_module
 
 import torch
 
@@ -485,6 +486,14 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     return False
 
 
+@functools.cache
+def gfx950_exact_bf16():
+    try:
+        return import_module("vllm.models.mistral.mistral_large5.amd.flydsl_exact_bf16")
+    except ImportError:
+        return None
+
+
 def rocm_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -516,6 +525,21 @@ def rocm_unquantized_gemm_impl(
     k = weight.shape[1]
 
     cu_count = num_compute_units()
+
+    if (
+        envs.VLLM_MISTRAL_BF16_FLYDSL
+        and on_gfx950()
+        and cu_count == 256
+        and bias is None
+        and n in (4, 12, 16, 24, 32, 48, 64)
+        and (m, k) in ((768, 3072), (3072, 768), (3072, 1536), (132, 3072))
+        and x.dtype == weight.dtype == torch.bfloat16
+        and envs.VLLM_ROCM_USE_SKINNY_GEMM
+        and rocm_aiter_ops.is_tgemm_enabled()
+        and (module := gfx950_exact_bf16()) is not None
+        and (out := module.try_linear(x, weight)) is not None
+    ):
+        return out
 
     _, fits_wvsplitkrc = wvsplitkrc_dispatch(n, k, m, cu_count)
 

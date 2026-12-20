@@ -10,6 +10,7 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm import envs
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.model import ModelDType
@@ -19,6 +20,7 @@ from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
@@ -31,6 +33,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
 )
+from vllm.model_executor.layers.utils import gfx950_exact_bf16
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.mistral.mistral_large5.amd import rdna_decode
@@ -58,6 +61,7 @@ from vllm.third_party.flash_linear_attention.ops.utils import (
 from vllm.third_party.flash_linear_attention.ops.wy_fast import recompute_w_u_fwd
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -353,6 +357,29 @@ def gated_delta_net_decode(
     return output.masked_fill(~live[:, None, None], 0)
 
 
+def _gdp_projections(
+    x: torch.Tensor, qkv: torch.Tensor, decay: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+
+    module = gfx950_exact_bf16()
+    if module is not None and (pair := module.try_gdp(x, qkv, decay)) is not None:
+        return pair
+    return rocm_unquantized_gemm_impl(x, qkv), rocm_unquantized_gemm_impl(x, decay)
+
+
+def _gdp_projections_fake(x, qkv, decay):
+    return x.new_empty((x.shape[0], qkv.shape[0])), x.new_empty(
+        (x.shape[0], decay.shape[0])
+    )
+
+
+if rdna_decode.GFX950 and envs.VLLM_MISTRAL_BF16_FLYDSL:
+    direct_register_custom_op(
+        "ml5_gdp_projections", _gdp_projections, fake_impl=_gdp_projections_fake
+    )
+
+
 class MistralGDPAttention(GatedDeltaNetAttention):
     """Gated DeltaProduct with the same weights and cache ABI as Mistral 5."""
 
@@ -391,6 +418,19 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             [self.num_v_heads, self.num_v_heads * self.num_householder],
             bias=False,
             prefix=f"{prefix}.w_decay_beta",
+        )
+        self.fuse_gdp_projections = (
+            rdna_decode.GFX950
+            and envs.VLLM_MISTRAL_BF16_FLYDSL
+            and envs.VLLM_ROCM_USE_SKINNY_GEMM
+            and rocm_aiter_ops.is_tgemm_enabled()
+            and not envs.VLLM_BATCH_INVARIANT
+            and num_compute_units() == 256
+            and vllm_config.lora_config is None
+            and isinstance(self.wqkv_gate.quant_method, UnquantizedLinearMethod)
+            and isinstance(self.w_decay_beta.quant_method, UnquantizedLinearMethod)
+            and gfx950_exact_bf16() is not None
+            and self.wqkv_gate.bias is self.w_decay_beta.bias is None
         )
         self.o_proj = RowParallelLinear(
             self.output_dim,
@@ -878,14 +918,25 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         qkv_gate_input: torch.Tensor | QuantizedActivation | None = None,
     ) -> torch.Tensor:
         del positions
-        if qkv_gate_input is None:
-            qkv_gate_input = hidden_states
-        qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+        if (
+            self.fuse_gdp_projections
+            and qkv_gate_input is None
+            and hidden_states.is_cuda
+        ):
+            qkv_gate, gate_logits = torch.ops.vllm.ml5_gdp_projections(
+                hidden_states, self.wqkv_gate.weight, self.w_decay_beta.weight
+            )
+        else:
+            if qkv_gate_input is None:
+                qkv_gate_input = hidden_states
+            qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+            gate_logits = None
         output_dim = self.output_dim // self.tp_size
         mixed_qkv, gate = qkv_gate.split(
             [(self.q_dim + self.k_dim + self.v_dim) // self.tp_size, output_dim], dim=-1
         )
-        gate_logits, _ = self.w_decay_beta(hidden_states)
+        if gate_logits is None:
+            gate_logits, _ = self.w_decay_beta(hidden_states)
         output = hidden_states.new_empty(hidden_states.size(0), output_dim)
         if self.fuse_gfx1201_prefill and hidden_states.shape[0] >= 512:
             torch.ops.vllm.mistral_large5_amd_gdp_attention(
