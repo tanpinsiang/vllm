@@ -70,6 +70,7 @@ from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
 )
 from vllm.models.mistral.mistral_large5.amd.wide_residual import (
+    FUSED_WIDE,
     WideResidualConnection,
     WideResidualReadout,
 )
@@ -371,6 +372,72 @@ class MistralLarge5DecoderLayer(nn.Module):
             update = self.mlp(ffn_input)
         return self.ffn_wide_residual.write(residual_streams, update)
 
+    def forward_gfx950(
+        self,
+        positions: torch.Tensor,
+        residual_streams: torch.Tensor,
+        pending: tuple[WideResidualConnection, torch.Tensor, torch.Tensor | None]
+        | None,
+    ):
+        shortcut = local = normed_bf16 = None
+        attn = self.attention_wide_residual
+        moe = self.mlp if isinstance(self.mlp, MistralLatentMoE) else None
+        if pending is not None:
+            writer, update, extra = pending
+            residual_streams, normed, normed_bf16, shortcut = writer.write_read_norm(
+                residual_streams,
+                update,
+                extra,
+                attn,
+                self.input_layernorm,
+                shortcut=moe.shortcut_wide_residual if moe is not None else None,
+                shortcut_norm=moe.shortcut_norm if moe is not None else None,
+                consumer=self.self_attn.qkv_proj
+                if isinstance(self.self_attn, MistralSparseMQAAttention)
+                and moe is not None
+                else None,
+            )
+        else:
+            norm = self.input_layernorm
+            residual_streams, normed = torch.ops.vllm.ml5_init_read_norm(
+                residual_streams, attn.read_logit, norm.weight, norm.variance_epsilon
+            )
+
+        if moe is not None and moe.overlap:
+            assert shortcut is not None
+            local = moe.fork(shortcut)
+        if isinstance(self.self_attn, MistralGDPAttention):
+            update = self.self_attn(positions, normed)
+        else:
+            update = self.self_attn(
+                normed,
+                normed_hidden_states=normed if normed_bf16 is None else normed_bf16,
+            )
+
+        if self.mlp is None:
+            return residual_streams, (attn, update, None)
+
+        ffn = self.ffn_wide_residual
+        assert ffn is not None and self.post_attention_layernorm is not None
+        dense = moe.shared_experts if moe is not None else self.mlp
+        residual_streams, ffn_input, _, _ = attn.write_read_norm(
+            residual_streams,
+            update,
+            None,
+            ffn,
+            self.post_attention_layernorm,
+            consumer=dense.w1,
+            ffn=True,
+        )
+
+        shared = None
+        if isinstance(self.mlp, MistralLatentMoE):
+            assert shortcut is not None
+            update, shared = self.mlp(ffn_input, shortcut, shortcut, local)
+        else:
+            update = self.mlp(ffn_input)
+        return residual_streams, (ffn, update, shared)
+
 
 @support_torch_compile
 class MistralLarge5Model(nn.Module):
@@ -448,6 +515,36 @@ class MistralLarge5Model(nn.Module):
                 hidden_states = self.embed_input_ids(input_ids)
             if self.residual_in_fp32:
                 hidden_states = hidden_states.float()
+            if (
+                FUSED_WIDE
+                and torch.compiler.is_compiling()
+                and get_pp_group().is_last_rank
+                and self.num_residual_streams == 3
+                and hidden_states.is_cuda
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.ndim == 2
+                and hidden_states.shape[1] == 3072
+                and hidden_states.is_contiguous()
+                and not self.layer_specs[0].is_moe
+            ):
+                # Defer the write to the next reader, including the final readout.
+                pending = None
+                for idx in range(self.start_layer, self.end_layer):
+                    layer = cast(MistralLarge5DecoderLayer, self.layers[idx])
+                    hidden_states, pending = layer.forward_gfx950(
+                        positions, hidden_states, pending
+                    )
+                assert pending is not None
+                writer, update, shared = pending
+                _, out, _, _ = writer.write_read_norm(
+                    hidden_states,
+                    update,
+                    shared,
+                    self.wide_residual_readout,
+                    self.norm,
+                    final=True,
+                )
+                return out
             residual_streams = hidden_states.repeat(1, self.num_residual_streams)
         else:
             assert intermediate_tensors is not None

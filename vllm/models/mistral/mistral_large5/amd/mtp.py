@@ -15,9 +15,11 @@ from vllm import ir
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -48,6 +50,10 @@ from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, GFX1201
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
     SparseMQAMetadata,
+)
+from vllm.models.mistral.mistral_large5.amd.wide_residual import (
+    FUSED_WIDE,
+    quantized_input,
 )
 from vllm.platforms import current_platform
 
@@ -174,14 +180,31 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         rows: torch.Tensor | None = None,
+        final_norm: RMSNorm | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if residual is None:
+        normed_bf16 = None
+        if (
+            final_norm is not None
+            and get_input_quant_key(self.self_attn.qkv_proj) == kMxfp8Dynamic
+        ):
+            residual = hidden_states
+            norm = self.input_layernorm
+            normed_bf16, q, scale = torch.ops.vllm.ml5_draft_norm_quant(
+                hidden_states, norm.weight, norm.variance_epsilon
+            )
+            normed_attn = quantized_input(q, scale)
+        elif residual is None:
             residual = hidden_states
             normed_attn = self.input_layernorm(hidden_states)
         else:
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
-        attn_out = self.self_attn(normed_attn, query_rows=rows)
+        if normed_bf16 is None:
+            attn_out = self.self_attn(normed_attn, query_rows=rows)
+        else:
+            attn_out = self.self_attn(
+                normed_attn, normed_hidden_states=normed_bf16, query_rows=rows
+            )
         if rows is not None:
             residual = residual.index_select(0, rows)
         shortcut_in = residual if self.has_shortcut else None
@@ -202,6 +225,14 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
             else:
                 routed_in = normed_ffn
             routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in)
+            if final_norm is not None:
+                return torch.ops.vllm.ml5_draft_add_norm(
+                    routed_out,
+                    shared_out,
+                    residual,
+                    final_norm.weight,
+                    final_norm.variance_epsilon,
+                )
             ffn_out = routed_out + shared_out
         else:
             ffn_out = self.mlp(normed_ffn)
@@ -338,6 +369,22 @@ class MistralLarge5MTPModel(nn.Module):
         x = self.eagle_linear(inputs_embeds, hidden_states)
         selection = self._query_rows(x.shape[0])
         rows = selection[0] if selection is not None else None
+        if (
+            FUSED_WIDE
+            and torch.compiler.is_compiling()
+            # Preserve the all-reduce and RMSNorm fusion for sharded drafts.
+            and self.eagle_linear.tp_size == 1
+            and self.config.num_hidden_layers == 1
+            and rows is None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and x.shape[1] == 3072
+            and x.is_contiguous()
+        ):
+            layer = self.layers[str(self.layer_offset)]
+            if isinstance(layer.mlp, MistralLatentMoE):
+                return layer(x, None, final_norm=self.norm)[0]
         residual: torch.Tensor | None = None
         for i in range(self.config.num_hidden_layers):
             layer = self.layers[str(self.layer_offset + i)]

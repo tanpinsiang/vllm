@@ -5,9 +5,32 @@
 import torch
 from torch import nn
 
+from vllm import envs
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX950
 from vllm.triton_utils import tl, triton
+
+FUSED_WIDE = (
+    GFX950
+    and envs.VLLM_MISTRAL_WIDE_RES_FLYDSL
+    and envs.VLLM_ROCM_USE_AITER
+    and envs.VLLM_ROCM_USE_AITER_RMSNORM
+    and not envs.VLLM_BATCH_INVARIANT
+)
+if FUSED_WIDE:
+    try:
+        from . import wide_residual_flydsl_gfx950  # noqa: F401
+    except ImportError:
+        FUSED_WIDE = False
+
+
+def quantized_input(q: torch.Tensor, scale: torch.Tensor) -> QuantizedActivation:
+    return QuantizedActivation(q, scale, torch.bfloat16, q.shape, kMxfp8Dynamic)
 
 
 @triton.jit
@@ -106,3 +129,42 @@ class WideResidualConnection(WideResidualReadout):
             update.to(residuals.dtype).unsqueeze(-2),
             write,
         ).flatten(-2)
+
+    def write_read_norm(
+        self,
+        streams: torch.Tensor,
+        update: torch.Tensor,
+        extra: torch.Tensor | None,
+        reader: WideResidualReadout,
+        norm: RMSNorm,
+        *,
+        shortcut: WideResidualReadout | None = None,
+        shortcut_norm: RMSNorm | None = None,
+        consumer: nn.Module | None = None,
+        ffn: bool = False,
+        final: bool = False,
+    ):
+        quant = consumer is not None and get_input_quant_key(consumer) == kMxfp8Dynamic
+        outputs = torch.ops.vllm.ml5_write_read_norm(
+            streams,
+            update,
+            extra,
+            self.write_logit,
+            self.retention_logit,
+            reader.read_logit,
+            norm.weight,
+            self.max_forget,
+            norm.variance_epsilon,
+            shortcut.read_logit if shortcut is not None else None,
+            shortcut_norm.weight if shortcut_norm is not None else None,
+            quant,
+            ffn,
+            final,
+        )
+        activation = quantized_input(*outputs[-2:]) if quant else outputs[1]
+        return (
+            outputs[0],
+            activation,
+            outputs[1] if shortcut is not None else None,
+            outputs[2] if shortcut is not None else None,
+        )
