@@ -11,6 +11,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheConfig, CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
@@ -134,6 +135,52 @@ def gfx1201_sparse_mqa_fp8_fwd(
                 if result is not None:
                     return result
     return triton_sparse_mqa_fp8_fwd(
+        q, kv, indices, sm_scale, attn_sink, topk_length, out, num_splits
+    )
+
+
+@functools.cache
+def _gfx950_bf16_flydsl_prefill():
+    try:
+        from .sparse_mqa_bf16_prefill_gfx950 import (
+            can_use_gfx950_bf16_prefill,
+            flydsl_sparse_mqa_bf16_prefill_fwd,
+        )
+    except ImportError:
+        return None
+    return can_use_gfx950_bf16_prefill, flydsl_sparse_mqa_bf16_prefill_fwd
+
+
+def gfx950_sparse_mqa_bf16_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    attn_sink: torch.Tensor | None = None,
+    topk_length: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    num_splits: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bit-exact gfx950 FlyDSL BF16 sparse-MQA prefill (SPLITS=1 only)."""
+    if attn_sink is None:
+        entry = _gfx950_bf16_flydsl_prefill()
+        if entry is not None:
+            can_use, prefill = entry
+            from vllm.utils.platform_utils import num_compute_units
+
+            if can_use(
+                q,
+                kv,
+                indices,
+                topk_length,
+                out,
+                num_splits,
+                num_cus=num_compute_units(q.device.index),
+            ):
+                return prefill(
+                    q, kv, indices, sm_scale, attn_sink, topk_length, out, num_splits
+                )
+    return triton_sparse_mqa_fwd(
         q, kv, indices, sm_scale, attn_sink, topk_length, out, num_splits
     )
 
@@ -356,6 +403,16 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
 
                 if load_gfx950_mqa() is not None:
                     self.decode_kernel = hip_sparse_mqa_fp8_fwd
+        if (
+            rdna_decode.GFX950
+            and not self.is_fp8
+            and self.octave_fmt is None
+            and self.dcp_world_size == 1
+            and 1 <= num_heads <= 16
+            and envs.VLLM_MISTRAL_GFX950_BF16_MQA_PREFILL
+            and _gfx950_bf16_flydsl_prefill() is not None
+        ):
+            self.kernel = gfx950_sparse_mqa_bf16_fwd
         vllm_config = get_current_vllm_config()
         if self.is_fp8:
             config = vllm_config.model_config.hf_text_config
