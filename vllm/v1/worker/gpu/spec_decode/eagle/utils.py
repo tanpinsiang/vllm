@@ -72,6 +72,7 @@ def share_target_lm_head(
             target_lm_head,
             quantization,
             prefix_size=getattr(draft_model, "draft_head_prefix_size", None),
+            local_rows=getattr(draft_model, "draft_head_local_rows", None),
         )
     if draft_lm_head is not None:
         del draft_model.lm_head

@@ -46,7 +46,11 @@ from vllm.models.mistral.mistral_large5.amd.model import (
     prepare_ml5_weights,
 )
 from vllm.models.mistral.mistral_large5.amd.moe import MistralLatentMoE
-from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, GFX1201
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import (
+    GFX1151,
+    GFX1201,
+    INVARIANT,
+)
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
     SparseMQAMetadata,
@@ -472,13 +476,42 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
         )
         extra = vllm_config.additional_config
-        self.draft_head_prefix_size = (
-            extra.get("draft_head_prefix_size") if isinstance(extra, dict) else None
+        if not isinstance(extra, dict):
+            extra = {}
+        invariant_tp2_mtp3 = (
+            INVARIANT
+            and vllm_config.parallel_config.tensor_parallel_size == 2
+            and speculative_config.num_speculative_tokens == 3
         )
+        self.draft_head_prefix_size = extra.get("draft_head_prefix_size")
         if speculative_config.draft_lm_head_quantization is not None:
             self.logits_processor.head_dtype = draft_model_config.head_dtype
         elif self.draft_head_prefix_size is not None:
             raise ValueError("A draft head prefix requires draft_lm_head_quantization.")
+
+        if invariant_tp2_mtp3 and (path := extra.get("gfx1201_draft_vocab")):
+            from vllm.distributed import get_tensor_model_parallel_rank
+            from vllm.models.mistral.mistral_large5.amd.gfx1201_draft import (
+                load_draft_vocab,
+            )
+
+            if (
+                speculative_config.draft_lm_head_quantization is None
+                or self.draft_head_prefix_size is not None
+                or vllm_config.lora_config
+            ):
+                raise ValueError(
+                    "Draft vocab requires a quantized copy without LoRA or prefix."
+                )
+            ids, rows = load_draft_vocab(
+                path, self.config.vocab_size, get_tensor_model_parallel_rank()
+            )
+            self.register_buffer(
+                "draft_vocab_ids",
+                ids.to(current_platform.device_type),
+                persistent=False,
+            )
+            self.draft_head_local_rows = rows
 
     def embed_input_ids(
         self,
@@ -518,6 +551,14 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             # Keep the sampler's full vocabulary layout for rejection sampling.
             logits = torch.nn.functional.pad(
                 logits, (0, self.config.vocab_size - logits.shape[-1]), value=-torch.inf
+            )
+        elif logits is not None and hasattr(self, "draft_vocab_ids"):
+            from vllm.models.mistral.mistral_large5.amd.gfx1201_draft import (
+                expand_draft_logits,
+            )
+
+            logits = expand_draft_logits(
+                logits, self.draft_vocab_ids, self.config.vocab_size
             )
         return logits
 

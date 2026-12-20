@@ -275,7 +275,10 @@ def lm_head_padding_size(tp_size: int) -> int:
 
 
 def _quantize_copy(
-    lm_head: ParallelLMHead, quantization: QuantSpec, prefix_size: int | None
+    lm_head: ParallelLMHead,
+    quantization: QuantSpec,
+    prefix_size: int | None,
+    local_rows: torch.Tensor | None,
 ) -> ParallelLMHead:
     if (
         not isinstance(
@@ -297,6 +300,18 @@ def _quantize_copy(
         or prefix_size % lm_head.padding_size
     ):
         raise ValueError("A draft vocabulary prefix needs TP1 and aligned head rows.")
+    weight = lm_head.weight.data[:prefix_size]
+    if local_rows is not None:
+        size = local_rows.numel() * lm_head.tp_size
+        if (
+            prefix_size is not None
+            or local_rows.ndim != 1
+            or not 0 < size <= lm_head.org_vocab_size
+            or size % lm_head.padding_size
+        ):
+            raise ValueError("Selected draft rows require equal aligned shards.")
+        prefix_size = size
+        weight = weight.index_select(0, local_rows.to(weight.device))
     with set_default_torch_dtype(dtype):
         head = ParallelLMHead(
             prefix_size or lm_head.num_embeddings,
@@ -308,9 +323,9 @@ def _quantize_copy(
             disable_tp=lm_head.disable_tp,
             quant_config=lm_head_quant_config(quantization),
         )
-    # Never loaded: the weight reads the source storage, never a copy of it.
+    # The temporary selected weights are released after quantization.
     head.weight = ModelWeightParameter(
-        data=lm_head.weight.data[:prefix_size],
+        data=weight,
         input_dim=1,
         output_dim=0,
         weight_loader=_quantized_at_load,
@@ -326,25 +341,29 @@ def _quantize_copy(
 
 # Each quantized copy maps to the head it is derived from. Weak keys, and no
 # module attribute, so the copy never owns the source as a submodule.
-_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, QuantSpec, int | None]] = (
-    WeakKeyDictionary()
-)
+_SOURCES: WeakKeyDictionary[
+    Module, tuple[ParallelLMHead, QuantSpec, int | None, torch.Tensor | None]
+] = WeakKeyDictionary()
 
 
 def quantized_lm_head_copy(
-    lm_head: ParallelLMHead, quantization: QuantSpec, *, prefix_size: int | None = None
+    lm_head: ParallelLMHead,
+    quantization: QuantSpec,
+    *,
+    prefix_size: int | None = None,
+    local_rows: torch.Tensor | None = None,
 ) -> ParallelLMHead:
     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
 
-    `lm_head` is left unchanged and no bf16 copy of its weight is made. The copy
-    is derived state: `refresh_quantized_lm_heads` re-derives it after `lm_head`
-    changes.
+    `local_rows` selects a fixed number of rows on each rank before quantizing.
+    The source stays unchanged. `refresh_quantized_lm_heads` re-derives the
+    same selection after a reload.
     """
-    head = _quantize_copy(lm_head, quantization, prefix_size)
+    head = _quantize_copy(lm_head, quantization, prefix_size, local_rows)
     # Keep it out of layerwise reload, which would re-run
     # process_weights_after_loading on the already-quantized weight.
     get_layerwise_info(head).reset()
-    _SOURCES[head] = (lm_head, quantization, prefix_size)
+    _SOURCES[head] = (lm_head, quantization, prefix_size, local_rows)
     logger.info(
         "Quantized a copy of the lm_head (%d x %d per rank) to %s with %s.",
         head.output_size_per_partition,

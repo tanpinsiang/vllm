@@ -252,3 +252,19 @@ def test_draft_head_prefix_reload(default_vllm_config, dist_init, monkeypatch):
     target.weight.data.zero_()
     refresh_quantized_lm_heads(prefix)
     assert logits(prefix, x).count_nonzero() == 0
+
+
+@requires_cuda
+def test_draft_head_selected_rows_reload(default_vllm_config, dist_init, monkeypatch):
+    target = _target_head(monkeypatch)
+    spec = QuantizationConfigArgs(lm_head="int4_per_group_32_asym").lm_head
+    assert spec is not None
+    rows = torch.arange(0, 3072, 2, device="cuda")
+    full = quantized_lm_head_copy(target, spec)
+    selected = quantized_lm_head_copy(target, spec, local_rows=rows)
+    x = torch.randn(4, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    logits = LogitsProcessor(VOCAB)
+    assert torch.equal(logits(selected, x), logits(full, x).index_select(-1, rows))
+    target.weight.data.index_fill_(0, rows, 0)
+    refresh_quantized_lm_heads(selected)
+    assert logits(selected, x).count_nonzero() == 0

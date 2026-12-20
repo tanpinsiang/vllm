@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Backend isolation and wide residual behavior for Mistral Large 5."""
 
+import json
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -373,3 +374,26 @@ def test_mtp_prefix_masks_truncated_logits():
     torch.testing.assert_close(logits[:, :4], hidden_states)
     assert logits.size(1) == 8
     assert torch.isneginf(logits[:, 4:]).all()
+
+
+def test_mtp_tp2_draft_vocab(tmp_path):
+    from vllm.models.mistral.mistral_large5.amd.gfx1201_draft import (
+        expand_draft_logits,
+        load_draft_vocab,
+    )
+
+    path = tmp_path / "ids.json"
+    selected = list(range(0, 128, 2)) + list(range(129, 256, 2))
+    path.write_text(json.dumps(selected))
+    full = torch.arange(-512, 0).reshape(2, 256).float()
+    parts = []
+    for rank, shard in enumerate(full.chunk(2, dim=-1)):
+        ids, local = load_draft_vocab(str(path), 256, rank)
+        parts.append(shard.index_select(-1, local))
+    result = expand_draft_logits(torch.cat(parts, dim=-1), ids, 256)
+    expected = torch.full_like(full, -torch.inf)
+    expected[:, selected] = full[:, selected]
+    assert torch.equal(result, expected)
+    path.write_text(json.dumps(list(range(128))))
+    with pytest.raises(ValueError, match="equally split"):
+        load_draft_vocab(str(path), 256, 0)
