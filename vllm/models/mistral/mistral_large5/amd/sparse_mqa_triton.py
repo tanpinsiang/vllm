@@ -4,9 +4,10 @@
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.kernels.linear.mxfp8.rdna import rdna_e4m3_to_float
 from vllm.models.mistral.mistral_large5.amd import is_rdna
-from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, GFX1201
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX950, GFX1151, GFX1201
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     GROUP_SIZE,
@@ -107,7 +108,11 @@ def _read_half(
     return result
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=(
+        ["num_rows"] if GFX950 and envs.VLLM_MISTRAL_GFX950_MQA_DYNAMIC_ROWS else []
+    )
+)
 def _sparse_mqa(
     q,
     cache,
