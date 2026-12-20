@@ -2,17 +2,26 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Balanced TP2 vocabulary selection for the ML5 proposal head."""
 
+import hashlib
 import json
 from pathlib import Path
 
 import torch
 
+DRAFT_VOCAB_SHA256 = "1604bb31e7b85c5962e4d9ba65298100b7e07f9f010b82d438656d8958be0b25"
+
 
 def load_draft_vocab(
-    path: str, vocab_size: int, rank: int
+    path: str, vocab_size: int, rank: int, *, expected_sha256: str | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return global proposal IDs and this rank's offsets in the source shard."""
-    ids = json.loads(Path(path).read_bytes())
+    data = Path(path).read_bytes()
+    if (
+        expected_sha256 is not None
+        and hashlib.sha256(data).hexdigest() != expected_sha256
+    ):
+        raise ValueError(f"Draft vocabulary SHA256 mismatch on TP rank {rank}")
+    ids = json.loads(data)
     shard = vocab_size // 2
     if (
         not isinstance(ids, list)

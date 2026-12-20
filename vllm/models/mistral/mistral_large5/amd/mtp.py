@@ -492,6 +492,7 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         if invariant_tp2_mtp3 and (path := extra.get("gfx1201_draft_vocab")):
             from vllm.distributed import get_tensor_model_parallel_rank
             from vllm.models.mistral.mistral_large5.amd.gfx1201_draft import (
+                DRAFT_VOCAB_SHA256,
                 load_draft_vocab,
             )
 
@@ -504,7 +505,10 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
                     "Draft vocab requires a quantized copy without LoRA or prefix."
                 )
             ids, rows = load_draft_vocab(
-                path, self.config.vocab_size, get_tensor_model_parallel_rank()
+                path,
+                self.config.vocab_size,
+                get_tensor_model_parallel_rank(),
+                expected_sha256=DRAFT_VOCAB_SHA256,
             )
             self.register_buffer(
                 "draft_vocab_ids",
