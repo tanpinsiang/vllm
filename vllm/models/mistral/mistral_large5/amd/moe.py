@@ -10,6 +10,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import (
@@ -249,10 +250,10 @@ class ClampedReLU2RoutedExperts(RoutedExperts):
         return method
 
 
-def _use_side_stream(rows: int) -> bool:
+def _use_side_stream(rows: int, max_rows: int) -> bool:
     # Warm up in eager mode. A fork must never cross a piecewise graph boundary.
     return (
-        rows <= 32
+        rows <= max_rows
         and not BreakableCUDAGraphCapture.is_active()
         and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
     )
@@ -261,7 +262,7 @@ def _use_side_stream(rows: int) -> bool:
 def _fork(shortcut: torch.Tensor, latent: int, name: LayerNameType) -> torch.Tensor:
     ctx = get_forward_context()
     moe = ctx.no_compile_layers[_resolve_layer_name(name)]
-    if not _use_side_stream(shortcut.shape[0]):
+    if not _use_side_stream(shortcut.shape[0], moe.overlap_max_rows):
         return moe.local_route(shortcut, shortcut)
 
     # The join keeps this input live until the side stream finishes.
@@ -289,7 +290,7 @@ def _join_inplace(
     # Declare local mutated to order its consumers after the side-stream wait.
     ctx = get_forward_context()
     moe = ctx.no_compile_layers[_resolve_layer_name(name)]
-    if _use_side_stream(local.shape[0]):
+    if _use_side_stream(local.shape[0], moe.overlap_max_rows):
         moe.done.wait()
         local.record_stream(torch.cuda.current_stream())
 
@@ -433,6 +434,11 @@ class MistralLatentMoE(nn.Module):
                 _tp2_route, gate=self.gate, route=custom_router
             )
         if self.overlap:
+            self.overlap_max_rows = (
+                64
+                if parallel.world_size_across_dp == 1 and envs.VLLM_ROCM_ML5_OVERLAP_64
+                else 32
+            )
             self.name = prefix
             layers = vllm_config.compilation_config.static_forward_context
             if prefix in layers:
