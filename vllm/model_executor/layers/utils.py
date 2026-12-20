@@ -639,6 +639,18 @@ def rocm_unquantized_gemm_impl(
         from vllm.model_executor.kernels.linear.mxfp8.rdna import rdna_bf16_prefill
 
         return rdna_bf16_prefill(x, weight)
+    if (
+        n >= 256
+        and bias is None
+        and on_gfx1201()
+        and envs.VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL
+    ):
+        from vllm.model_executor.kernels.linear.mxfp8.rdna import (
+            try_gfx1201_dense_prefill,
+        )
+
+        if (out := try_gfx1201_dense_prefill(x, weight)) is not None:
+            return out
     return torch.nn.functional.linear(x, weight, bias)
 
 

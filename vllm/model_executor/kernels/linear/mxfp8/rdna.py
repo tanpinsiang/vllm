@@ -3,6 +3,7 @@
 """RDNA decode projections with BF16 inputs and FP32 accumulation."""
 
 import functools
+from importlib import import_module
 
 import torch
 
@@ -550,6 +551,60 @@ def rdna_bf16_prefill(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return out if out is not None else torch.nn.functional.linear(x, weight)
 
 
+@functools.cache
+def _gfx1201_dense_module():
+    try:
+        return import_module(
+            "vllm.model_executor.kernels.linear.flydsl_dense_bf16_gfx1201"
+        )
+    except ImportError:
+        return None
+
+
+def try_gfx1201_dense_prefill(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor | None:
+    if (
+        not _ON_GFX1201
+        or envs.VLLM_ROCM_RDNA_INVARIANT
+        or envs.VLLM_BATCH_INVARIANT
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not x.is_cuda
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or not is_forward_context_available()
+    ):
+        return None
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    metadata = get_forward_context().attn_metadata
+    if not isinstance(metadata, dict):
+        return None
+    for layer in metadata.values():
+        if isinstance(layer, GDNAttentionMetadata):
+            if (
+                layer.num_prefill_tokens < 256
+                or layer.num_decode_tokens
+                or layer.num_spec_decodes
+            ):
+                return None
+            break
+    else:
+        return None
+
+    module = _gfx1201_dense_module()
+    if module is None:
+        return None
+    n, k = weight.shape
+    x2 = x.view(-1, k)
+    cfg = module.select_config(x2.shape[0], n, k)
+    if cfg is None:
+        return None
+    out = module.flydsl_dense_bf16_gemm_gfx1201(x2, weight, cfg=cfg)
+    return out.view(*x.shape[:-1], n)
+
+
 def _rdna_mxfp8_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -628,6 +683,14 @@ def _rdna_mxfp8_linear(
     )
     if _ON_GFX1151 and m >= 2048 and bias is None:
         return rdna_bf16_prefill(x, expanded)
+    if (
+        _ON_GFX1201
+        and m >= 256
+        and bias is None
+        and envs.VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL
+        and (out := try_gfx1201_dense_prefill(x, expanded)) is not None
+    ):
+        return out
     return torch.nn.functional.linear(x, expanded, bias)
 
 

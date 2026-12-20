@@ -170,6 +170,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: bool = False
     VLLM_ROCM_ML5_INDEXER_PREFILL: Literal["off", "cached", "sampled"] = "off"
     VLLM_MISTRAL_GFX1151_W2_ZSKIP: bool = False
+    VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: bool = False
     VLLM_ROCM_ML5_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_WIDE_PREFILL: bool = False
     VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL: bool = False
@@ -1505,6 +1506,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Prepare exact-zero skipping for grouped four-row gfx1151 W2.
     "VLLM_MISTRAL_GFX1151_W2_ZSKIP": lambda: (
         os.getenv("VLLM_MISTRAL_GFX1151_W2_ZSKIP", "0").lower() in ("true", "1")
+    ),
+    # Enable optional R9700 dense BF16 projections during plain prefill.
+    "VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL", "0").lower() in ("true", "1")
     ),
     # Fuse the width-four causal convolution into the gfx1151 GDP prefill.
     "VLLM_ROCM_ML5_GDP_PREFILL": lambda: (
