@@ -822,7 +822,7 @@ def test_gfx1201_fp8_prefill_dispatch(monkeypatch, tokens, heads):
     assert not any(used)
     actual = run(None)
     assert actual[0] is out
-    assert any(used) == (tokens >= 32 and heads == 8)
+    assert any(used) == ((ops.rdna_decode.INVARIANT or tokens >= 32) and heads == 8)
     monkeypatch.setattr(ops, "_gfx1201_flydsl_prefill", lambda: None)
     ref = ops.triton_sparse_mqa_fp8_fwd(q, kv, ids, 0.0625, topk_length=counts)
     torch.testing.assert_close(actual[0], ref[0], atol=0.032, rtol=0)
@@ -876,3 +876,38 @@ def test_gfx1201_prefill_wide_cache():
     ref = run(compact, idx)
     for a, b in zip(actual, ref):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+def test_gfx1201_sparse_invariant_replay(monkeypatch):
+    from vllm.models.mistral.mistral_large5.amd import sparse_mqa as ops
+
+    if not ops.rdna_decode.GFX1201:
+        pytest.skip("requires gfx1201")
+    pytest.importorskip("flydsl")
+    monkeypatch.setattr(ops.rdna_decode, "INVARIANT", True)
+    torch.manual_seed(112)
+    kv = torch.empty(32, 128, FP8_ROW_BYTES, device="cuda", dtype=torch.uint8)
+    k = torch.randn(4096, 256, device="cuda", dtype=torch.bfloat16)
+    write_fp8_rows(k, torch.randn_like(k), kv, torch.arange(4096, device="cuda"))
+    rows = kv.view(-1, 1, FP8_ROW_BYTES)
+    q = torch.randn(257, 8, 256, device="cuda", dtype=torch.bfloat16)
+    ids = torch.randint(4096, (257, 1, 2048), device="cuda", dtype=torch.int32)
+    lens = torch.randint(2049, (257,), device="cuda", dtype=torch.int32)
+    lens[0], lens[1], lens[24] = 0, 2048, 1
+    ids.masked_fill_(torch.arange(2048, device="cuda") >= lens[:, None, None], -1)
+
+    def run(start, m):
+        s = slice(start, start + m)
+        return ops.gfx1201_sparse_mqa_fp8_fwd(
+            q[s], rows, ids[s], 0.0625, topk_length=lens[s]
+        )[0]
+
+    ref = run(0, len(q))
+    for m in (1, 4, 12, 24, 48, 49, 92):
+        assert torch.equal(run(1, m), ref[1 : m + 1])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run(1, 24)
+    q.neg_()
+    graph.replay()
+    assert torch.equal(out, run(0, len(q))[1:25])

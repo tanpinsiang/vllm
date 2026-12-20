@@ -495,7 +495,20 @@ def rocm_unquantized_gemm_impl(
 
         return linear_batch_invariant(x, weight, bias)
 
-    from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_rdna4
+    from vllm.platforms.rocm import (
+        on_gfx1x,
+        on_gfx9,
+        on_gfx11,
+        on_gfx950,
+        on_gfx1201,
+        on_rdna4,
+    )
+
+    if envs.VLLM_ROCM_RDNA_INVARIANT and on_gfx1201():
+        from vllm.model_executor.kernels.linear.mxfp8.rdna_bf16_wmma import bf16_linear
+
+        if (out := bf16_linear(x, weight, bias)) is not None:
+            return out
 
     n = x.numel() // x.size(-1)
     m = weight.shape[0]

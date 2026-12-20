@@ -14,6 +14,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.runtime.device import get_rocm_arch
 
 from vllm.logger import init_logger
+from vllm.models.mistral.mistral_large5.amd import rdna_decode
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     HEAD_SIZE,
@@ -1358,7 +1359,7 @@ def _can_use_flydsl_prefill(
         return False
     tokens, heads, _ = q.shape
     if (
-        tokens < _MIN_PREFILL_TOKENS
+        tokens < (1 if rdna_decode.INVARIANT else _MIN_PREFILL_TOKENS)
         or heads != 8
         or out.dtype != q.dtype
         or not kv.shape[0]
@@ -1429,7 +1430,7 @@ def flydsl_sparse_mqa_fp8_fwd(
 
     stream = torch.cuda.current_stream(q.device)
     gfx12 = is_target_gfx12()
-    if tokens >= _MIN_TP2_PAIRED_TOKENS:
+    if rdna_decode.INVARIANT or tokens >= _MIN_TP2_PAIRED_TOKENS:
         fn = _build_bq2_tp2(2, has_counts, gfx12, gfx12)
         grid = ((tokens + 1) // 2,)
     else:

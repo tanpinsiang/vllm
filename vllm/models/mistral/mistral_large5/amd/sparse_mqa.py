@@ -120,7 +120,7 @@ def gfx1201_sparse_mqa_fp8_fwd(
     """Use WMMA for the power-of-two FP8 cache written by this backend."""
     if (
         rdna_decode.GFX1201
-        and q.shape[0] >= 32
+        and (rdna_decode.INVARIANT or q.shape[0] >= 32)
         and q.shape[1] == 8
         and attn_sink is None
         and num_splits in (None, 1)
@@ -346,6 +346,8 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             and self.dcp_world_size == 1
         ):
             self.kernel = gfx1201_sparse_mqa_fp8_fwd
+            if rdna_decode.INVARIANT:
+                self.decode_kernel = self.kernel
         if self.is_fp8 and self.dcp_world_size == 1 and num_heads == 16:
             from vllm.platforms.rocm import on_gfx950
 

@@ -684,3 +684,25 @@ def test_gfx1201_expert_prefill(nano_experts, monkeypatch):
     monkeypatch.setattr(ops, "_gfx1201_prefill", lambda: None)
     assert torch.equal(small, run(64))
     assert torch.equal(actual, run(4096))
+
+
+@pytest.mark.skipif(not rdna_decode.GFX1201, reason="requires gfx1201")
+def test_gfx1201_tp2_invariant_experts(monkeypatch):
+    pytest.importorskip("flydsl")
+    from vllm.models.mistral.mistral_large5.amd import rdna_mxfp4 as ops
+
+    monkeypatch.setattr(rdna_decode, "INVARIANT", True)
+    experts = _nano_experts(2048)
+    x = torch.randn(256, 768, device="cuda", dtype=torch.bfloat16)
+    ids = torch.rand(256, 512, device="cuda").topk(10).indices.int()
+    ids[1:35] = ids[0].clone()
+    weights = torch.rand(256, 10, device="cuda").softmax(-1)
+
+    def run(m):
+        return ops.rdna_mxfp4_experts(x[:m], *experts, ids[:m], weights[:m], 16.0)
+
+    ref = run(256)
+    for m in (1, 4, 8, 12, 24, 48, 49, 64):
+        assert torch.equal(run(m).view(torch.int16), ref[:m].view(torch.int16)), m
+    monkeypatch.setattr(ops, "_gfx1201_prefill", lambda: None)
+    assert torch.equal(run(256), ref)

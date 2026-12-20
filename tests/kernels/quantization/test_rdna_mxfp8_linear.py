@@ -447,3 +447,54 @@ def test_rdna_bf16x12_wmma_dispatch():
     assert kernels(3072, 1536, 1536) == expected(6, 33)
     assert not kernels(768, 3072, 3136)
     assert kernels(3072, 768, 768) == expected(6, 17)
+
+
+@pytest.mark.parametrize(
+    "n,k,mx",
+    [
+        (9216, 3072, False),
+        (3072, 768, False),
+        (768, 3072, False),
+        (48, 3072, False),
+        (132, 3072, False),
+        (131072, 3072, False),
+        (512, 3072, True),
+        (2048, 3072, True),
+        (2560, 3072, True),
+        (6144, 3072, True),
+        (3072, 2048, True),
+        (3072, 6144, True),
+    ],
+)
+def test_gfx1201_tp2_invariant_linear(monkeypatch, n, k, mx):
+    from vllm.model_executor.kernels.linear.mxfp8 import rdna
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+
+    if not rdna._ON_GFX1201:
+        pytest.skip("requires gfx1201")
+    pytest.importorskip("flydsl")
+    monkeypatch.setattr(rdna.envs, "VLLM_ROCM_RDNA_INVARIANT", True)
+    torch.manual_seed(301)
+    x = torch.randn(257, k, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    head = n == 131072
+    if mx:
+        weight = weight.to(torch.float8_e4m3fn)
+        scales = torch.randint(119, 128, (n, k // 32), device="cuda", dtype=torch.uint8)
+
+    def apply(rows):
+        if mx:
+            return rdna._rdna_mxfp8_linear(rows, weight, scales, None)
+        if head:
+            return rdna.rdna_bf16_logits(rows, weight)
+        return rocm_unquantized_gemm_impl(rows, weight)
+
+    x[4].zero_()
+    x[4, k - 9] = 1
+    ref = apply(x)
+    assert ref.dtype == (torch.float32 if head else torch.bfloat16)
+    expanded = dequant_mxfp8_to_bf16(weight, scales) if mx else weight
+    assert torch.equal(ref[4], expanded[:, k - 9].to(ref.dtype))
+    for m in (1, 4, 5, 8, 9, 12, 24, 48, 49, 92, 129):
+        out = apply(x[3 : 3 + m])
+        assert torch.equal(out.view(torch.uint8), ref[3 : 3 + m].view(torch.uint8)), m

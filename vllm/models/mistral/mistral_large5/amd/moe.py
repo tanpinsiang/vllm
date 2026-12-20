@@ -78,7 +78,8 @@ def sigmoid_bias_routing(
         and bias_space == "score"
         and topk == 10
         and scores.shape[1] == 512
-        and 0 < scores.shape[0] <= rdna_decode.MAX_DECODE_TOKENS
+        and scores.shape[0] > 0
+        and (rdna_decode.INVARIANT or scores.shape[0] <= rdna_decode.MAX_DECODE_TOKENS)
         and router_biases is not None
         and router_biases.shape == (512,)
         and router_biases.is_contiguous()

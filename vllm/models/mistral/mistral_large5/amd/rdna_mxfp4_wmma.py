@@ -14,6 +14,7 @@ from flydsl.expr import const_expr, range_constexpr
 from vllm.model_executor.kernels.linear.mxfp8.rdna_wmma import _wmma_bf16
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
+from . import rdna_decode
 from .rdna_mxfp4_prefill import (
     _HI_BASE_TAB0,
     _HI_BASE_TAB1,
@@ -319,7 +320,7 @@ def _compact_sort(
 
 
 @functools.cache
-def _build_wmma(N: int, K: int, DOWN: bool, MAX_MT: int):
+def _build_wmma(N: int, K: int, DOWN: bool, MAX_MT: int, INVARIANT: bool):
     WAVES = 4
     W_AUX = 1  # TH_LOAD_NT
     S_AUX = 0
@@ -353,7 +354,8 @@ def _build_wmma(N: int, K: int, DOWN: bool, MAX_MT: int):
 
     X_CHUNKS_PER_ROW = BK // 8  # 32
 
-    USE_STAGGER = DOWN  # The down projection has eight 256-column steps.
+    # Use the same 256-column K rotation per 128 output columns as prefill.
+    GROUP = 128 // BN_WG if INVARIANT else 1
 
     @flyc.kernel
     def rdna_mxfp4_wmma(
@@ -455,10 +457,10 @@ def _build_wmma(N: int, K: int, DOWN: bool, MAX_MT: int):
                 w_g_base = (e_n_wave + w_r) * w_row_stride_b + w_c * 16
                 s_g_base = (e_n_wave + s_r) * s_row_stride_b + s_c * 4
 
-                st0 = (bx & (STEPS - 1)) if USE_STAGGER else fx.Int32(0)
+                st0 = ((bx // GROUP) & (STEPS - 1)) if DOWN else fx.Int32(0)
 
                 def step_k(s_idx):
-                    if const_expr(USE_STAGGER):
+                    if const_expr(DOWN):
                         return (s_idx + st0) & (STEPS - 1)
                     return s_idx
 
@@ -730,7 +732,7 @@ def grouped_wmma(
         n = w.shape[1]
         dtype = torch.float32 if down else x.dtype
         out = torch.empty((routes, n), device=x.device, dtype=dtype)
-        _build_wmma(n, a.shape[1], down, max_mt)(
+        _build_wmma(n, a.shape[1], down, max_mt, rdna_decode.INVARIANT)(
             a.view(-1).view(torch.int32),
             w.view(-1).view(torch.int32),
             scales.view(-1).view(torch.int32),

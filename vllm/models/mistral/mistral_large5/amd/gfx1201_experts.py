@@ -15,6 +15,8 @@ from flydsl.runtime.device import get_rocm_arch
 
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
+from . import rdna_decode
+
 # E2M1 magnitude byte lookup tables for zero-multiply v_perm_b32 MXFP4->BF16 decode.
 _SIGN_BYTES = 0x80808080 - (1 << 32)
 _LO_ODD0 = 0xC0800000 - (1 << 32)
@@ -267,6 +269,7 @@ def _build_prefill_matmul(
     TIERS: int,
     IS_GFX12: bool,
     W_AUX: int = 0,
+    INVARIANT: bool = False,
 ):
     assert BM == 64 and BK in (128, 256)
     assert K % BK == 0 and K >= 2 * BK
@@ -611,9 +614,13 @@ def _build_prefill_matmul(
                 s_buf = fx.make_rmem_tensor(NS_V, fx.Int32)
                 w_buf = [fx.make_rmem_tensor(4, fx.Int32) for _ in range(NW_V)]
 
-                x0 = issue_x(fx.Int32(0), active_mt)
-                w0 = issue_w(fx.Int32(0))
-                s0 = issue_s(fx.Int32(0))
+                # Match the decode kernel's 256-column K rotation.
+                start = fx.Int32(0)
+                if const_expr(DOWN and INVARIANT):
+                    start = (pid_n * (BN // 128) * (256 // BK)) % STEPS
+                x0 = issue_x(start, active_mt)
+                w0 = issue_w(start)
+                s0 = issue_s(start)
                 store_x(x0, fx.Int32(0), active_mt)
                 for vi in range_constexpr(NW_V):
                     w_buf[vi].store(w0[vi])
@@ -623,7 +630,9 @@ def _build_prefill_matmul(
 
                 for step in range(STEPS):
                     has_nxt = step + 1 < STEPS
-                    nxt = (has_nxt).select(step + 1, fx.Int32(STEPS - 1))
+                    nxt = fx.Boolean(has_nxt).select(step + 1, fx.Int32(STEPS - 1))
+                    if const_expr(DOWN and INVARIANT):
+                        nxt = (start + nxt) % STEPS
                     cur_off = (
                         (step & 1) * X_STAGE_DW
                         if const_expr(STAGES == 2)
@@ -934,9 +943,8 @@ def flydsl_prefill_matmul(
         return False
 
     chosen, w_aux = _DOWN if down else _UP
-    bm, bk, waves_n, nt, stages, tiers = chosen
     fn = _build_prefill_matmul(
-        n, k, topk, down, bm, bk, waves_n, nt, stages, tiers, is_g12, w_aux
+        n, k, topk, down, *chosen, is_g12, w_aux, rdna_decode.INVARIANT
     )
     inv_clamp = 1.0 / float(clamp_scale)
     fn(
