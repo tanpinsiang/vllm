@@ -63,6 +63,7 @@ from vllm.models.mistral.mistral_large5.amd.mlp import clamped_relu2
 from vllm.models.mistral.mistral_large5.amd.rdna_decode import (
     GFX950,
     GFX1151,
+    GFX1201,
     MAX_DECODE_TOKENS,
 )
 from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4 import (
@@ -495,6 +496,7 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         super().__init__(moe)
         self.packed = packed
         self.decode_w2: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.w2_k_major: bool = False
         self.experts_cls = MistralMxfp4TritonExperts
         if is_rdna():
             self.experts_cls = MistralMxfp4RdnaExperts
@@ -657,6 +659,25 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                     for dst, src in zip(self.decode_w2, decode_pair, strict=True):
                         dst.copy_(src)
                 init_logger(__name__).info_once("Using gfx1151 K-major W2 zero-skip")
+        elif (
+            GFX1201
+            and envs.VLLM_MISTRAL_GFX1201_W2_ZSKIP
+            and self.moe.moe_backend == "auto"
+            and (e, h, self.moe.experts_per_token) == (512, 768, 10)
+            and i == 2048
+        ):
+            try:
+                from .rdna_mxfp4_zskip_gfx1201 import repack_w2_k_major
+            except ImportError:
+                pass
+            else:
+                w2_km, s2_km = repack_w2_k_major(layer.w2_weight, layer.w2_weight_scale)
+                replace_parameter(layer, "w2_weight", w2_km)
+                replace_parameter(layer, "w2_weight_scale", s2_km)
+                self.w2_k_major = True
+                init_logger(__name__).info_once(
+                    "Using gfx1201 in-place K-major W2 zero-skip"
+                )
         # On reload, layerwise processing copies into the original kernel tensors.
         # Keep the existing kernel's scale pointers bound to that storage.
         if self.moe_kernel is None:
@@ -666,6 +687,8 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
                 experts.run_experts = partial(
                     rdna_mxfp4_experts, decode_w2=self.decode_w2
                 )
+            elif self.w2_k_major:
+                experts.run_experts = partial(rdna_mxfp4_experts, w2_k_major=True)
             self.moe_kernel = mk.FusedMoEKernel(
                 MoEPrepareAndFinalizeNoDPEPModular(),
                 experts,
