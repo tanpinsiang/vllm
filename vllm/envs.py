@@ -174,6 +174,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_RDNA_SORTED_PREFILL: bool = False
     VLLM_MISTRAL_GFX1151_W2_ZSKIP: bool = False
     VLLM_MISTRAL_GFX1201_W2_ZSKIP: bool = False
+    VLLM_MISTRAL_GFX1201_W2_ZSKIP_ALLWIDTH: bool = False
     VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: bool = False
@@ -1538,6 +1539,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_MISTRAL_GFX1201_W2_ZSKIP": lambda: (
         os.getenv("VLLM_MISTRAL_GFX1201_W2_ZSKIP", "0").lower() in ("true", "1")
+    ),
+    "VLLM_MISTRAL_GFX1201_W2_ZSKIP_ALLWIDTH": lambda: (
+        os.getenv("VLLM_MISTRAL_GFX1201_W2_ZSKIP_ALLWIDTH", "0").lower()
+        in ("true", "1")
     ),
     "VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL": lambda: (
         os.getenv("VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL", "0").lower() in ("true", "1")
