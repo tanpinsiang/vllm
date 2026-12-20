@@ -447,3 +447,85 @@ def test_rdna_bf16x12_wmma_dispatch():
     assert kernels(3072, 1536, 1536) == expected(6, 33)
     assert not kernels(768, 3072, 3136)
     assert kernels(3072, 768, 768) == expected(6, 17)
+
+
+@pytest.mark.parametrize(
+    ("n", "k", "rows"),
+    [
+        (18432, 3072, (8192, 2049, 2317)),
+        (3072, 1536, (2048, 2051)),
+        (3072, 768, (2048, 2051)),
+        (4096, 3072, (4096, 4133)),
+        (4608, 3072, (4096, 4133)),
+        (12288, 3072, (4096, 4133)),
+        (3072, 4096, (2048, 2051)),
+        (3072, 12288, (2048, 2051, 2527)),
+    ],
+)
+def test_rdna_bf16_prefill(n, k, rows):
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151")
+    from vllm.model_executor.kernels.linear.mxfp8.rdna_bf16_prefill import (
+        flydsl_dense_bf16_gemm,
+    )
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+
+    torch.manual_seed(42)
+    pad = 64 if n == 18432 else 0
+    w = torch.randn(n, k + pad, device="cuda", dtype=torch.bfloat16)
+    w[:, k:] = float("nan")
+    weight = w[:, :k]
+    for m in rows:
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        y = flydsl_dense_bf16_gemm(x, weight)
+        assert y is not None
+        actual = rocm_unquantized_gemm_impl(x, weight)
+        torch.testing.assert_close(actual, y, rtol=0, atol=0)
+        # K staggering and split-K reorder FP32 accumulation before BF16 rounding.
+        ref = F.linear(x, weight).float()
+        assert (actual.float() - ref).norm() < 5e-4 * ref.norm()
+
+
+def test_rdna_expanded_mxfp8_prefill():
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151")
+    from vllm.model_executor.kernels.linear.mxfp8.rdna_bf16_prefill import (
+        flydsl_dense_bf16_gemm,
+    )
+
+    torch.manual_seed(42)
+    m, n, k = 2051, 3072, 4096
+    q = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
+    scales = torch.randint(119, 128, (n, k // 32), device="cuda", dtype=torch.uint8)
+    dense = dequant_mxfp8_to_bf16(q, scales)
+    layer, kernel = _linear(q, scales)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    # Check expansion and dispatch with the same WMMA reduction order.
+    ref = flydsl_dense_bf16_gemm(x, dense)
+    assert ref is not None
+    torch.testing.assert_close(kernel.apply_weights(layer, x), ref, rtol=0, atol=0)
+
+
+def test_rdna_bf16_prefill_fallback():
+    from vllm.platforms.rocm import on_gfx1151
+
+    if not on_gfx1151():
+        pytest.skip("requires gfx1151")
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+
+    torch.manual_seed(42)
+    x = torch.randn(2048, 1536, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(3072, 1536, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(3072, device="cuda", dtype=torch.bfloat16)
+    for a, b, c in (
+        (x, w, bias),
+        (x[:-1], w, None),
+        (x, w[:-1], None),
+        (x, w.T.contiguous().T, None),
+    ):
+        out = rocm_unquantized_gemm_impl(a, b, c)
+        torch.testing.assert_close(out, F.linear(a, b, c), rtol=0, atol=0)
