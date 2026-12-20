@@ -3,6 +3,7 @@
 
 import gc
 import sys
+import time
 from array import array
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -15,6 +16,7 @@ from vllm import PoolingParams, SamplingParams
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -246,6 +248,8 @@ def run_mixed_prefill_decode_warmup(
     prompt_logprobs: int | None = None,
     prefill_only_fallback: bool = False,
     spread_prefills: bool = False,
+    num_decode_reqs: int = 1,
+    decode_prompt_len: int = 2,
 ) -> bool:
     """Run a V2 mixed prefill+decode step through normal scheduler inputs,
     requesting prompt_logprobs on the prefill requests.
@@ -258,12 +262,12 @@ def run_mixed_prefill_decode_warmup(
     prefill_only_fallback, the prefills run alone when request slots rather
     than tokens limit them, including on a runner limited to one request.
     """
-    with_decode = model_runner.max_num_reqs >= 2
+    with_decode = model_runner.max_num_reqs > num_decode_reqs
     if model_runner.is_pooling_model or not (with_decode or prefill_only_fallback):
         return False
 
     max_prefill_len = model_runner.max_model_len - 1
-    # The decode request verifies a full set of drafts, as in serving: some
+    # Each decode request verifies a full set of drafts, as in serving: some
     # backends allocate their largest decode workspace only to verify.
     num_spec_steps = model_runner.vllm_config.num_scheduled_spec_tokens
     decode_query_len = model_runner.decode_query_len if num_spec_steps else 1
@@ -273,11 +277,20 @@ def run_mixed_prefill_decode_warmup(
         if num_requested <= cdiv(num_tokens, max_prefill_len):
             return False
     else:
-        num_requested = cdiv(num_tokens - decode_query_len, max_prefill_len)
+        num_requested = cdiv(
+            num_tokens - num_decode_reqs * decode_query_len, max_prefill_len
+        )
     if with_decode and prefill_only_fallback:
         # The decode request takes a slot a further prefill could fill.
-        with_decode = num_requested < model_runner.max_num_reqs
-    num_decode_reqs = int(with_decode)
+        with_decode = num_requested + num_decode_reqs <= model_runner.max_num_reqs
+    if not with_decode:
+        num_decode_reqs = 0
+    elif (
+        decode_prompt_len + decode_query_len > max_prefill_len
+        or num_decode_reqs * (decode_prompt_len + num_draft_slots)
+        > model_runner.max_num_tokens
+    ):
+        return False
     decode_scheduled_tokens = num_decode_reqs * decode_query_len
     max_prefill_reqs = model_runner.max_num_reqs - num_decode_reqs
     if spread_prefills:
@@ -306,12 +319,10 @@ def run_mixed_prefill_decode_warmup(
             num_tokens,
             model_runner.max_num_tokens - num_warmup_reqs * num_draft_slots,
         )
-    if num_tokens < 3:
+    if num_tokens < 3 or num_tokens <= decode_scheduled_tokens:
         return False
 
-    decode_req_id = f"{req_id_prefix}_decode_"
-    decode_req_ids = [decode_req_id] if with_decode else []
-    decode_prompt_len = 2
+    decode_req_ids = [f"{req_id_prefix}_decode_{i}_" for i in range(num_decode_reqs)]
     total_prefill_len = num_tokens - decode_scheduled_tokens
     if not spread_prefills:
         # The draft slots may have trimmed the tokens to fewer prompts.
@@ -325,11 +336,10 @@ def run_mixed_prefill_decode_warmup(
     kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
     block_count = _warmup_block_counter(model_runner)
     decode_prefill_block_counts = [
-        block_count(decode_prompt_len, s) * num_decode_reqs for s in kv_cache_groups
+        block_count(decode_prompt_len, s) for s in kv_cache_groups
     ]
     decode_block_counts = [
-        block_count(decode_prompt_len + decode_scheduled_tokens, s) * num_decode_reqs
-        for s in kv_cache_groups
+        block_count(decode_prompt_len + decode_query_len, s) for s in kv_cache_groups
     ]
     decode_block_deltas = [
         decode - prefill
@@ -343,7 +353,8 @@ def run_mixed_prefill_decode_warmup(
 
     def _required_block_counts() -> list[int]:
         return [
-            sum(counts) for counts in zip(decode_block_counts, *prefill_block_counts)
+            decode * num_decode_reqs + sum(prefills)
+            for decode, *prefills in zip(decode_block_counts, *prefill_block_counts)
         ]
 
     # Drop extra prefill requests the KV cache cannot hold.
@@ -378,7 +389,7 @@ def run_mixed_prefill_decode_warmup(
     )
     decode_prefill_output.scheduled_new_reqs = [
         NewRequestData(
-            req_id=decode_req_id,
+            req_id=req_id,
             prompt_token_ids=decode_token_ids,
             mm_features=[],
             sampling_params=sampling_params,
@@ -387,20 +398,25 @@ def run_mixed_prefill_decode_warmup(
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=decode_token_ids,
-        ),
+        )
+        for req_id in decode_req_ids
     ]
-    decode_prefill_output.num_scheduled_tokens = {
-        decode_req_id: decode_prompt_len,
-    }
-    decode_prefill_output.total_num_scheduled_tokens = decode_prompt_len
+    decode_prefill_output.num_scheduled_tokens = dict.fromkeys(
+        decode_req_ids, decode_prompt_len
+    )
+    decode_prefill_output.total_num_scheduled_tokens = (
+        decode_prompt_len * num_decode_reqs
+    )
 
-    decode_new_blocks = blocks.alloc(decode_block_deltas)
     cached_decode_req = CachedRequestData.make_empty()
-    cached_decode_req.req_ids = [decode_req_id]
-    cached_decode_req.num_computed_tokens = [decode_prompt_len]
-    cached_decode_req.num_output_tokens = [1]
+    cached_decode_req.req_ids = decode_req_ids
+    cached_decode_req.num_computed_tokens = [decode_prompt_len] * num_decode_reqs
+    cached_decode_req.num_output_tokens = [1] * num_decode_reqs
     cached_decode_req.new_block_ids = [
-        tuple(map(list, decode_new_blocks)) if any(decode_block_deltas) else None
+        tuple(map(list, blocks.alloc(decode_block_deltas)))
+        if any(decode_block_deltas)
+        else None
+        for _ in decode_req_ids
     ]
 
     mixed_output = SchedulerOutput.make_empty()
@@ -416,9 +432,7 @@ def run_mixed_prefill_decode_warmup(
         prompt_logprobs=prompt_logprobs,
     )
     mixed_output.scheduled_new_reqs = []
-    mixed_output.num_scheduled_tokens = dict.fromkeys(
-        decode_req_ids, decode_scheduled_tokens
-    )
+    mixed_output.num_scheduled_tokens = dict.fromkeys(decode_req_ids, decode_query_len)
     if num_spec_steps:
         mixed_output.scheduled_spec_decode_tokens = {
             req_id: [0] * num_spec_steps for req_id in decode_req_ids
@@ -667,6 +681,45 @@ def warmup_kernels(
         acceptance_estimator.warmup()
 
 
+def _warmup_mistral_mtp(
+    model_runner: GPUModelRunner,
+    worker_execute_model: Callable[[SchedulerOutput], Any],
+    worker_sample_tokens: Callable[[GrammarOutput | None], Any],
+) -> None:
+    config = model_runner.vllm_config
+    if not (
+        current_platform.is_rocm()
+        and current_platform.is_device_capability((9, 5))
+        and model_runner.model_config.quantization == "mistral_large5"
+        and config.parallel_config.world_size_across_dp == 1
+        and config.kernel_config.enable_jit_warmup
+        and config.speculative_config is not None
+        and config.speculative_config.method == "mtp"
+    ):
+        return
+
+    # The paged indexer specializes on splits derived from the unpadded
+    # verification row count. Pair those rows with aligned and odd prefills
+    # across MXFP8 tile sizes and both sides of the sparse top-k boundary.
+    start = time.perf_counter()
+    warmed = 0
+    # Eight-token seed prompts cover sparse MQA's 16/32/64/128-row splits.
+    contexts = {1: 8192, 3: 2049, 5: 2040}
+    for n in range(1, min(17, model_runner.max_num_reqs)):
+        prefill = (512, 1024, 2048, 8192)[(n - 1) // 4] + n % 2
+        warmed += run_mixed_prefill_decode_warmup(
+            model_runner,
+            worker_execute_model,
+            worker_sample_tokens,
+            prefill + n * model_runner.decode_query_len,
+            num_decode_reqs=n,
+            decode_prompt_len=contexts.get(n, 8),
+        )
+    logger.info(
+        "Warmed %d mixed MTP batches in %.2f s", warmed, time.perf_counter() - start
+    )
+
+
 def _warmup_kernels(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
@@ -876,6 +929,10 @@ def _warmup_kernels(
     cleanup_output.finished_req_ids = set(req_ids)
     worker_execute_model(cleanup_output)
     if model_runner.speculator is not None:
+        if greedy:
+            _warmup_mistral_mtp(
+                model_runner, worker_execute_model, worker_sample_tokens
+            )
         # Reset state for drafters that learn across requests.
         model_runner.speculator.reset_state()
     model_runner.kv_connector.set_disabled(False)

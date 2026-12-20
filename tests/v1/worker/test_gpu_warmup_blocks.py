@@ -213,7 +213,8 @@ def test_mixed_warmup_reserves_lookahead_blocks():
     assert set(recorder.num_spec_tokens_to_schedule) == {NUM_SPEC_STEPS}
 
 
-def test_mixed_warmup_decode_verifies_drafts():
+@pytest.mark.parametrize("num_decode_reqs", [1, 3])
+def test_mixed_warmup_decode_verifies_drafts(num_decode_reqs):
     """Some decode backends allocate their largest workspace only to verify
     drafts, so the measured step must verify a full set of them."""
     outputs: list[SchedulerOutput] = []
@@ -223,14 +224,24 @@ def test_mixed_warmup_decode_verifies_drafts():
         worker_execute_model=outputs.append,
         worker_sample_tokens=lambda grammar_output: None,
         num_tokens=128,
+        num_decode_reqs=num_decode_reqs,
+        decode_prompt_len=BLOCK_SIZE - NUM_SPEC_STEPS,
     )
 
-    mixed_output = outputs[1]
-    (decode_req_id,) = mixed_output.scheduled_cached_reqs.req_ids
-    assert mixed_output.num_scheduled_tokens[decode_req_id] == NUM_SPEC_STEPS + 1
-    assert mixed_output.scheduled_spec_decode_tokens == {
-        decode_req_id: [0] * NUM_SPEC_STEPS
-    }
+    seed, mixed, cleanup = outputs
+    cached = mixed.scheduled_cached_reqs
+    assert len(cached.req_ids) == num_decode_reqs
+    assert cached.req_ids == list(seed.num_scheduled_tokens)
+    assert mixed.total_num_scheduled_tokens == sum(mixed.num_scheduled_tokens.values())
+    assert mixed.total_num_scheduled_tokens == 128
+    blocks = [req.block_ids[0][0] for req in seed.scheduled_new_reqs]
+    for req_id, delta in zip(cached.req_ids, cached.new_block_ids, strict=True):
+        assert mixed.num_scheduled_tokens[req_id] == NUM_SPEC_STEPS + 1
+        assert mixed.scheduled_spec_decode_tokens[req_id] == [0] * NUM_SPEC_STEPS
+        assert delta is not None
+        blocks.extend(delta[0])
+    assert len(set(blocks)) == len(blocks) == 2 * num_decode_reqs
+    assert cleanup.finished_req_ids == set(mixed.num_scheduled_tokens)
 
 
 def test_warmup_kernels_reserves_drafting_slots(monkeypatch):
