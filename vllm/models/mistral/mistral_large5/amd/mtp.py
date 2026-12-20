@@ -15,6 +15,7 @@ from vllm import envs, ir
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
@@ -519,7 +520,13 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
                 persistent=False,
             )
             self.draft_head_local_rows = ids if tp == 1 else rows
-            self.draft_vocab_greedy_remap = tp == 1
+            if tp == 1:
+                self.draft_vocab_greedy_remap = True
+                init_logger(__name__).info(
+                    "gfx1151 TP1 draft vocabulary: %d training-derived IDs, "
+                    "greedy remap on.",
+                    ids.numel(),
+                )
 
     def embed_input_ids(
         self,
