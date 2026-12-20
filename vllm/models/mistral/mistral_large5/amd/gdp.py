@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.model import ModelDType
@@ -159,6 +160,15 @@ def _flydsl_chunk():
     except ImportError:
         return None
     return gdp_prefill_flydsl
+
+
+@functools.cache
+def _flydsl_conv_prefill():
+    try:
+        from .rdna_gdp_chunk import try_gdp_conv_prefill
+    except ImportError:
+        return None
+    return try_gdp_conv_prefill
 
 
 def _can_chunk(q, k, v, g, beta, initial_state, cu_seqlens):
@@ -578,6 +588,33 @@ class MistralGDPAttention(GatedDeltaNetAttention):
 
         conv_state, conv_weight = self._conv_state_and_weight()
         num_decodes = metadata.num_decode_tokens
+        if (
+            rdna_decode.GFX1151
+            and envs.VLLM_ROCM_ML5_GDP_PREFILL
+            and not num_decodes
+            and not metadata.num_spec_decodes
+            and 256 <= metadata.num_prefill_tokens <= 8192
+            and (self.head_k_dim, self.head_v_dim, self.num_householder) == (128, 64, 3)
+            and self.local_k_heads == self.local_v_heads == 24
+            and (prefill := _flydsl_conv_prefill()) is not None
+        ):
+            n = metadata.num_prefills
+            end = metadata.num_prefill_tokens
+            g, beta = self._gates(gate_logits[:end])
+            if prefill(
+                mixed_qkv[:end],
+                conv_weight,
+                conv_state,
+                g,
+                beta,
+                self.kv_cache[1],
+                prefill_slots[:n],
+                has_state[:n],
+                prefill_starts[: n + 1],
+                output[:end],
+            ):
+                output[end:].zero_()
+                return
         if (
             rdna_decode.GFX950
             and not num_decodes

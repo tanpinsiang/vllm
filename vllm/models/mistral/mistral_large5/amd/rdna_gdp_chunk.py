@@ -19,11 +19,14 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import gpu, llvm
+from flydsl._mlir.dialects import arith, gpu, llvm
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr import math as fmath
 
+from vllm.logger import init_logger
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
+
+logger = init_logger(__name__)
 
 _LOG2E = math.log2(math.e)
 _HI16_MASK = 0xFFFF0000 - (1 << 32)
@@ -248,8 +251,79 @@ def _l2norm_v4i32_row128(v4):
     return fx.Vector.from_elements(packed, fx.Int32)
 
 
+def _exp2_mul_triton(x, c):
+    """Match Triton exp2 including the denormal range."""
+    xc = fx.Float32(x) * fx.Float32(c)
+    need = xc < fx.Float32(-126.0)
+    a = _fma(x, fx.Float32(c), need.select(fx.Float32(64.0), fx.Float32(0.0)))
+    e = fx.Float32(
+        llvm.call_intrinsic(
+            fx.Float32.ir_type, "llvm.amdgcn.exp2.f32", [a.ir_value()], [], []
+        )
+    )
+    sh = need.select(fx.Int32(-64), fx.Int32(0))
+    return fx.Float32(
+        llvm.call_intrinsic(
+            fx.Float32.ir_type,
+            "llvm.ldexp.f32.i32",
+            [e.ir_value(), sh.ir_value()],
+            [],
+            [],
+        )
+    )
+
+
+def _silu_conv_triton(acc):
+    """Exact Triton _causal_conv1d_fwd_kernel SiLU: acc / (1 + tl.exp(-acc))."""
+    e = _exp2_mul_triton(acc, -_LOG2E)
+    return fx.Float32(acc) / (fx.Float32(1.0) + e)
+
+
+def _bf16_mul_as_f32(a, b):
+    # gfx1151 truncates BF16 products before FP32 accumulation.
+    u = (fx.Float32(a) * fx.Float32(b)).bitcast(fx.Int32)
+    return (u & fx.Int32(_HI16_MASK)).bitcast(fx.Float32)
+
+
+def _raw_load_u16_bits(ptr, elem_off, aux=0):
+    rsrc = fx.rocdl.get_buffer_rsrc(ptr)
+    i16 = ir.IntegerType.get_signless(16)
+    res = llvm.call_intrinsic(
+        i16,
+        "llvm.amdgcn.raw.ptr.buffer.load.i16",
+        [
+            rsrc,
+            (fx.Int32(elem_off) * fx.Int32(2)).ir_value(),
+            fx.Int32(0).ir_value(),
+            fx.Int32(aux).ir_value(),
+        ],
+        [],
+        [],
+    )
+    return fx.Int32(arith.extui(fx.Int32.ir_type, res))
+
+
+def _store_raw_u16_bits(ptr, elem_off, u16_i32, aux=0):
+    rsrc = fx.rocdl.get_buffer_rsrc(ptr)
+    i16 = ir.IntegerType.get_signless(16)
+    v16 = arith.trunci(i16, fx.Int32(u16_i32).ir_value())
+    llvm.call_intrinsic(
+        None,
+        "llvm.amdgcn.raw.ptr.buffer.store.i16",
+        [
+            v16,
+            rsrc,
+            (fx.Int32(elem_off) * fx.Int32(2)).ir_value(),
+            fx.Int32(0).ir_value(),
+            fx.Int32(aux).ir_value(),
+        ],
+        [],
+        [],
+    )
+
+
 @functools.cache
-def _build_gdp_prefill_gfx11(H: int, K: int, V: int, U: int):
+def _build_gdp_prefill_gfx11(H: int, K: int, V: int, U: int, FUSE_CONV: bool = False):
     assert K == 128 and V == 64 and U == 3
     C = 16
     Sc = 48
@@ -286,14 +360,34 @@ def _build_gdp_prefill_gfx11(H: int, K: int, V: int, U: int):
     SZ_SC = 256
     TOTAL_LDS_DW = OFF_SC + SZ_SC  # 14,464 i32 = 57,856 B
 
+    if FUSE_CONV:
+        # Place Q, V and the gates before one contiguous scratch area.
+        # The convolution window aliases W, A and QK before the GDP steps.
+        OFF_Q = SZ_K
+        OFF_V = OFF_Q + SZ_Q
+        OFF_SC = OFF_V + SZ_V
+        OFF_W = OFF_SC + SZ_SC
+        OFF_A = OFF_W + SZ_W
+        OFF_QK = OFF_A + SZ_A
+        OFF_WIN_K = OFF_W
+        OFF_WIN_Q = OFF_WIN_K + 19 * 192
+        OFF_WIN_V = OFF_WIN_Q + 19 * 64
+        OFF_HALO_Q = OFF_WIN_V + 19 * 96
+        OFF_HALO_K = OFF_HALO_Q + 3 * 64
+        OFF_HALO_V = OFF_HALO_K + 3 * 192
+        TOTAL_LDS_DW = OFF_HALO_V + 3 * 96
+
     OFF_AIF32 = OFF_W
     OFF_T20 = OFF_W + Sc * A_STR
     OFF_RED = OFF_W
     OFF_AI_U = OFF_A
     OFF_AI_W = OFF_A + Sc * AI_STR
-    OFF_O_STG = OFF_A
+    # Keep fused output staging clear of all four 64 x 16 reductions.
+    OFF_O_STG = OFF_RED + 4096 if FUSE_CONV else OFF_A
 
-    @flyc.kernel
+    name = "gdp_conv_8wave_gfx11" if FUSE_CONV else "gdp_prefill_8wave_gfx11"
+
+    @flyc.kernel(name=name)
     def gdp_prefill_8wave_gfx11(
         q_t: fx.Tensor,
         k_t: fx.Tensor,
@@ -314,6 +408,15 @@ def _build_gdp_prefill_gfx11(H: int, K: int, V: int, U: int):
         sb_t: fx.Int32,
         sb_h: fx.Int32,
         so_t: fx.Int32,
+        cw_t: fx.Tensor,
+        cs_t: fx.Tensor,
+        slots_t: fx.Tensor,
+        hi_t: fx.Tensor,
+        ssm_stride: fx.Int64,
+        scs_seq: fx.Int64,
+        scs_dim: fx.Int32,
+        scs_tok: fx.Int32,
+        cs_slot_span: fx.Int32,
     ):
         qp, kp, vp, gp, bp, h0p, op, htp, cup = [
             fx.get_iter(fx.rocdl.make_buffer_tensor(t))
@@ -355,18 +458,48 @@ def _build_gdp_prefill_gfx11(H: int, K: int, V: int, U: int):
 
         # ---- State S^T in registers: 32 FP32 VGPRs/thread, 1 base VGPR + soffset! ----
         state = [fx.make_rmem_tensor(8, fx.Float32) for _ in range(4)]
-        h_state_base = (seq * fx.Int32(H) + h) * fx.Int32(V * K)
+        if const_expr(FUSE_CONV):
+            slotsp = fx.get_iter(fx.rocdl.make_buffer_tensor(slots_t))
+            hip = fx.get_iter(fx.rocdl.make_buffer_tensor(hi_t))
+            slot = fx.rocdl.s_buffer_load(slotsp, seq)
+            has_init = fx.rocdl.s_buffer_load(hip, seq) != fx.Int32(0)
+            active = (seq_len > fx.Int32(0)) & (slot != fx.Int32(0))
+            n_chunks = active.select(n_chunks, fx.Int32(0))
+            # Rebase each slot with a wide address before using buffer loads.
+            ssm_view = fx.make_view(
+                fx.get_iter(h0_t) + fx.Int64(slot) * ssm_stride,
+                fx.make_layout(H * V * K, 1),
+            )
+            ssm_ptr = fx.get_iter(fx.rocdl.make_buffer_tensor(ssm_view, max_size=False))
+            h_state_base = h * fx.Int32(V * K)
+        else:
+            h_state_base = (seq * fx.Int32(H) + h) * fx.Int32(V * K)
         v_mine = wv * fx.Int32(16) + cc
         k_half_base = wk * fx.Int32(64)
         h_base_bytes = (
             h_state_base + v_mine * fx.Int32(K) + k_half_base + half
         ) * fx.Int32(4)
-        for kt_l in range_constexpr(4):
-            vals = [
-                _raw_load_f32_soff(h0p, h_base_bytes, (kt_l * 16 + 2 * j) * 4, 0)
-                for j in range_constexpr(8)
-            ]
-            state[kt_l].store(fx.Vector.from_elements(vals, fx.Float32))
+
+        def load_state(ptr):
+            for kt_l in range_constexpr(4):
+                vals = [
+                    _raw_load_f32_soff(ptr, h_base_bytes, (kt_l * 16 + 2 * j) * 4, 0)
+                    for j in range_constexpr(8)
+                ]
+                state[kt_l].store(fx.Vector.from_elements(vals, fx.Float32))
+
+        if const_expr(FUSE_CONV):
+            if has_init:
+                load_state(ssm_ptr)
+            else:
+                for kt_l in range_constexpr(4):
+                    state[kt_l].store(
+                        fx.Vector.from_elements(
+                            [fx.Float32(0.0) for _ in range_constexpr(8)], fx.Float32
+                        )
+                    )
+        else:
+            load_state(h0p)
 
         def load_tile_row(base_off, stride_dw, row_tile, k_tile):
             off = (
@@ -462,6 +595,173 @@ def _build_gdp_prefill_gfx11(H: int, K: int, V: int, U: int):
             [fx.Float32(0.0) for _ in range_constexpr(8)], fx.Float32
         )
 
+        if const_expr(FUSE_CONV):
+            q_ch0 = h * fx.Int32(K)
+            k_ch0 = fx.Int32(H * K) + h * fx.Int32(U * K)
+            v_ch0 = fx.Int32(H * K * (1 + U)) + h * fx.Int32(U * V)
+            v4i32_ty = fx.Vector.make_type(4, fx.Int32)
+            if active:
+                cs_view_init = fx.make_view(
+                    fx.get_iter(cs_t) + fx.Int64(slot) * scs_seq,
+                    fx.make_layout(cs_slot_span, 1),
+                )
+                csp_init = fx.get_iter(
+                    fx.rocdl.make_buffer_tensor(cs_view_init, max_size=False)
+                )
+
+                def load_cs_pair(ch_even, t_idx):
+                    res = fx.Int32(0)
+                    if has_init:
+                        lo = _raw_load_u16_bits(
+                            csp_init, ch_even * scs_dim + t_idx * scs_tok
+                        )
+                        hi = _raw_load_u16_bits(
+                            csp_init,
+                            (ch_even + fx.Int32(1)) * scs_dim + t_idx * scs_tok,
+                        )
+                        res = lo | (hi << 16)
+                    return res
+
+                if tid < fx.Int32(192):
+                    tq = tid >> 6
+                    dq = tid & 63
+                    smem[fx.Int32(OFF_HALO_Q) + tid] = load_cs_pair(
+                        q_ch0 + dq * fx.Int32(2), tq
+                    )
+                for it in range_constexpr(3):
+                    idx = fx.Int32(it * 256) + tid
+                    if idx < fx.Int32(576):
+                        tk = idx // fx.Int32(192)
+                        dk = idx % fx.Int32(192)
+                        smem[fx.Int32(OFF_HALO_K) + idx] = load_cs_pair(
+                            k_ch0 + dk * fx.Int32(2), tk
+                        )
+                for it in range_constexpr(2):
+                    idx = fx.Int32(it * 256) + tid
+                    if idx < fx.Int32(288):
+                        tv = idx // fx.Int32(96)
+                        dv = idx % fx.Int32(96)
+                        smem[fx.Int32(OFF_HALO_V) + idx] = load_cs_pair(
+                            v_ch0 + dv * fx.Int32(2), tv
+                        )
+
+            barrier()
+
+        def conv4_v4i32(cwp_loc, x0, x1, x2, x3, ch_base):
+            w_bytes = ch_base * fx.Int32(8)
+            out_dws = []
+            for j in range_constexpr(4):
+                wj = _raw_load_v4i32(cwp_loc, w_bytes, j * 16, 0)
+                p0 = _bf16_mul_as_f32(_bf16_lo_f32(x0[j]), _bf16_lo_f32(wj[0]))
+                p1 = _bf16_mul_as_f32(_bf16_lo_f32(x1[j]), _bf16_hi_f32(wj[0]))
+                p2 = _bf16_mul_as_f32(_bf16_lo_f32(x2[j]), _bf16_lo_f32(wj[1]))
+                p3 = _bf16_mul_as_f32(_bf16_lo_f32(x3[j]), _bf16_hi_f32(wj[1]))
+                acc0 = (((fx.Float32(0.0) + p0) + p1) + p2) + p3
+                y0 = _silu_conv_triton(acc0)
+                q0 = _bf16_mul_as_f32(_bf16_hi_f32(x0[j]), _bf16_lo_f32(wj[2]))
+                q1 = _bf16_mul_as_f32(_bf16_hi_f32(x1[j]), _bf16_hi_f32(wj[2]))
+                q2 = _bf16_mul_as_f32(_bf16_hi_f32(x2[j]), _bf16_lo_f32(wj[3]))
+                q3 = _bf16_mul_as_f32(_bf16_hi_f32(x3[j]), _bf16_hi_f32(wj[3]))
+                acc1 = (((fx.Float32(0.0) + q0) + q1) + q2) + q3
+                y1 = _silu_conv_triton(acc1)
+                out_dws.append(_pack_f32_pair_rtne(y0, y1))
+            return fx.Vector.from_elements(out_dws, fx.Int32)
+
+        def store_gates(g_val, b_val, lc_cur):
+            s_loc = smem
+            if wave == 0:
+                cs = g_val
+                for d in (1, 2, 4, 8):
+                    src = (lane >= fx.Int32(d)).select(lane - fx.Int32(d), fx.Int32(0))
+                    oth = _bpermute_f32(src, cs)
+                    cs = (lane >= fx.Int32(d)).select(cs + oth, cs)
+                glast = _bpermute_f32(fx.Int32(15), cs)
+                if half == 0:
+                    eg = _exp_f32(cs)
+                    dec_t = (lane < lc_cur).select(
+                        _exp_f32(glast - cs), fx.Float32(0.0)
+                    )
+                    s_loc[OFF_SC + lane] = cs.bitcast(fx.Int32)
+                    s_loc[OFF_SC + 16 + lane] = eg.bitcast(fx.Int32)
+                    s3 = lane * fx.Int32(3)
+                    s_loc[OFF_SC + 32 + s3] = dec_t.bitcast(fx.Int32)
+                    s_loc[OFF_SC + 32 + s3 + fx.Int32(1)] = dec_t.bitcast(fx.Int32)
+                    s_loc[OFF_SC + 32 + s3 + fx.Int32(2)] = dec_t.bitcast(fx.Int32)
+                    s_loc[OFF_SC + 176 + s3] = cs.bitcast(fx.Int32)
+                    s_loc[OFF_SC + 176 + s3 + fx.Int32(1)] = cs.bitcast(fx.Int32)
+                    s_loc[OFF_SC + 176 + s3 + fx.Int32(2)] = cs.bitcast(fx.Int32)
+                    if lane == 15:
+                        s_loc[OFF_SC + 224] = eg.bitcast(fx.Int32)
+            if tid < fx.Int32(Sc):
+                s_loc[OFF_SC + 80 + tid] = fx.Float32(b_val).bitcast(fx.Int32)
+
+        def copy_history(start, restore):
+            # Three BF16 rows per head, copied a vector at a time.
+            def copy_rows(window, history, width):
+                if tid < fx.Int32(3 * width // 4):
+                    hp = smem_ptr + (fx.Int32(history) + tid * fx.Int32(4))
+                    wp = smem_ptr + (
+                        fx.Int32(window) + start * fx.Int32(width) + tid * fx.Int32(4)
+                    )
+                    if const_expr(restore):
+                        fx.ptr_store(fx.ptr_load(hp, result_type=v4i32_ty), wp)
+                    else:
+                        fx.ptr_store(fx.ptr_load(wp, result_type=v4i32_ty), hp)
+
+            copy_rows(OFF_WIN_Q, OFF_HALO_Q, 64)
+            copy_rows(OFF_WIN_K, OFF_HALO_K, 192)
+            copy_rows(OFF_WIN_V, OFF_HALO_V, 96)
+
+        def stage_raw_to_lds(regs, lc_cur):
+            k_r, q_r, v_r0, v_r1, g_val, b_val = regs
+            kl = tid & 15
+            kr0 = tid >> 4
+            vl = tid & 7
+            vr0 = tid >> 3
+            v0_tok = vr0 & 15
+            v0_u = vr0 >> 4
+
+            fx.ptr_store(
+                q_r,
+                smem_ptr
+                + (
+                    fx.Int32(OFF_WIN_Q + 3 * 64) + kr0 * fx.Int32(64) + kl * fx.Int32(4)
+                ),
+            )
+            for u in range_constexpr(3):
+                fx.ptr_store(
+                    k_r[u],
+                    smem_ptr
+                    + (
+                        fx.Int32(OFF_WIN_K + 3 * 192 + u * 64)
+                        + kr0 * fx.Int32(192)
+                        + kl * fx.Int32(4)
+                    ),
+                )
+            fx.ptr_store(
+                v_r0,
+                smem_ptr
+                + (
+                    fx.Int32(OFF_WIN_V + 3 * 96)
+                    + v0_tok * fx.Int32(96)
+                    + v0_u * fx.Int32(32)
+                    + vl * fx.Int32(4)
+                ),
+            )
+            if tid < fx.Int32(128):
+                fx.ptr_store(
+                    v_r1,
+                    smem_ptr
+                    + (
+                        fx.Int32(OFF_WIN_V + 3 * 96 + 64)
+                        + v0_tok * fx.Int32(96)
+                        + vl * fx.Int32(4)
+                    ),
+                )
+
+            copy_history(fx.Int32(0), True)
+            store_gates(g_val, b_val, lc_cur)
+
         def issue_chunk(c_idx):
             c0_p = c_idx * fx.Int32(C)
             rem_p = seq_len - c0_p
@@ -472,61 +772,100 @@ def _build_gdp_prefill_gfx11(H: int, K: int, V: int, U: int):
             kr0 = tid >> 4
             vl = tid & 7
             vr0 = tid >> 3
+            if const_expr(FUSE_CONV):
+                v0_tok = vr0 & 15
+                v0_u = vr0 >> 4
 
-            k_r = []
-            for it in range_constexpr(3):
-                sr = fx.Int32(it * 16) + kr0
-                tok = _div3_u(sr)
-                u_idx = sr - tok * fx.Int32(3)
-                valid = sr < lsc_p
-                g_tok = bos + c0_p + valid.select(tok, fx.Int32(0))
-                k_off = (
-                    g_tok * sk_t
-                    + h * sk_h
-                    + valid.select(u_idx, fx.Int32(0)) * fx.Int32(128)
-                    + kl * fx.Int32(8)
+                vq = kr0 < lc_p
+                gq_tok = bos + c0_p + vq.select(kr0, fx.Int32(0))
+                row_base_q = gq_tok * sq_t
+                q_r = _raw_load_v4i32(
+                    qp, (row_base_q + q_ch0 + kl * fx.Int32(8)) * fx.Int32(2), 0, 0
                 )
-                k_r.append(_raw_load_v4i32(kp, k_off * fx.Int32(2), 0, 0))
+                k_r = [
+                    _raw_load_v4i32(
+                        qp,
+                        (row_base_q + k_ch0 + fx.Int32(u * 128) + kl * fx.Int32(8))
+                        * fx.Int32(2),
+                        0,
+                        0,
+                    )
+                    for u in range_constexpr(3)
+                ]
 
-            vq = kr0 < lc_p
-            gq_tok = bos + c0_p + vq.select(kr0, fx.Int32(0))
-            q_r = _raw_load_v4i32(
-                qp, (gq_tok * sq_t + h * sq_h + kl * fx.Int32(8)) * fx.Int32(2), 0, 0
-            )
+                v0_val = v0_tok < lc_p
+                gv0_tok = bos + c0_p + v0_val.select(v0_tok, fx.Int32(0))
+                row_base_v = gv0_tok * sq_t
+                v_r0 = _raw_load_v4i32(
+                    qp,
+                    (row_base_v + v_ch0 + v0_u * fx.Int32(64) + vl * fx.Int32(8))
+                    * fx.Int32(2),
+                    0,
+                    0,
+                )
+                v1_off = (
+                    row_base_v + v_ch0 + fx.Int32(128) + vl * fx.Int32(8)
+                ) * fx.Int32(2)
+                v_r1 = _raw_load_v4i32(qp, v1_off, 0, 0)
 
-            v0_tok = _div3_u(vr0)
-            v0_u = vr0 - v0_tok * fx.Int32(3)
-            v0_val = vr0 < lsc_p
-            gv0_tok = bos + c0_p + v0_val.select(v0_tok, fx.Int32(0))
-            v_r0 = _raw_load_v4i32(
-                vp,
-                (
-                    gv0_tok * sv_t
-                    + h * sv_h
-                    + v0_val.select(v0_u, fx.Int32(0)) * fx.Int32(64)
-                    + vl * fx.Int32(8)
+            else:
+                k_r = []
+                for it in range_constexpr(3):
+                    sr = fx.Int32(it * 16) + kr0
+                    tok = _div3_u(sr)
+                    u_idx = sr - tok * fx.Int32(3)
+                    valid = sr < lsc_p
+                    g_tok = bos + c0_p + valid.select(tok, fx.Int32(0))
+                    k_off = (
+                        g_tok * sk_t
+                        + h * sk_h
+                        + valid.select(u_idx, fx.Int32(0)) * fx.Int32(128)
+                        + kl * fx.Int32(8)
+                    )
+                    k_r.append(_raw_load_v4i32(kp, k_off * fx.Int32(2), 0, 0))
+
+                vq = kr0 < lc_p
+                gq_tok = bos + c0_p + vq.select(kr0, fx.Int32(0))
+                q_r = _raw_load_v4i32(
+                    qp,
+                    (gq_tok * sq_t + h * sq_h + kl * fx.Int32(8)) * fx.Int32(2),
+                    0,
+                    0,
                 )
-                * fx.Int32(2),
-                0,
-                0,
-            )
-            vr1 = fx.Int32(32) + (vr0 & 15)
-            v1_tok = _div3_u(vr1)
-            v1_u = vr1 - v1_tok * fx.Int32(3)
-            v1_val = vr1 < lsc_p
-            gv1_tok = bos + c0_p + v1_val.select(v1_tok, fx.Int32(0))
-            v_r1 = _raw_load_v4i32(
-                vp,
-                (
-                    gv1_tok * sv_t
-                    + h * sv_h
-                    + v1_val.select(v1_u, fx.Int32(0)) * fx.Int32(64)
-                    + vl * fx.Int32(8)
+
+                v0_tok = _div3_u(vr0)
+                v0_u = vr0 - v0_tok * fx.Int32(3)
+                v0_val = vr0 < lsc_p
+                gv0_tok = bos + c0_p + v0_val.select(v0_tok, fx.Int32(0))
+                v_r0 = _raw_load_v4i32(
+                    vp,
+                    (
+                        gv0_tok * sv_t
+                        + h * sv_h
+                        + v0_val.select(v0_u, fx.Int32(0)) * fx.Int32(64)
+                        + vl * fx.Int32(8)
+                    )
+                    * fx.Int32(2),
+                    0,
+                    0,
                 )
-                * fx.Int32(2),
-                0,
-                0,
-            )
+                vr1 = fx.Int32(32) + (vr0 & 15)
+                v1_tok = _div3_u(vr1)
+                v1_u = vr1 - v1_tok * fx.Int32(3)
+                v1_val = vr1 < lsc_p
+                gv1_tok = bos + c0_p + v1_val.select(v1_tok, fx.Int32(0))
+                v_r1 = _raw_load_v4i32(
+                    vp,
+                    (
+                        gv1_tok * sv_t
+                        + h * sv_h
+                        + v1_val.select(v1_u, fx.Int32(0)) * fx.Int32(64)
+                        + vl * fx.Int32(8)
+                    )
+                    * fx.Int32(2),
+                    0,
+                    0,
+                )
 
             tg = (tid < fx.Int32(C)).select(tid, fx.Int32(0))
             vg = (tid < lc_p) & (tid < fx.Int32(C))
@@ -545,7 +884,6 @@ def _build_gdp_prefill_gfx11(H: int, K: int, V: int, U: int):
             return k_r, q_r, v_r0, v_r1, g_val, b_val
 
         def norm_and_store_lds(regs, lc_cur, lsc_cur):
-            s_loc = smem
             k_r, q_r, v_r0, v_r1, g_val, b_val = regs
             kl = tid & 15
             kr0 = tid >> 4
@@ -575,31 +913,7 @@ def _build_gdp_prefill_gfx11(H: int, K: int, V: int, U: int):
                     smem_ptr
                     + (fx.Int32(OFF_V) + vr1 * fx.Int32(V_STR) + vl * fx.Int32(4)),
                 )
-            if wave == 0:
-                cs = g_val
-                for d in (1, 2, 4, 8):
-                    src = (lane >= fx.Int32(d)).select(lane - fx.Int32(d), fx.Int32(0))
-                    oth = _bpermute_f32(src, cs)
-                    cs = (lane >= fx.Int32(d)).select(cs + oth, cs)
-                glast = _bpermute_f32(fx.Int32(15), cs)
-                if half == 0:
-                    eg = _exp_f32(cs)
-                    dec_t = (lane < lc_cur).select(
-                        _exp_f32(glast - cs), fx.Float32(0.0)
-                    )
-                    s_loc[OFF_SC + lane] = cs.bitcast(fx.Int32)
-                    s_loc[OFF_SC + 16 + lane] = eg.bitcast(fx.Int32)
-                    s3 = lane * fx.Int32(3)
-                    s_loc[OFF_SC + 32 + s3] = dec_t.bitcast(fx.Int32)
-                    s_loc[OFF_SC + 32 + s3 + fx.Int32(1)] = dec_t.bitcast(fx.Int32)
-                    s_loc[OFF_SC + 32 + s3 + fx.Int32(2)] = dec_t.bitcast(fx.Int32)
-                    s_loc[OFF_SC + 176 + s3] = cs.bitcast(fx.Int32)
-                    s_loc[OFF_SC + 176 + s3 + fx.Int32(1)] = cs.bitcast(fx.Int32)
-                    s_loc[OFF_SC + 176 + s3 + fx.Int32(2)] = cs.bitcast(fx.Int32)
-                    if lane == 15:
-                        s_loc[OFF_SC + 224] = eg.bitcast(fx.Int32)
-            if tid < fx.Int32(Sc):
-                s_loc[OFF_SC + 80 + tid] = fx.Float32(b_val).bitcast(fx.Int32)
+            store_gates(g_val, b_val, lc_cur)
 
         def compute_qk_tile(st_tile, lc_cur, lsc_cur):
             s_qk = smem
@@ -642,7 +956,10 @@ def _build_gdp_prefill_gfx11(H: int, K: int, V: int, U: int):
 
         if n_chunks > fx.Int32(0):
             lc0 = (seq_len < fx.Int32(C)).select(seq_len, fx.Int32(C))
-            norm_and_store_lds(issue_chunk(fx.Int32(0)), lc0, lc0 * fx.Int32(3))
+            if const_expr(FUSE_CONV):
+                stage_raw_to_lds(issue_chunk(fx.Int32(0)), lc0)
+            else:
+                norm_and_store_lds(issue_chunk(fx.Int32(0)), lc0, lc0 * fx.Int32(3))
             barrier()
 
             # ======================== MAIN CHUNK LOOP ========================
@@ -651,6 +968,90 @@ def _build_gdp_prefill_gfx11(H: int, K: int, V: int, U: int):
                 rem = seq_len - c0
                 lc = (rem < fx.Int32(C)).select(rem, fx.Int32(C))
                 lsc = lc * fx.Int32(3)
+
+                if const_expr(FUSE_CONV):
+                    cwp_loc = fx.get_iter(fx.rocdl.make_buffer_tensor(cw_t))
+                    kl_c = tid & 15
+                    kr0_c = tid >> 4
+                    vl_c = tid & 7
+                    vr0_c = tid >> 3
+                    v0_tok_c = vr0_c & 15
+                    v0_u_c = vr0_c >> 4
+
+                    for qk_i in range(fx.Int32(4)):
+                        is_q = fx.Int32(qk_i) == fx.Int32(0)
+                        u_k = qk_i - fx.Int32(1)
+                        win_str_qk = is_q.select(fx.Int32(64), fx.Int32(192))
+                        win_base_qk = is_q.select(
+                            fx.Int32(OFF_WIN_Q)
+                            + kr0_c * fx.Int32(64)
+                            + kl_c * fx.Int32(4),
+                            fx.Int32(OFF_WIN_K)
+                            + kr0_c * fx.Int32(192)
+                            + u_k * fx.Int32(64)
+                            + kl_c * fx.Int32(4),
+                        )
+                        qk_p = smem_ptr + win_base_qk
+                        t0 = fx.ptr_load(qk_p, result_type=v4i32_ty)
+                        t1 = fx.ptr_load(qk_p + win_str_qk, result_type=v4i32_ty)
+                        t2 = fx.ptr_load(
+                            qk_p + win_str_qk * fx.Int32(2), result_type=v4i32_ty
+                        )
+                        t3 = fx.ptr_load(
+                            qk_p + win_str_qk * fx.Int32(3), result_type=v4i32_ty
+                        )
+                        ch_qk = is_q.select(
+                            q_ch0 + kl_c * fx.Int32(8),
+                            k_ch0 + u_k * fx.Int32(128) + kl_c * fx.Int32(8),
+                        )
+                        qk_conv = conv4_v4i32(cwp_loc, t0, t1, t2, t3, ch_qk)
+                        sr_qk = is_q.select(kr0_c, kr0_c * fx.Int32(3) + u_k)
+                        lim_qk = is_q.select(lc, lsc)
+                        norm_qk = (sr_qk < lim_qk).select(
+                            _l2norm_v4i32_row128(qk_conv), zero_v4
+                        )
+                        dst_qk = is_q.select(
+                            fx.Int32(OFF_Q)
+                            + kr0_c * fx.Int32(Q_STR)
+                            + kl_c * fx.Int32(4),
+                            fx.Int32(OFF_K)
+                            + sr_qk * fx.Int32(K_STR)
+                            + kl_c * fx.Int32(4),
+                        )
+                        fx.ptr_store(norm_qk, smem_ptr + dst_qk)
+
+                    n_v_it = (tid < fx.Int32(128)).select(fx.Int32(2), fx.Int32(1))
+                    for vi in range(n_v_it):
+                        u_v = (fx.Int32(vi) == fx.Int32(0)).select(v0_u_c, fx.Int32(2))
+                        vc_v = u_v * fx.Int32(32) + vl_c * fx.Int32(4)
+                        v_win_p = smem_ptr + (
+                            fx.Int32(OFF_WIN_V) + v0_tok_c * fx.Int32(96) + vc_v
+                        )
+                        vt0 = fx.ptr_load(v_win_p, result_type=v4i32_ty)
+                        vt1 = fx.ptr_load(v_win_p + fx.Int32(96), result_type=v4i32_ty)
+                        vt2 = fx.ptr_load(v_win_p + fx.Int32(192), result_type=v4i32_ty)
+                        vt3 = fx.ptr_load(v_win_p + fx.Int32(288), result_type=v4i32_ty)
+                        v_conv = conv4_v4i32(
+                            cwp_loc,
+                            vt0,
+                            vt1,
+                            vt2,
+                            vt3,
+                            v_ch0 + u_v * fx.Int32(64) + vl_c * fx.Int32(8),
+                        )
+                        sr_v = v0_tok_c * fx.Int32(3) + u_v
+                        fx.ptr_store(
+                            (sr_v < lsc).select(v_conv, zero_v4),
+                            smem_ptr
+                            + (
+                                fx.Int32(OFF_V)
+                                + sr_v * fx.Int32(V_STR)
+                                + vl_c * fx.Int32(4)
+                            ),
+                        )
+
+                    copy_history(lc, False)
+                    barrier()
 
                 if tid < fx.Int32(Sc):
                     bv = lds_f32_rd(OFF_SC + 80 + tid)
@@ -1211,16 +1612,75 @@ def _build_gdp_prefill_gfx11(H: int, K: int, V: int, U: int):
                 if has_nxt:
                     rem_n = seq_len - (chunk_idx + fx.Int32(1)) * fx.Int32(C)
                     lc_n = (rem_n < fx.Int32(C)).select(rem_n, fx.Int32(C))
-                    norm_and_store_lds(nxt_regs, lc_n, lc_n * fx.Int32(3))
+                    if const_expr(FUSE_CONV):
+                        stage_raw_to_lds(nxt_regs, lc_n)
+                    else:
+                        norm_and_store_lds(nxt_regs, lc_n, lc_n * fx.Int32(3))
                     barrier()
 
-        # Final FP32 state store: 1 base VGPR + constant soffset (0 spills!)
-        for kt_l in range_constexpr(4):
-            s_fin = state[kt_l].load()
-            for j in range_constexpr(8):
-                _store_raw_f32_soff(
-                    htp, h_base_bytes, s_fin[j], (kt_l * 16 + 2 * j) * 4, 0
+            if const_expr(FUSE_CONV):
+                cs_view_fin = fx.make_view(
+                    fx.get_iter(cs_t) + fx.Int64(slot) * scs_seq,
+                    fx.make_layout(cs_slot_span, 1),
                 )
+                csp_fin = fx.get_iter(
+                    fx.rocdl.make_buffer_tensor(cs_view_fin, max_size=False)
+                )
+
+                def store_cs_pair(ch_even, t_idx, packed_dw):
+                    _store_raw_u16_bits(
+                        csp_fin,
+                        ch_even * scs_dim + t_idx * scs_tok,
+                        packed_dw & fx.Int32(0xFFFF),
+                        0,
+                    )
+                    _store_raw_u16_bits(
+                        csp_fin,
+                        (ch_even + fx.Int32(1)) * scs_dim + t_idx * scs_tok,
+                        (packed_dw >> 16) & fx.Int32(0xFFFF),
+                        0,
+                    )
+
+                if tid < fx.Int32(192):
+                    tq = tid >> 6
+                    dq = tid & 63
+                    store_cs_pair(
+                        q_ch0 + dq * fx.Int32(2), tq, smem[fx.Int32(OFF_HALO_Q) + tid]
+                    )
+                for it in range_constexpr(3):
+                    idx = fx.Int32(it * 256) + tid
+                    if idx < fx.Int32(576):
+                        tk = idx // fx.Int32(192)
+                        dk = idx % fx.Int32(192)
+                        store_cs_pair(
+                            k_ch0 + dk * fx.Int32(2),
+                            tk,
+                            smem[fx.Int32(OFF_HALO_K) + idx],
+                        )
+                for it in range_constexpr(2):
+                    idx = fx.Int32(it * 256) + tid
+                    if idx < fx.Int32(288):
+                        tv = idx // fx.Int32(96)
+                        dv = idx % fx.Int32(96)
+                        store_cs_pair(
+                            v_ch0 + dv * fx.Int32(2),
+                            tv,
+                            smem[fx.Int32(OFF_HALO_V) + idx],
+                        )
+
+        def store_state(ptr):
+            for kt_l in range_constexpr(4):
+                s_fin = state[kt_l].load()
+                for j in range_constexpr(8):
+                    _store_raw_f32_soff(
+                        ptr, h_base_bytes, s_fin[j], (kt_l * 16 + 2 * j) * 4, 0
+                    )
+
+        if const_expr(FUSE_CONV):
+            if slot != fx.Int32(0):
+                store_state(ssm_ptr)
+        else:
+            store_state(htp)
 
     @flyc.jit
     def go(
@@ -1266,9 +1726,70 @@ def _build_gdp_prefill_gfx11(H: int, K: int, V: int, U: int):
             sb_t,
             sb_h,
             so_t,
+            q_t,
+            q_t,
+            cu_t,
+            cu_t,
+            fx.Int64(0),
+            fx.Int64(0),
+            fx.Int32(0),
+            fx.Int32(0),
+            fx.Int32(0),
         ).launch(grid=(num_blocks,), block=(THREADS,), stream=stream)
 
-    return functools.partial(_run_compiled, go)
+    @flyc.jit
+    def go_conv(
+        x_t: fx.Tensor,
+        g_t: fx.Tensor,
+        beta_t: fx.Tensor,
+        h0_t: fx.Tensor,
+        o_t: fx.Tensor,
+        cu_t: fx.Tensor,
+        sx_t: fx.Int32,
+        cw_t: fx.Tensor,
+        cs_t: fx.Tensor,
+        slots_t: fx.Tensor,
+        hi_t: fx.Tensor,
+        ssm_stride: fx.Int64,
+        scs_seq: fx.Int64,
+        scs_dim: fx.Int32,
+        scs_tok: fx.Int32,
+        cs_slot_span: fx.Int32,
+        num_blocks: fx.Int32,
+        stream: fx.Stream,
+    ):
+        gdp_prefill_8wave_gfx11(
+            x_t,
+            x_t,
+            x_t,
+            g_t,
+            beta_t,
+            h0_t,
+            o_t,
+            h0_t,
+            cu_t,
+            sx_t,
+            fx.Int32(0),
+            fx.Int32(0),
+            fx.Int32(0),
+            fx.Int32(0),
+            fx.Int32(0),
+            fx.Int32(H),
+            fx.Int32(H * U),
+            fx.Int32(U),
+            fx.Int32(H * V),
+            cw_t,
+            cs_t,
+            slots_t,
+            hi_t,
+            ssm_stride,
+            scs_seq,
+            scs_dim,
+            scs_tok,
+            cs_slot_span,
+        ).launch(grid=(num_blocks,), block=(THREADS,), stream=stream)
+
+    return functools.partial(_run_compiled, go_conv if FUSE_CONV else go)
 
 
 def gdp_prefill_flydsl(
@@ -1327,3 +1848,73 @@ def gdp_prefill_flydsl(
         torch.cuda.current_stream(),
     )
     return out, final_state
+
+
+def try_gdp_conv_prefill(
+    x: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    ssm: torch.Tensor,
+    slots: torch.Tensor,
+    has_state: torch.Tensor,
+    starts: torch.Tensor,
+    out: torch.Tensor,
+) -> bool:
+    """Run pure prefill with a width-four SiLU convolution."""
+    tokens, heads = g.shape
+    seqs = slots.numel()
+    if (
+        not 256 <= tokens <= 8192
+        or heads != 24
+        or x.shape != (tokens, 16896)
+        or x.stride(1) != 1
+        or x.stride(0) % 8
+        or tokens * x.stride(0) * 2 >= 1 << 31
+        or conv_weight.shape != (16896, 4)
+        or not conv_weight.is_contiguous()
+        or conv_state.ndim != 3
+        or conv_state.shape[1] != 16896
+        or conv_state.shape[2] < 3
+        or ssm.shape[0] != conv_state.shape[0]
+        or ssm.shape[1:] != (24, 64, 128)
+        or ssm.stride()[1:] != (64 * 128, 128, 1)
+        or ssm.dtype != torch.float32
+        or beta.shape != (tokens, 24, 3)
+        or out.shape != (tokens, 24, 64)
+        or not out.is_contiguous()
+        or not seqs
+        or starts.shape != (seqs + 1,)
+        or slots.shape != (seqs,)
+        or has_state.shape != (seqs,)
+        or has_state.dtype != torch.bool
+        or any(t.dtype != torch.bfloat16 for t in (x, conv_weight, conv_state, out))
+    ):
+        return False
+    span = 1 + sum(
+        (n - 1) * s for n, s in zip(conv_state.shape[1:], conv_state.stride()[1:])
+    )
+    if span * 2 >= 1 << 31:
+        return False
+    logger.info_once("Using gfx1151 FlyDSL convolution and GDP prefill")
+    slots = slots.to(torch.int32).contiguous()
+    _build_gdp_prefill_gfx11(heads, 128, 64, 3, True)(
+        x,
+        g.float().contiguous(),
+        beta.float().contiguous(),
+        ssm,
+        out,
+        starts.to(torch.int32).contiguous(),
+        x.stride(0),
+        conv_weight,
+        conv_state,
+        slots,
+        has_state.to(torch.int32).contiguous(),
+        ssm.stride(0),
+        *conv_state.stride(),
+        span,
+        seqs * heads,
+        torch.cuda.current_stream(),
+    )
+    return True
