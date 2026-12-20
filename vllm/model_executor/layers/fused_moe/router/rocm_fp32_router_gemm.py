@@ -7,6 +7,8 @@ gfx1151: Nano's 512-expert FP32 router.
 gfx1250: aiter tuned GEMM for BF16 weights at any token count.
 """
 
+import functools
+
 import torch
 
 from vllm.platforms import current_platform
@@ -180,6 +182,15 @@ def _validate_inputs(
         )
 
 
+@functools.cache
+def _flydsl_router():
+    try:
+        from .gfx1201_router import router_gemm
+    except ImportError:
+        return None
+    return router_gemm
+
+
 def rocm_fp32_router_gemm(
     hidden_states: torch.Tensor,
     router_weight: torch.Tensor,
@@ -212,6 +223,11 @@ def rocm_fp32_router_gemm(
         # Reuse each router row across the batch. Preserve the RDNA4 K reduction.
         block_m = triton.next_power_of_2(num_tokens)
     elif is_gfx1201_nano_router(router_weight, num_tokens):
+        if num_tokens >= 32 and hidden_states.dtype == torch.bfloat16:
+            kernel = _flydsl_router()
+            if kernel is not None:
+                kernel(hidden_states, router_weight, output)
+                return output
         # Keep the single-token reduction order across ranks and verify rows.
         block_k = 512
         if num_tokens <= 4:
