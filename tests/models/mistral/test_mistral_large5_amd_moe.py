@@ -736,3 +736,53 @@ def test_gfx1201_expert_prefill(nano_experts, monkeypatch):
     monkeypatch.setattr(ops, "_gfx1201_prefill", lambda: None)
     assert torch.equal(small, run(64))
     assert torch.equal(actual, run(4096))
+
+
+@pytest.mark.parametrize("bias_space", ["score", "logit"])
+def test_tp2_route(monkeypatch, bias_space):
+    from vllm.models.mistral.mistral_large5.amd import moe
+
+    torch.manual_seed(208)
+    route = partial(
+        sigmoid_bias_routing,
+        router_biases=torch.zeros(512),
+        routed_scale=1.25,
+        bias_space=bias_space,
+    )
+    for rows in (24, 511, 512, 513, 4096, 4097):
+        x = torch.randn(rows, 512).bfloat16()
+        x[0].zero_()  # tied logits
+        pad = torch.arange(rows) % 37 == 2
+        pad[-1] = True
+        monkeypatch.setattr(moe, "get_moe_padding_mask", lambda n, pad=pad: pad[:n])
+
+        def gate(t):
+            return t.float(), None
+
+        expected = route(x, x.float(), 10, True, is_padding=pad)
+        gathered = torch.cat((expected[0].view(torch.int32), expected[1]), dim=1)
+        for rank in range(2):
+            monkeypatch.setattr(
+                moe, "get_tensor_model_parallel_rank", lambda rank=rank: rank
+            )
+            sent = []
+
+            def gather(t, dim, sent=sent, gathered=gathered):
+                assert dim == 0 and t.is_contiguous() and t.dtype == torch.int32
+                sent.append(t)
+                return gathered
+
+            monkeypatch.setattr(moe, "tensor_model_parallel_all_gather", gather)
+            actual = moe._tp2_route(x, x, 10, True, gate=gate, route=route)
+            for a, b in zip(actual, expected, strict=True):
+                assert a.is_contiguous() and torch.equal(
+                    a.view(torch.int32), b.view(torch.int32)
+                )
+            if 512 <= rows <= 4096:
+                (part,) = sent
+                n = (rows + 1) // 2
+                ref = gathered[rank * n : (rank + 1) * n]
+                assert part.shape == (n, 20)
+                assert torch.equal(part[: len(ref)], ref)
+            else:
+                assert not sent
