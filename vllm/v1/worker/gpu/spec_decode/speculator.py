@@ -632,6 +632,14 @@ class DraftModelSpeculator(BaseSpeculator):
         if draft_logits is None and self.use_local_argmax_reduction:
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
+        if (
+            draft_logits is None
+            and self.acceptance_estimator is None
+            and getattr(self.model, "draft_vocab_greedy_remap", False)
+        ):
+            # Compact proposal head: skip the full-vocabulary scatter.
+            return self.model.compute_greedy_draft_ids(hidden_states)
+
         logits = self.compute_draft_logits(hidden_states, spec_step_idx)
         if draft_logits is not None and self.draft_watermarker is not None:
             sampled = self.draft_watermarker.sample(

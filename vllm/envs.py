@@ -181,6 +181,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_ML5_GFX950_GDP_PREFILL: bool = False
     VLLM_ROCM_GFX950_LARGE_AR: bool = False
     VLLM_ROCM_ML5_GFX1201_IDX_PREFILL: bool = False
+    VLLM_MISTRAL_GFX1151_DRAFT_VOCAB: str | None = None
     VLLM_MISTRAL_WIDE_RES_FLYDSL: bool = False
     VLLM_MISTRAL_BF16_FLYDSL: bool = False
     VLLM_MISTRAL_GFX950_MOE_PREFILL: Literal["off", "flydsl"] = "off"
@@ -1565,6 +1566,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fuse R9700 prefill FP8 indexer logits and stable top-2048 selection.
     "VLLM_ROCM_ML5_GFX1201_IDX_PREFILL": lambda: (
         os.getenv("VLLM_ROCM_ML5_GFX1201_IDX_PREFILL", "0").lower() in ("true", "1")
+    ),
+    # Path to the pinned global proposal IDs for the ML5 Strix TP1 draft head.
+    "VLLM_MISTRAL_GFX1151_DRAFT_VOCAB": lambda: os.getenv(
+        "VLLM_MISTRAL_GFX1151_DRAFT_VOCAB"
     ),
     # Enable optional gfx950 ML5 wide residual and draft fusions.
     "VLLM_MISTRAL_WIDE_RES_FLYDSL": lambda: (

@@ -11,7 +11,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
-from vllm import ir
+from vllm import envs, ir
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
@@ -474,18 +474,25 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         extra = vllm_config.additional_config
         if not isinstance(extra, dict):
             extra = {}
-        compact_tp2 = (
+        tp = vllm_config.parallel_config.tensor_parallel_size
+        path = None
+        if (
             GFX1201
-            and vllm_config.parallel_config.tensor_parallel_size == 2
+            and tp == 2
             and speculative_config.num_speculative_tokens in (1, 2, 3)
-        )
+        ):
+            path = extra.get("gfx1201_draft_vocab")
+        elif GFX1151:
+            path = envs.VLLM_MISTRAL_GFX1151_DRAFT_VOCAB
+            if path and tp != 1:
+                raise ValueError("VLLM_MISTRAL_GFX1151_DRAFT_VOCAB requires TP1.")
         self.draft_head_prefix_size = extra.get("draft_head_prefix_size")
         if speculative_config.draft_lm_head_quantization is not None:
             self.logits_processor.head_dtype = draft_model_config.head_dtype
         elif self.draft_head_prefix_size is not None:
             raise ValueError("A draft head prefix requires draft_lm_head_quantization.")
 
-        if compact_tp2 and (path := extra.get("gfx1201_draft_vocab")):
+        if path:
             from vllm.distributed import get_tensor_model_parallel_rank
             from vllm.models.mistral.mistral_large5.amd.gfx1201_draft import (
                 DRAFT_VOCAB_SHA256,
@@ -511,7 +518,8 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
                 ids.to(current_platform.device_type),
                 persistent=False,
             )
-            self.draft_head_local_rows = rows
+            self.draft_head_local_rows = ids if tp == 1 else rows
+            self.draft_vocab_greedy_remap = tp == 1
 
     def embed_input_ids(
         self,
@@ -561,6 +569,13 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
                 logits, self.draft_vocab_ids, self.config.vocab_size
             )
         return logits
+
+    def compute_greedy_draft_ids(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Sorted IDs preserve first-index tie breaking without a full scatter.
+        from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+
+        logits = self.logits_processor(self.lm_head, hidden_states)
+        return self.draft_vocab_ids[greedy_argmax(logits)]
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
         return name.startswith("mtp_")
