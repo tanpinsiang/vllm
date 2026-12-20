@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fused TP2 GDP prefill for gfx1201.
+"""Fused TP2 GDP prefill for gfx1201 (M >= 512, odd/tail chunks, N = 1..4).
 
-Process 64 chunks at a time. The first kernel convolves and prepares
-independent chunks. The recurrent scan consumes them in sequence, applies
-gated RMSNorm and updates both states before the next group of chunks.
+Process chunks in balanced MALL-resident stages. The first kernel convolves and
+prepares independent chunks across all CUs. The recurrent scan consumes them in
+sequence, applies gated RMSNorm and updates both states before the next stage.
 """
 
 import functools
@@ -2238,21 +2238,20 @@ def gdp_conv_norm_prefill_supported(
     cu_seqlens: torch.Tensor,
     *,
     heads: int = 12,
-    min_tokens: int = 4096,
+    min_tokens: int = 512,
 ) -> bool:
     tokens = mixed_qkv.shape[0]
     conv_dim = heads * (128 + 3 * 128 + 3 * 64)  # 8448 for H=12
     out_dim = heads * 64  # 768 for H=12
     if (
-        tokens != 4096
+        heads != 12
         or tokens < min_tokens
         or mixed_qkv.shape != (tokens, conv_dim)
         or conv_weight.shape != (conv_dim, 4)
         or not conv_weight.is_contiguous()
         or conv_state.ndim != 3
         or conv_state.shape[1] != conv_dim
-        # Speculative decoding extends the width-four convolution history.
-        or conv_state.shape[2] != 3
+        or conv_state.shape[2] < 3
         or g.shape != (tokens, heads)
         or beta.shape != (tokens, heads, 3)
         or ssm_state.ndim != 4
@@ -2260,7 +2259,8 @@ def gdp_conv_norm_prefill_supported(
         or output.shape != (tokens, out_dim)
         or not output.is_contiguous()
         or cu_seqlens.ndim != 1
-        or cu_seqlens.numel() != 2
+        or cu_seqlens.numel() < 2
+        or cu_seqlens.numel() > 5
     ):
         return False
 
@@ -2287,7 +2287,11 @@ def gdp_conv_norm_prefill_supported(
         1,
     ):
         return False
-    if mixed_qkv.stride(-1) != 1 or mixed_qkv.stride(0) % 8 != 0:
+    if (
+        mixed_qkv.stride(-1) != 1
+        or mixed_qkv.stride(0) % 8 != 0
+        or mixed_qkv.storage_offset() % 8 != 0
+    ):
         return False
     checks = [(mixed_qkv, 2), (output, 2), (g, 4), (beta, 4)]
     checks.append((gate, 2))
@@ -2372,9 +2376,15 @@ def gdp_conv_norm_prefill_flydsl(
     sgate_t = gate.stride(0)
     stream = torch.cuda.current_stream(mixed_qkv.device)
 
-    # 2-kernel MALL-tiled chunk-parallel execution
+    # 2-kernel MALL-tiled chunk-parallel execution with balanced stage sizing.
     max_chunks = (tokens + 15) // 16
-    stage_chunks = 64
+    stage_chunks_max = 64 if N <= 2 else (96 if N == 3 else 128)
+    cap = max(1, stage_chunks_max // max(1, N))
+    if max_chunks > cap:
+        n_stages = (max_chunks + cap - 1) // cap
+        stage_chunks = (max_chunks + n_stages - 1) // n_stages
+    else:
+        stage_chunks = max(1, max_chunks)
     ws = output.new_empty((N * stage_chunks * heads * _WS_SLOT_DW,), dtype=torch.int32)
     prep_fn = _build_gdp_split_prep(heads, 128, 64, 3, True, "fdot2", 1)
     scan_fn = _build_gdp_split_scan(heads, 128, 64, 3, True, True, "fla", 1, 1)
