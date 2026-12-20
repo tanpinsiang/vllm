@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm import PoolingParams, SamplingParams
+from vllm import PoolingParams, SamplingParams, envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
@@ -716,6 +716,22 @@ def _warmup_bf16_sparse_mqa(model_runner: GPUModelRunner) -> None:
         break
 
 
+def _prepare_mistral_indexer_warmup(model_runner: GPUModelRunner) -> None:
+    from vllm.models.mistral.mistral_large5.amd.indexer import MistralIndexerCache
+
+    layers = model_runner.compilation_config.static_forward_context
+    for groups in model_runner.attn_groups:
+        for group in groups:
+            table = group.kernel_block_table
+            if table is None:
+                continue
+            layer = layers.get(group.layer_names[0])
+            if isinstance(layer, MistralIndexerCache) and layer.dtype == torch.uint8:
+                # The final block count is only known when the cache is rebound.
+                layer.gather_warmup_width = table.shape[-1]
+                return
+
+
 def _warmup_mistral_mtp(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
@@ -735,6 +751,11 @@ def _warmup_mistral_mtp(
     parallel = config.parallel_config
     start = time.perf_counter()
     if parallel.world_size_across_dp == 1:
+        if (
+            envs.VLLM_ROCM_ML5_MTP2_GATHER_WARMUP
+            and config.num_scheduled_spec_tokens == 2
+        ):
+            _prepare_mistral_indexer_warmup(model_runner)
         # The paged indexer specializes on the unpadded verification row count.
         # Eight-token seed prompts cover sparse MQA's 16/32/64/128-row splits.
         contexts = {1: 8192, 3: 2049, 5: 2040}

@@ -537,6 +537,7 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
         self_addressed: bool = True,
     ) -> None:
         super().__init__()
+        self.gather_warmup_width: int | None = None
         self.self_addressed = self_addressed
         self.kv_cache = torch.tensor([], dtype=dtype)
         self.head_dim = head_dim
@@ -549,6 +550,32 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         self.kv_cache = kv_cache.squeeze(1)
+        if self.gather_warmup_width is not None:
+            self._warmup_gather(self.gather_warmup_width)
+
+    def _warmup_gather(self, width: int) -> None:
+        from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+            FP8_DTYPE,
+            cp_gather_indexer_k_quant_cache_triton,
+        )
+
+        cache = self.kv_cache
+        keys = cache.new_empty((1, _INDEX_HEAD_DIM), dtype=FP8_DTYPE)
+        scales = cache.new_empty((1, 4))
+        table = cache.new_empty((2, width), dtype=torch.int32)
+        # Empty sequences avoid reading KV. A mixed prefill can start one
+        # table row later, changing the pointer alignment Triton specializes on.
+        offsets = table.new_zeros(2)
+        for row in (0, 1):
+            cp_gather_indexer_k_quant_cache_triton(
+                cache,
+                keys,
+                scales,
+                table[row : row + 1],
+                offsets,
+                offsets[:1],
+                cache_layout="NORMAL",
+            )
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         spec = MLAAttentionSpec(

@@ -174,6 +174,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: bool = False
     VLLM_MISTRAL_WIDE_RES_FLYDSL: bool = False
     VLLM_MISTRAL_BF16_FLYDSL: bool = False
+    VLLM_ROCM_ML5_MTP2_GATHER_WARMUP: bool = False
     VLLM_ROCM_ML5_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_WIDE_PREFILL: bool = False
     VLLM_ROCM_USE_RDNA_FUSED_MQA_PREFILL: bool = False
@@ -1525,6 +1526,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use optional gfx950 exact BF16 projections on qualified ML5 shapes.
     "VLLM_MISTRAL_BF16_FLYDSL": lambda: (
         os.getenv("VLLM_MISTRAL_BF16_FLYDSL", "0").lower() in ("true", "1")
+    ),
+    # Warm gfx950 TP1 indexer gathers on the final MTP2 KV cache.
+    "VLLM_ROCM_ML5_MTP2_GATHER_WARMUP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_MTP2_GATHER_WARMUP", "0").lower() in ("true", "1")
     ),
     # Fuse the width-four causal convolution into the gfx1151 GDP prefill.
     "VLLM_ROCM_ML5_GDP_PREFILL": lambda: (
