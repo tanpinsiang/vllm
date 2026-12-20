@@ -176,6 +176,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_ML5_GFX1201_IDX_PREFILL: bool = False
     VLLM_MISTRAL_WIDE_RES_FLYDSL: bool = False
     VLLM_MISTRAL_BF16_FLYDSL: bool = False
+    VLLM_MISTRAL_GFX950_MOE_PREFILL: Literal["off", "flydsl"] = "off"
     VLLM_ROCM_ML5_MTP2_GATHER_WARMUP: bool = False
     VLLM_ROCM_ML5_OVERLAP_64: bool = False
     VLLM_ROCM_ML5_GDP_PREFILL: bool = False
@@ -1537,6 +1538,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use optional gfx950 exact BF16 projections on qualified ML5 shapes.
     "VLLM_MISTRAL_BF16_FLYDSL": lambda: (
         os.getenv("VLLM_MISTRAL_BF16_FLYDSL", "0").lower() in ("true", "1")
+    ),
+    # Optional bit-exact gfx950 ML5 MXFP4 prefill path (M > 160 only).
+    "VLLM_MISTRAL_GFX950_MOE_PREFILL": env_with_choices(
+        "VLLM_MISTRAL_GFX950_MOE_PREFILL", "off", ["off", "flydsl"]
     ),
     # Warm gfx950 TP1 indexer gathers on the final MTP2 KV cache.
     "VLLM_ROCM_ML5_MTP2_GATHER_WARMUP": lambda: (

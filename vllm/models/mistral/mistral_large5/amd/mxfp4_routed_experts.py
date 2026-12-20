@@ -279,6 +279,23 @@ def fused_mxfp4_experts(
         return fused_mxfp4_experts_flydsl(
             x, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale, output=output
         )
+    if (
+        GFX950
+        and not decode
+        and fuse_activation
+        and shuffled
+        and envs.VLLM_MISTRAL_GFX950_MOE_PREFILL == "flydsl"
+        and (num_experts, hidden, topk) == (512, 768, 10)
+        and intermediate in (2048, 4096)
+        and clamp_scale == 16.0
+        and topk_ids.dtype == torch.int32
+        and topk_weights.dtype == torch.float32
+    ):
+        from .mxfp4_prefill_flydsl_gfx950 import fused_mxfp4_experts_prefill_flydsl
+
+        return fused_mxfp4_experts_prefill_flydsl(
+            x, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale, output=output
+        )
     # Share the route ordering, but tune (N, K, warps) per projection.
     if tokens >= 4096:
         block_m, up_tile, down_tile = 128, (256, 256, 4), (256, 256, 8)
