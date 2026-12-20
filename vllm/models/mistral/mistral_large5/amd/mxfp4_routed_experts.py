@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mistral Large 5 packed MXFP4 experts on ROCm."""
 
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from functools import partial
 from typing import Any, cast
 from weakref import WeakMethod
@@ -377,7 +377,7 @@ def fused_mxfp4_experts(
 
 
 class MistralMxfp4TritonExperts(TritonExperts):
-    run_experts = staticmethod(fused_mxfp4_experts)
+    run_experts: Callable[..., torch.Tensor] = staticmethod(fused_mxfp4_experts)
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -486,12 +486,6 @@ class MistralMxfp4RdnaExperts(MistralMxfp4TritonExperts):
         return weight_key == kMxfp4Static and activation_key is None
 
 
-class MistralMxfp4RdnaZskipExperts(MistralMxfp4RdnaExperts):
-    run_experts = staticmethod(  # ty: ignore[incompatible-attribute-override]
-        partial(rdna_mxfp4_experts, w2_k_major=True)
-    )
-
-
 class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
     """Packed uint8 transport, or online BF16 -> MXFP4 with CPU staging."""
 
@@ -500,6 +494,7 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
     def __init__(self, *, moe: FusedMoEConfig, packed: bool = False) -> None:
         super().__init__(moe)
         self.packed = packed
+        self.decode_w2: tuple[torch.Tensor, torch.Tensor] | None = None
         self.experts_cls = MistralMxfp4TritonExperts
         if is_rdna():
             self.experts_cls = MistralMxfp4RdnaExperts
@@ -653,18 +648,27 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
             except ImportError:
                 pass
             else:
-                w2_km, s2_km = repack_w2_k_major(layer.w2_weight, layer.w2_weight_scale)
-                replace_parameter(layer, "w2_weight", w2_km)
-                replace_parameter(layer, "w2_weight_scale", s2_km)
-                self.experts_cls = MistralMxfp4RdnaZskipExperts
+                # Preserve the original row-major tensors for prefill and keep
+                # captured decode addresses stable on layerwise reload.
+                decode_pair = repack_w2_k_major(layer.w2_weight, layer.w2_weight_scale)
+                if self.decode_w2 is None:
+                    self.decode_w2 = decode_pair
+                else:
+                    for dst, src in zip(self.decode_w2, decode_pair, strict=True):
+                        dst.copy_(src)
                 init_logger(__name__).info_once("Using gfx1151 K-major W2 zero-skip")
         # On reload, layerwise processing copies into the original kernel tensors.
         # Keep the existing kernel's scale pointers bound to that storage.
         if self.moe_kernel is None:
             self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+            experts = self.experts_cls(self.moe, self.moe_quant_config)
+            if self.decode_w2 is not None:
+                experts.run_experts = partial(
+                    rdna_mxfp4_experts, decode_w2=self.decode_w2
+                )
             self.moe_kernel = mk.FusedMoEKernel(
                 MoEPrepareAndFinalizeNoDPEPModular(),
-                self.experts_cls(self.moe, self.moe_quant_config),
+                experts,
             )
         layer._already_called_process_weights_after_loading = True
 

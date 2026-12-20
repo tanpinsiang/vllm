@@ -47,6 +47,15 @@ def _flydsl_prefill():
     return rdna_mxfp4_prefill
 
 
+@functools.cache
+def _flydsl_prefill_sorted():
+    try:
+        from .rdna_mxfp4_prefill_sorted import flydsl_prefill_sorted_experts
+    except ImportError:
+        return None
+    return flydsl_prefill_sorted_experts
+
+
 @triton.jit
 def _scale(scales):
     # E8M0 exponent zero represents the FP32 subnormal 2**-127.
@@ -368,7 +377,7 @@ def rdna_mxfp4_experts(
     clamp_scale: float,
     *,
     output: torch.Tensor | None = None,
-    w2_k_major: bool = False,
+    decode_w2: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     tokens, hidden = x.shape
     if not tokens:
@@ -377,11 +386,11 @@ def rdna_mxfp4_experts(
     routes = tokens * topk
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
-    if w2_k_major:
+    if GFX1151 and tokens <= 48 and decode_w2 is not None:
         from .rdna_mxfp4_zskip_gfx1151 import rdna_mxfp4_experts_zskip_gfx1151
 
         return rdna_mxfp4_experts_zskip_gfx1151(
-            x, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale, output=output
+            x, w1, s1, *decode_w2, topk_ids, topk_weights, clamp_scale, output=output
         )
     nano_shape = (topk, hidden, w1.shape[0]) == (10, 768, 512)
     width = w1.shape[1]
@@ -489,6 +498,20 @@ def rdna_mxfp4_experts(
                     )
                     if result is not None:
                         return result
+        if (
+            GFX1151
+            and tokens >= 2560
+            and envs.VLLM_ROCM_RDNA_SORTED_PREFILL
+            and prefill is not None
+            and nano_shape
+            and width == 4096
+            and (sorted_prefill := _flydsl_prefill_sorted()) is not None
+        ):
+            result = sorted_prefill(
+                x, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale, output
+            )
+            if result is not None:
+                return result
         sorted_ids, expert_ids, num_padded = moe_align_block_size(
             topk_ids.clamp_min(0), bm, w1.shape[0], pad_sorted_ids=True
         )

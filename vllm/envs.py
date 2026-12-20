@@ -171,6 +171,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: bool = False
     VLLM_ROCM_ML5_INDEXER_ALL_FIT: bool = False
     VLLM_ROCM_ML5_INDEXER_PREFILL: Literal["off", "cached", "sampled"] = "off"
+    VLLM_ROCM_RDNA_SORTED_PREFILL: bool = False
     VLLM_MISTRAL_GFX1151_W2_ZSKIP: bool = False
     VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: bool = False
@@ -1519,7 +1520,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_RDNA_ALLREDUCE_LARGE": lambda: os.getenv(
         "VLLM_ROCM_RDNA_ALLREDUCE_LARGE", "0"
     ),
-    # Use K-major W2 weights for gfx1151 zero-skip decode and WMMA prefill.
+    # Keep gfx1151 expert activations in sorted order across the two projections.
+    "VLLM_ROCM_RDNA_SORTED_PREFILL": lambda: (
+        os.getenv("VLLM_ROCM_RDNA_SORTED_PREFILL", "0").lower() in ("true", "1")
+    ),
+    # Keep a separate K-major W2 copy for gfx1151 zero-skip decode.
     "VLLM_MISTRAL_GFX1151_W2_ZSKIP": lambda: (
         os.getenv("VLLM_MISTRAL_GFX1151_W2_ZSKIP", "0").lower() in ("true", "1")
     ),
