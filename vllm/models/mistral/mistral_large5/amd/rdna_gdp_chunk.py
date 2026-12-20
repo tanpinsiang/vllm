@@ -1898,7 +1898,8 @@ def try_gdp_conv_prefill(
     if span * 2 >= 1 << 31:
         return False
     logger.info_once("Using gfx1151 FlyDSL convolution and GDP prefill")
-    slots = slots.to(torch.int32).contiguous()
+    # A single MTP slot retains its block-table stride after contiguous().
+    slots = slots.to(torch.int32).contiguous().as_strided((seqs,), (1,))
     _build_gdp_prefill_gfx11(heads, 128, 64, 3, True)(
         x,
         g.float().contiguous(),

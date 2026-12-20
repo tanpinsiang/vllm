@@ -383,7 +383,7 @@ def test_gfx1201_chunk_prefill(monkeypatch):
 
 
 @pytest.mark.skipif(not gdp.rdna_decode.GFX1151, reason="requires gfx1151")
-@pytest.mark.parametrize("tokens,history", [(256, 3), (513, 6), (8192, 3)])
+@pytest.mark.parametrize("tokens,history", [(256, 3), (513, 6), (1915, 6), (8192, 3)])
 @torch.inference_mode()
 def test_gfx1151_conv_prefill(tokens, history):
     pytest.importorskip("flydsl")
@@ -400,14 +400,17 @@ def test_gfx1151_conv_prefill(tokens, history):
         conv = conv.contiguous()
     ssm = torch.randn(8, h, 64, 128, device="cuda")
     ref_conv, ref_ssm = conv.clone(), ssm.clone()
-    slots = torch.tensor([[2, 1], [3, 0]], device="cuda", dtype=torch.int32)[:, 0]
-    starts = torch.tensor([0, 2, tokens], device="cuda", dtype=torch.int32)
+    # MTP3 can leave a singleton with a stride of four in the block table.
+    offsets = [0, tokens] if tokens == 1915 else [0, 2, tokens]
+    starts = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    table = torch.tensor([[2, 1, 3, 0], [3, 0, 2, 1]], device="cuda", dtype=torch.int32)
+    slots = table[: len(offsets) - 1, 0]
     out = torch.empty(tokens, h, 64, **options)
     for continuation in (False, True):
         x = torch.randn(tokens, 18432, **options)[:, :dim]
         g = -torch.rand(tokens, h, device="cuda")
         beta = torch.rand(tokens, h, 3, device="cuda")
-        has = torch.tensor([True, continuation], device="cuda")
+        has = torch.tensor([True, continuation], device="cuda")[-slots.numel() :]
         ref = gdp.causal_conv1d_fn(
             x.T, w, None, ref_conv[::2], starts, slots.contiguous(), has
         ).T
