@@ -7,7 +7,8 @@ import functools
 import torch
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
@@ -248,6 +249,15 @@ def _reduce_splits(Partial, Bias, Out, m, N: tl.constexpr, SPLITS: tl.constexpr)
     if Bias is not None:
         acc += tl.load(Bias + i % N).to(tl.float32)
     tl.store(Out + i, acc, i < m * N)
+
+
+def _use_decode_wmma(m: int) -> bool:
+    # Avoid compiling a FlyDSL specialization for every short prompt. Logits
+    # run outside the forward context and use only the sampled rows.
+    return m <= 48 and (
+        not is_forward_context_available()
+        or get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+    )
 
 
 def _wide_wmma(x, weight, scales, bias, head, stagger, splits):
@@ -545,7 +555,7 @@ def _rdna_mxfp8_linear(
     if m and _fixed_wmma(n, k, panel_weight is not None):
         from .rdna_wmma import _select_config, flydsl_mxfp8_wmma
 
-        if m <= 48:
+        if _use_decode_wmma(m):
             y = flydsl_mxfp8_wmma(x, weight, scales, bias)
             if y is not None:
                 return y

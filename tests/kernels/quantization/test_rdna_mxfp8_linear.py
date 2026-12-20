@@ -467,6 +467,7 @@ def test_rdna_bf16x12_wmma_dispatch():
     ],
 )
 def test_gfx1201_tp2_invariant_linear(monkeypatch, n, k, mx):
+    from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.model_executor.kernels.linear.mxfp8 import rdna
     from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
 
@@ -498,3 +499,7 @@ def test_gfx1201_tp2_invariant_linear(monkeypatch, n, k, mx):
     for m in (1, 4, 5, 8, 9, 12, 24, 48, 49, 92, 129):
         out = apply(x[3 : 3 + m])
         assert torch.equal(out.view(torch.uint8), ref[3 : 3 + m].view(torch.uint8)), m
+
+    with override_forward_context(ForwardContext({}, {}, {})):
+        assert not rdna._use_decode_wmma(29)
+        assert torch.equal(apply(x[3:32]), ref[3:32])
