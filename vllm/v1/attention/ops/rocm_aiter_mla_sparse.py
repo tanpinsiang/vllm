@@ -75,6 +75,14 @@ def _indexer_topk_ops(stable: bool, k: int, stride: int):
     return torch.ops._C
 
 
+@triton.jit
+def _all_fit_prefill_kernel(Starts, Ends, Indices, stride, K: tl.constexpr):
+    row = tl.program_id(0)
+    length = tl.load(Ends + row) - tl.load(Starts + row)
+    cols = tl.arange(0, K)
+    tl.store(Indices + row * stride + cols, tl.where(cols < length, cols, -1))
+
+
 def _try_rdna_prefill_group(
     metadata: DeepseekV32IndexerPrefillMetadata,
     start: int,
@@ -729,6 +737,7 @@ def _fp8_paged_mqa_logits_decode_kernel(
     NEXT_N: tl.constexpr,  # query positions per batch (1 = decode; >1 = MTP verify)
     CTX_PER_ROW: tl.constexpr,  # ctx_lens is already per-(b, n)
     RDNA_FOUR_HEADS: tl.constexpr,
+    SKIP_SHORT: tl.constexpr,
 ):
     # scale_region_off = block_size*D//4 needs D % 4 == 0 (D=128).
     tl.static_assert(HEAD_SIZE % 4 == 0)
@@ -744,6 +753,12 @@ def _fp8_paged_mqa_logits_decode_kernel(
     else:
         seq_len = tl.load(ctx_lens_ptr + b) - NEXT_N + n + 1
     seq_len = tl.minimum(tl.maximum(seq_len, 0), max_model_len)
+
+    # RDNA stable top-k emits the causal range without reading logits.
+    # Check the live length on every replay, including each MTP row.
+    if SKIP_SHORT:  # noqa: SIM102 - specialize before branching on a device value
+        if seq_len <= 2048:
+            return
 
     h = tl.arange(0, NUM_HEADS)
     d = tl.arange(0, HEAD_SIZE)
@@ -795,6 +810,8 @@ def rocm_fp8_paged_mqa_logits_triton(
     context_lens: torch.Tensor,
     block_tables: torch.Tensor,
     max_model_len: int,
+    *,
+    skip_short: bool = False,
 ) -> torch.Tensor:
     """Triton paged MQA-logits for decode and MTP; matches the torch ref but
     has no host sync, so it is safe to capture under a full CUDA graph."""
@@ -852,6 +869,7 @@ def rocm_fp8_paged_mqa_logits_triton(
         NEXT_N=next_n,
         CTX_PER_ROW=ctx_per_row,
         RDNA_FOUR_HEADS=rdna_four_heads,
+        SKIP_SHORT=skip_short,
         num_warps=4,
         num_stages=1 if rdna_four_heads else 2,
     )
@@ -924,6 +942,7 @@ def rocm_fp8_paged_mqa_logits(
     compress_ratio: int = 1,
     cache_layout: str | None = None,
     dcp_world_size: int = 1,
+    skip_short: bool = False,
 ) -> torch.Tensor:
     """Compute FP8 MQA logits using paged KV-cache.
 
@@ -943,6 +962,8 @@ def rocm_fp8_paged_mqa_logits(
         compress_ratio: C4A (4) takes block-flat Triton; 1 and 2 stay on AITER.
         cache_layout: Explicit cache layout override; "NORMAL" (block-flat)
             also takes the Triton path.
+        skip_short: Leave rows of up to 2048 keys unread by RDNA stable top-k
+            unscored. Only valid when that consumer emits all indices directly.
         dcp_world_size: DCP ranks; with next_n > 1 and DCP the per-row lengths
             are localized per rank, so the call stays on Gluon (see below).
 
@@ -964,7 +985,13 @@ def rocm_fp8_paged_mqa_logits(
     ):
         if block_size % 64 == 0:
             return rocm_fp8_paged_mqa_logits_triton(
-                q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
+                q_fp8,
+                kv_cache_fp8,
+                weights,
+                context_lens,
+                block_tables,
+                max_model_len,
+                skip_short=skip_short,
             )
         # Non 64-aligned page size (not used in prod): eager torch ref.
         return fp8_paged_mqa_logits_torch(
@@ -1806,6 +1833,40 @@ def rocm_aiter_sparse_attn_indexer(
     if resolved_cache_layout is None and _indexer_k_is_c4a_block_flat(compress_ratio):
         resolved_cache_layout = "NORMAL"
 
+    all_fit = (
+        (_ON_GFX1151 or _ON_GFX1201)
+        and envs.VLLM_ROCM_ML5_INDEXER_ALL_FIT
+        and stable_topk
+        and topk_tokens == 2048
+        and skip_k_cache_insert
+        and topk_indices_buffer.stride(1) == 1
+        and cache_layout == "NORMAL"
+        and compress_ratio == dcp_world_size == 1
+        and candidate_blocks is None
+        and not pcp_partitioned
+        and not use_pcp
+        and not aiter_stable_topk
+        and find_spec("flydsl") is not None
+    )
+    if (
+        all_fit
+        and has_prefill
+        and forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL
+    ):
+        prefill = layer_attn_metadata.prefill
+        assert prefill is not None
+        # A group of query slices can share one gather. Bypass them together.
+        if prefill.shardq_gather_indices is None and all(
+            0 < c.max_seqlen_k <= topk_tokens and c.pcp_deinterleave_idx is None
+            for c in prefill.chunks
+        ):
+            for c in prefill.chunks:
+                rows = topk_indices_buffer[c.token_start : c.token_end]
+                _all_fit_prefill_kernel[(rows.shape[0],)](
+                    c.cu_seqlen_ks, c.cu_seqlen_ke, rows, rows.stride(0), topk_tokens
+                )
+            has_prefill = False
+
     if has_prefill:
         prefill_metadata = layer_attn_metadata.prefill
         assert prefill_metadata is not None
@@ -2043,6 +2104,7 @@ def rocm_aiter_sparse_attn_indexer(
             compress_ratio=compress_ratio,
             cache_layout=cache_layout,
             dcp_world_size=dcp_world_size,
+            skip_short=all_fit,
         )
 
         if candidate_blocks is not None:

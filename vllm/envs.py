@@ -169,6 +169,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_AITER_MLA_ASM_PADDING: Literal["auto", "gluon", "asm"] = "auto"
     VLLM_ROCM_USE_AITER_MHA: bool = True
     VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: bool = False
+    VLLM_ROCM_ML5_INDEXER_ALL_FIT: bool = False
     VLLM_ROCM_ML5_INDEXER_PREFILL: Literal["off", "cached", "sampled"] = "off"
     VLLM_MISTRAL_GFX1151_W2_ZSKIP: bool = False
     VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: bool = False
@@ -1566,6 +1567,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fuse the width-four causal convolution into the gfx1151 GDP prefill.
     "VLLM_ROCM_ML5_GDP_PREFILL": lambda: (
         os.getenv("VLLM_ROCM_ML5_GDP_PREFILL", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_ML5_INDEXER_ALL_FIT": lambda: (
+        os.getenv("VLLM_ROCM_ML5_INDEXER_ALL_FIT", "0").lower() in ("true", "1")
     ),
     # Use cache-tiled or sample-filtered stable top-2048 on gfx1151.
     "VLLM_ROCM_ML5_INDEXER_PREFILL": env_with_choices(
