@@ -139,6 +139,7 @@ if TYPE_CHECKING:
     VLLM_ALLOW_RUNTIME_LORA_UPDATING: bool = False
     VLLM_ROCM_RDNA_INVARIANT: bool = False
     VLLM_ROCM_RDNA_ALLREDUCE: str = "off"
+    VLLM_ROCM_RDNA_ALLREDUCE_LARGE: str = "0"
     VLLM_SKIP_P2P_CHECK: bool = True
     VLLM_PP_TRANSPORT: Literal["auto", "nccl", "copy_engine"] = "auto"
     VLLM_DISABLED_KERNELS: list[str] = []
@@ -1508,6 +1509,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gfx1201 TP2. Auto uses PCIe push or mapped host memory up to 512 KiB.
     "VLLM_ROCM_RDNA_ALLREDUCE": env_with_choices(
         "VLLM_ROCM_RDNA_ALLREDUCE", "off", ["off", "auto", "push", "shm"]
+    ),
+    # gfx1201 TP2 P2P above 512 KiB. The communicator parses mode aliases.
+    "VLLM_ROCM_RDNA_ALLREDUCE_LARGE": lambda: os.getenv(
+        "VLLM_ROCM_RDNA_ALLREDUCE_LARGE", "0"
     ),
     # Prepare exact-zero skipping for grouped four-row gfx1151 W2.
     "VLLM_MISTRAL_GFX1151_W2_ZSKIP": lambda: (
