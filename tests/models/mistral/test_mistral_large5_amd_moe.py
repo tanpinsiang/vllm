@@ -867,3 +867,72 @@ def test_gfx1201_tp2_invariant_experts(monkeypatch):
         assert torch.equal(run(m).view(torch.int16), ref[:m].view(torch.int16)), m
     monkeypatch.setattr(ops, "_gfx1201_prefill", lambda: None)
     assert torch.equal(run(256), ref)
+
+
+@pytest.mark.skipif(not rdna_decode.GFX1151, reason="requires gfx1151")
+@torch.inference_mode()
+def test_gfx1151_sorted_prefill_with_decode_copy(monkeypatch):
+    """K-major W2 is decode-only. Both prefill routes use row-major weights."""
+    pytest.importorskip("flydsl")
+    from vllm import envs
+    from vllm.models.mistral.mistral_large5.amd import rdna_mxfp4 as ops
+    from vllm.models.mistral.mistral_large5.amd import rdna_mxfp4_zskip_gfx1151 as zskip
+
+    weights = _nano_experts(4096)
+    decode = zskip.repack_w2_k_major(*weights[2:])
+    zskip_fn = zskip.rdna_mxfp4_experts_zskip_gfx1151
+    sorted_fn = ops._flydsl_prefill_sorted()
+    assert sorted_fn is not None
+    calls = []
+
+    def record_zskip(*args, **kwargs):
+        calls.append("decode")
+        return zskip_fn(*args, **kwargs)
+
+    def record_sorted(*args, **kwargs):
+        calls.append("sorted")
+        result = sorted_fn(*args, **kwargs)
+        assert result is not None
+        return result
+
+    monkeypatch.setattr(zskip, "rdna_mxfp4_experts_zskip_gfx1151", record_zskip)
+    monkeypatch.setattr(ops, "_flydsl_prefill_sorted", lambda: record_sorted)
+    x = torch.randn(8192, 768, device="cuda", dtype=torch.bfloat16)
+    ids = torch.randint(0, 512, (8192, 10), device="cuda", dtype=torch.int32)
+    probs = torch.rand(8192, 10, device="cuda").softmax(-1)
+    ids[0].fill_(-1)
+    ids[1, 1::2] = -1
+
+    def run(m, sorted_prefill):
+        monkeypatch.setattr(envs, "VLLM_ROCM_RDNA_SORTED_PREFILL", sorted_prefill)
+        args = x[:m], *weights, ids[:m], probs[:m], 16.0
+        out = torch.empty_like(x[:m])
+        calls.clear()
+        assert ops.rdna_mxfp4_experts(*args, output=out, decode_w2=decode) is out
+        expected = ["sorted"] if sorted_prefill and m >= 2560 else []
+        assert calls == (["decode"] if m <= 48 else expected)
+        return out
+
+    for m in (1, 4, 48):
+        ref = zskip_fn(x[:m], *weights[:2], *decode, ids[:m], probs[:m], 16.0)
+        assert torch.equal(run(m, True).view(torch.int16), ref.view(torch.int16))
+
+    for m in (49, 2559, 2560, 2561, 8192):
+        monkeypatch.setattr(envs, "VLLM_ROCM_RDNA_SORTED_PREFILL", False)
+        ref = ops.rdna_mxfp4_experts(x[:m], *weights, ids[:m], probs[:m], 16.0)
+        for enabled in (False, True):
+            out = run(m, enabled)
+            assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay = run(8192, True)
+    for masked in (True, False):
+        x.normal_()
+        if masked:
+            ids.fill_(-1)
+        else:
+            ids.random_(0, 512)
+        replay.fill_(float("nan"))
+        graph.replay()
+        assert torch.equal(replay.view(torch.int16), run(8192, False).view(torch.int16))

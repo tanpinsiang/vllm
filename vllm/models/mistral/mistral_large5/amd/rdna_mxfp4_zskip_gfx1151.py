@@ -22,18 +22,6 @@ from vllm.models.mistral.mistral_large5.amd.flydsl_moe_common_gfx1151 import (
 from vllm.models.mistral.mistral_large5.amd.flydsl_moe_wmma1151_v3 import (
     _build_wmma1151_v3,
 )
-from vllm.models.mistral.mistral_large5.amd.rdna_mxfp4_prefill import (
-    _MAX_BUF_BYTES,
-    _NT_STORE_AUX,
-    _decode_mxfp4_fast_perm,
-    _decode_mxfp4_slow_list,
-    _make_b_pair_gfx11,
-    _raw_load_v4i32,
-    _store_raw_f32,
-    _wave32_any,
-    _wmma_bf16_gfx11,
-    flydsl_prefill_matmul,
-)
 from vllm.triton_utils import triton
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
@@ -58,7 +46,7 @@ def repack_w2_k_major(
       - `s2_km`: `[E, K//32, N]` uint8 where byte `(e, g, n)` = `s2[e, n, g]`.
 
     Returned with `.view_as(w2)` and `.view_as(s2)` to preserve parameter shapes
-    and use 0 extra persistent VRAM (temporary staging is chunked to < 50 MB).
+    while leaving the prefill weights untouched.
     """
     E, N, K2 = w2.shape
     K = K2 * 2
@@ -129,20 +117,6 @@ def _raw_load_u16_as_i32(ptr, voff_bytes, imm_bytes=0, aux=0):
     res = llvm.call_intrinsic(
         i16,
         "llvm.amdgcn.raw.ptr.buffer.load.i16",
-        [rsrc, vo, fx.Int32(0).ir_value(), fx.Int32(aux).ir_value()],
-        [],
-        [],
-    )
-    return fx.Int32(llvm.zext(ir.IntegerType.get_signless(32), res))
-
-
-def _raw_load_u8_as_i32(ptr, voff_bytes, imm_bytes=0, aux=0):
-    rsrc = fx.rocdl.get_buffer_rsrc(ptr)
-    i8 = ir.IntegerType.get_signless(8)
-    vo = (fx.Int32(voff_bytes) + fx.Int32(imm_bytes)).ir_value()
-    res = llvm.call_intrinsic(
-        i8,
-        "llvm.amdgcn.raw.ptr.buffer.load.i8",
         [rsrc, vo, fx.Int32(0).ir_value(), fx.Int32(aux).ir_value()],
         [],
         [],
@@ -630,409 +604,6 @@ def _build_zskip_w2_fma(
     return functools.partial(_run_compiled, go)
 
 
-@functools.cache
-def _build_prefill_w2_km(N: int = 768, K: int = 4096):
-    """K-major WMMA prefill W2 kernel for M >= 49."""
-    BM = 64
-    BK = 128
-    WAVES_N = 8
-    BN = 128
-    MT = 4
-    N_TILES_GRID = N // BN  # 6
-    STEPS = K // BK  # 32
-    THREADS = WAVES_N * 32  # 256
-    KB_PER_BK = BK // 32  # 4
-
-    X_ROW_DW = 68
-    X_STAGE_DW = BM * X_ROW_DW  # 4352 dwords (17,408 B)
-    W_ROW_DW = 16
-    W_STAGE_DW = BK * W_ROW_DW  # 2048 dwords (8,192 B)
-    TOTAL_LDS_DW = X_STAGE_DW + W_STAGE_DW  # 6400 dwords (25.6 KB)
-
-    X_CHUNKS_PER_ROW = BK // 8  # 16
-    X_LD_ITERS = (BM * X_CHUNKS_PER_ROW) // THREADS  # 4
-    W_LD_ITERS = (BK * (BN // 32)) // THREADS  # 2
-
-    @flyc.kernel
-    def prefill_w2_km_kernel(
-        a: fx.Tensor,
-        w_km: fx.Tensor,
-        s_km: fx.Tensor,
-        out: fx.Tensor,
-        route_ids: fx.Tensor,
-        weights: fx.Tensor,
-        sorted_ids: fx.Tensor,
-        expert_ids: fx.Tensor,
-        num_padded: fx.Tensor,
-        num_routes: fx.Int32,
-    ):
-        ap, wp, sp, op, rdp, wtp, sidp, eidp, npadp = [
-            fx.get_iter(fx.rocdl.make_buffer_tensor(t))
-            for t in (
-                a,
-                w_km,
-                s_km,
-                out,
-                route_ids,
-                weights,
-                sorted_ids,
-                expert_ids,
-                num_padded,
-            )
-        ]
-
-        block = fx.block_idx.y
-        pid_n = fx.block_idx.x
-        npad = fx.rocdl.s_buffer_load(npadp, 0)
-
-        shared = fx.SharedAllocator()
-        lds_spaces = ir.ArrayAttr.get(
-            [ir.Attribute.parse("#gpu.address_space<workgroup>")]
-        )
-        smem_arr = shared.allocate(fx.Array[fx.Int32, TOTAL_LDS_DW, 16]).peek()
-        smem_ptr = smem_arr.ptr
-        smem = smem_arr.view(fx.make_layout((TOTAL_LDS_DW,), (1,)))
-
-        if block * BM < npad:
-            tid = fx.thread_idx.x
-            wk = tid // 32
-            lane = tid % 32
-            cc = lane % 16
-            half = lane // 16
-
-            expert = fx.rocdl.s_buffer_load(eidp, block)
-            n_wave_base = pid_n * BN + wk * 16
-            s_base = block * BM
-
-            x_row_byte_offs = []
-            for it in range_constexpr(X_LD_ITERS):
-                cid = it * THREADS + tid
-                xr = cid // X_CHUNKS_PER_ROW
-                xc = cid % X_CHUNKS_PER_ROW
-                rt = fx.rocdl.s_buffer_load(sidp, s_base + xr)
-                row_safe = (rt < num_routes).select(rt, fx.Int32(0))
-                x_row_byte_offs.append(row_safe * (K * 2) + xc * 16)
-
-            e_w_base = expert * (K * (N // 2)) + pid_n * (BN // 2)
-            w_ld_offs = []
-            for it in range_constexpr(W_LD_ITERS):
-                cid = it * THREADS + tid
-                wk_row = cid // 4
-                wc = cid % 4
-                w_ld_offs.append(e_w_base + wk_row * (N // 2) + wc * 16)
-
-            e_s_base = expert * ((K // 32) * N) + n_wave_base + cc
-            x_lds_rows = [(mt * 16 + cc) * X_ROW_DW for mt in range_constexpr(MT)]
-            dw_col = wk * 2 + (cc >> 3)
-            b_in_dw = (cc >> 1) & 3
-            is_odd_cc = cc & 1
-            nib_sh = is_odd_cc * 4
-            t_off = is_odd_cc * 8
-            byte_sh = b_in_dw * 8
-
-            accs = [fx.make_rmem_tensor(8, fx.Float32) for _ in range(MT)]
-            for mt in range_constexpr(MT):
-                accs[mt].fill(0)
-
-            def issue_x(step_idx, active_mt):
-                k_bytes = step_idx * (BK * 2)
-                return [
-                    _raw_load_v4i32(ap, x_row_byte_offs[it] + k_bytes, 0, 0)
-                    for it in range_constexpr(active_mt)
-                ]
-
-            def store_x(x_regs, active_mt):
-                for it in range_constexpr(active_mt):
-                    cid = it * THREADS + tid
-                    xr = cid // X_CHUNKS_PER_ROW
-                    xc = cid % X_CHUNKS_PER_ROW
-                    fx.ptr_store(x_regs[it], smem_ptr + (xr * X_ROW_DW + xc * 4))
-
-            def issue_w(step_idx):
-                k_bytes = step_idx * (BK * (N // 2))
-                return [
-                    _raw_load_v4i32(wp, w_ld_offs[it] + k_bytes, 0, 0)
-                    for it in range_constexpr(W_LD_ITERS)
-                ]
-
-            def store_w(w_regs):
-                for it in range_constexpr(W_LD_ITERS):
-                    cid = it * THREADS + tid
-                    wk_row = cid // 4
-                    wc = cid % 4
-                    fx.ptr_store(
-                        w_regs[it],
-                        smem_ptr + (X_STAGE_DW + wk_row * W_ROW_DW + wc * 4),
-                    )
-
-            def issue_s(step_idx):
-                g_base = step_idx * KB_PER_BK
-                return [
-                    _raw_load_u8_as_i32(sp, e_s_base + (g_base + kb) * N, 0, 0)
-                    for kb in range_constexpr(KB_PER_BK)
-                ]
-
-            def load_x_a(mt, k16_idx):
-                off = x_lds_rows[mt] + k16_idx * 8
-                return fx.Vector.from_elements(
-                    [smem[off + i] for i in range_constexpr(8)], fx.Int32
-                )
-
-            def unpack_w_pair_from_lds(kb):
-                k_base = kb * 32 + half * 16 + t_off
-                b = [
-                    (smem[X_STAGE_DW + (k_base + i) * W_ROW_DW + dw_col] >> byte_sh)
-                    & 255
-                    for i in range_constexpr(8)
-                ]
-                p_lo = b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)
-                p_hi = b[4] | (b[5] << 8) | (b[6] << 16) | (b[7] << 24)
-                p_lo_o = p_lo.shuffle_xor(1, 32)
-                p_hi_o = p_hi.shuffle_xor(1, 32)
-
-                q00 = (is_odd_cc == 0).select(p_lo, p_lo_o)
-                q01 = (is_odd_cc == 0).select(p_hi, p_hi_o)
-                q10 = (is_odd_cc == 0).select(p_lo_o, p_lo)
-                q11 = (is_odd_cc == 0).select(p_hi_o, p_hi)
-
-                a0 = (q00 >> nib_sh) & 0x0F0F0F0F
-                u0 = (a0 & 0x000F000F) | ((a0 >> 4) & 0x00F000F0)
-                a1 = (q01 >> nib_sh) & 0x0F0F0F0F
-                v0 = (a1 & 0x000F000F) | ((a1 >> 4) & 0x00F000F0)
-                w0 = _perm(v0, u0, 0x06040200)
-
-                b0 = (q10 >> nib_sh) & 0x0F0F0F0F
-                u1 = (b0 & 0x000F000F) | ((b0 >> 4) & 0x00F000F0)
-                b1 = (q11 >> nib_sh) & 0x0F0F0F0F
-                v1 = (b1 & 0x000F000F) | ((b1 >> 4) & 0x00F000F0)
-                w1 = _perm(v1, u1, 0x06040200)
-                return w0, w1
-
-            def has_any_edge(s_list):
-                any_e = fx.Boolean(False)
-                for kb in range_constexpr(KB_PER_BK):
-                    sb = s_list[kb]
-                    any_e = any_e | (sb < 2) | (sb > 252)
-                return _wave32_any(any_e)
-
-            def compute_bk(s_list, active_mt):
-                if has_any_edge(s_list):
-                    for kb in range_constexpr(KB_PER_BK):
-                        sb = s_list[kb]
-                        w0, w1 = unpack_w_pair_from_lds(kb)
-                        b0, b1 = _make_b_pair_gfx11(
-                            _decode_mxfp4_slow_list(w0, w1, sb), half
-                        )
-                        for mt in range_constexpr(active_mt):
-                            accs[mt].store(
-                                _wmma_bf16_gfx11(
-                                    load_x_a(mt, kb * 2), b0, accs[mt].load()
-                                )
-                            )
-                        for mt in range_constexpr(active_mt):
-                            accs[mt].store(
-                                _wmma_bf16_gfx11(
-                                    load_x_a(mt, kb * 2 + 1), b1, accs[mt].load()
-                                )
-                            )
-                else:
-                    for kb in range_constexpr(KB_PER_BK):
-                        sb = s_list[kb]
-                        w0, w1 = unpack_w_pair_from_lds(kb)
-                        b0, b1 = _make_b_pair_gfx11(
-                            _decode_mxfp4_fast_perm(w0, w1, sb), half
-                        )
-                        for mt in range_constexpr(active_mt):
-                            accs[mt].store(
-                                _wmma_bf16_gfx11(
-                                    load_x_a(mt, kb * 2), b0, accs[mt].load()
-                                )
-                            )
-                        for mt in range_constexpr(active_mt):
-                            accs[mt].store(
-                                _wmma_bf16_gfx11(
-                                    load_x_a(mt, kb * 2 + 1), b1, accs[mt].load()
-                                )
-                            )
-
-            def run_k_loop(active_mt):
-                s_buf = fx.make_rmem_tensor(KB_PER_BK, fx.Int32)
-                x0 = issue_x(fx.Int32(0), active_mt)
-                w0 = issue_w(fx.Int32(0))
-                s0 = issue_s(fx.Int32(0))
-                store_x(x0, active_mt)
-                store_w(w0)
-                for kb in range_constexpr(KB_PER_BK):
-                    s_buf[kb] = s0[kb]
-                fx.barrier(address_spaces=lds_spaces, scope=gpu.BarrierScope.Workgroup)
-
-                for step in range(STEPS):
-                    has_nxt = step + 1 < STEPS
-                    nxt = (has_nxt).select(  # ty: ignore[missing-attribute]
-                        step + 1, fx.Int32(STEPS - 1)
-                    )
-                    x_nxt = issue_x(nxt, active_mt)
-                    w_nxt = issue_w(nxt)
-                    s_nxt = issue_s(nxt)
-                    fx.rocdl.sched_barrier(0)
-                    compute_bk(
-                        [s_buf[kb] for kb in range_constexpr(KB_PER_BK)], active_mt
-                    )
-                    if has_nxt:
-                        fx.barrier(
-                            address_spaces=lds_spaces, scope=gpu.BarrierScope.Workgroup
-                        )
-                        store_x(x_nxt, active_mt)
-                        store_w(w_nxt)
-                        for kb in range_constexpr(KB_PER_BK):
-                            s_buf[kb] = s_nxt[kb]
-                        fx.barrier(
-                            address_spaces=lds_spaces, scope=gpu.BarrierScope.Workgroup
-                        )
-
-            r16 = fx.rocdl.s_buffer_load(sidp, s_base + 16)
-            r32 = fx.rocdl.s_buffer_load(sidp, s_base + 32)
-            r48 = fx.rocdl.s_buffer_load(sidp, s_base + 48)
-            if r16 >= num_routes:
-                run_k_loop(1)
-            elif r32 >= num_routes:
-                run_k_loop(2)
-            elif r48 >= num_routes:
-                run_k_loop(3)
-            else:
-                run_k_loop(4)
-
-            for mt in range_constexpr(MT):
-                for j in range_constexpr(8):
-                    r_even = fx.rocdl.s_buffer_load(sidp, s_base + mt * 16 + 2 * j)
-                    r_odd = fx.rocdl.s_buffer_load(sidp, s_base + mt * 16 + 2 * j + 1)
-                    rt = (half == 0).select(r_even, r_odd)
-                    if rt < num_routes:
-                        re_c = (r_even < num_routes).select(r_even, fx.Int32(0))
-                        ro_c = (r_odd < num_routes).select(r_odd, fx.Int32(0))
-                        wt_e = fx.rocdl.s_buffer_load(wtp, re_c).bitcast(fx.Float32)
-                        wt_o = fx.rocdl.s_buffer_load(wtp, ro_c).bitcast(fx.Float32)
-                        wt = (half == 0).select(wt_e, wt_o)
-                        rid_e = fx.rocdl.s_buffer_load(rdp, re_c)
-                        rid_o = fx.rocdl.s_buffer_load(rdp, ro_c)
-                        valid = (half == 0).select(rid_e, rid_o) >= 0
-                        n_col = n_wave_base + cc
-                        val = valid.select(accs[mt][j] * wt, fx.Float32(0.0))
-                        _store_raw_f32(op, rt * N + n_col, val, _NT_STORE_AUX)
-
-    @flyc.jit
-    def go(
-        a: fx.Tensor,
-        w_km: fx.Tensor,
-        s_km: fx.Tensor,
-        out: fx.Tensor,
-        route_ids: fx.Tensor,
-        weights: fx.Tensor,
-        sorted_ids: fx.Tensor,
-        expert_ids: fx.Tensor,
-        num_padded: fx.Tensor,
-        num_routes: fx.Int32,
-        blocks: fx.Int32,
-        stream: fx.Stream,
-    ):
-        prefill_w2_km_kernel(
-            a,
-            w_km,
-            s_km,
-            out,
-            route_ids,
-            weights,
-            sorted_ids,
-            expert_ids,
-            num_padded,
-            num_routes,
-        ).launch(grid=(N_TILES_GRID, blocks), block=(THREADS,), stream=stream)
-
-    return functools.partial(_run_compiled, go)
-
-
-def _run_prefill_chunk(
-    x: torch.Tensor,
-    w1: torch.Tensor,
-    s1: torch.Tensor,
-    w2_km: torch.Tensor,
-    s2_km: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    clamp_scale: float,
-    output: torch.Tensor,
-) -> torch.Tensor:
-    from .rdna_mxfp4 import _expert_matmul, moe_align_block_size, reduce_experts
-
-    tokens, hidden = x.shape
-    topk = topk_ids.shape[1]
-    routes = tokens * topk
-    sorted_ids, expert_ids, num_padded = moe_align_block_size(
-        topk_ids.clamp_min(0), 64, w1.shape[0], pad_sorted_ids=True
-    )
-    blocks = expert_ids.numel()
-    act = torch.empty((routes, w1.shape[1]), device=x.device, dtype=x.dtype)
-    if not flydsl_prefill_matmul(
-        x.contiguous(),
-        w1,
-        s1,
-        act,
-        topk_ids,
-        topk_weights,
-        sorted_ids,
-        expert_ids,
-        num_padded,
-        clamp_scale,
-        False,
-    ):
-        n_tiles = triton.cdiv(w1.shape[1], 64)
-        grid = (n_tiles, blocks) if blocks <= 65535 else (blocks, n_tiles)
-        _expert_matmul[grid](
-            x.contiguous(),
-            w1,
-            s1,
-            act,
-            topk_ids,
-            topk_weights,
-            sorted_ids,
-            expert_ids,
-            num_padded,
-            routes,
-            clamp_scale,
-            w1.shape[1],
-            hidden,
-            topk,
-            False,
-            64,
-            64,
-            64,
-            blocks <= 65535,
-            False,
-            False,
-            num_warps=4,
-        )
-    down = torch.empty((routes, hidden), device=x.device, dtype=torch.float32)
-    pf_w2 = _build_prefill_w2_km(hidden, w1.shape[1])
-    pf_w2(
-        act.view(-1).view(torch.int32),
-        w2_km.view(-1).view(torch.int32),
-        s2_km.view(-1),
-        down.view(-1),
-        topk_ids.view(-1),
-        topk_weights.view(-1).view(torch.int32),
-        sorted_ids.view(-1),
-        expert_ids.view(-1),
-        num_padded.view(-1),
-        routes,
-        blocks,
-        torch.cuda.current_stream(),
-    )
-    if output.dtype == torch.bfloat16 and output.is_contiguous():
-        flydsl_sum_top10(down, tokens, hidden, output)
-        return output
-    return reduce_experts(down, x, topk, output, False)
-
-
 def rdna_mxfp4_experts_zskip_gfx1151(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -1045,17 +616,9 @@ def rdna_mxfp4_experts_zskip_gfx1151(
     *,
     output: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Full routed-expert path on gfx1151 with K-major zero-skipping W2.
-
-    Supports all batch sizes `M >= 0` with zero extra persistent VRAM:
-      - `M == 1`: incumbent W1 (`rdna_mxfp4_flydsl`) + direct zero-skipping FMA W2
-      - `2 <= M <= 4` (or single-request `5 <= M <= 48`): incumbent grouped W1 +
-        zero-skipping FMA W2 reusing W1's `_group_routes` buffer
-      - `5 <= M <= 48` (batch verify): incumbent WMMA W1 (`flydsl_moe_wmma1151_v3`) +
-        zero-skipping FMA W2 reusing W1's `flydsl_compact_sort` output
-      - `M >= 49`: incumbent prefill W1 + K-major WMMA prefill W2 (`0/0` bit diffs)
-    """
+    """Decode only. The K-major copy is incompatible with prefill kernels."""
     tokens, hidden = x.shape
+    assert tokens <= 48
     if not tokens:
         return x.new_empty(x.shape) if output is None else output
 
@@ -1128,74 +691,47 @@ def rdna_mxfp4_experts_zskip_gfx1151(
         return output
 
     # Path B: M == 1..4 (and single-request 5 <= M <= 48)
-    if tokens <= 48:
-        groups = None
-        if tokens >= 2 and topk_ids.dtype == torch.int32:
-            groups = topk_ids.new_empty((routes, 2))
-            _group_routes[(routes,)](
-                topk_ids,
-                groups,
-                routes,
-                triton.next_power_of_2(routes),
-                num_warps=1,
-            )
-        act = torch.empty((routes, w1.shape[1]), device=x.device, dtype=x.dtype)
-        _decode_matmul(
-            x_contig,
-            w1,
-            s1,
-            act,
+    groups = None
+    if tokens >= 2 and topk_ids.dtype == torch.int32:
+        groups = topk_ids.new_empty((routes, 2))
+        _group_routes[(routes,)](
             topk_ids,
-            topk_weights,
-            clamp_scale,
-            False,
-            groups=groups,
-        )
-        down = torch.empty((routes, hidden), device=x.device, dtype=torch.float32)
-        if tokens == 1:
-            w2_fn = _build_zskip_w2_fma(_ROUTE_DIRECT, 16, 6, 0, False)
-            aux_buf = topk_ids.view(-1)
-        elif groups is not None:
-            w2_fn = _build_zskip_w2_fma(_ROUTE_GROUPS, 8, 0, 6, True)
-            aux_buf = groups.view(-1)
-        else:
-            w2_fn = _build_zskip_w2_fma(_ROUTE_DIRECT, 8, 0, 6, True)
-            aux_buf = topk_ids.view(-1)
-        w2_fn(
-            act.contiguous().view(-1).view(torch.int32),
-            w2.view(-1).view(torch.int32),
-            s2.view(-1),
-            down.view(-1),
-            topk_ids.view(-1),
-            aux_buf,
-            topk_weights.view(-1),
+            groups,
             routes,
-            stream,
+            triton.next_power_of_2(routes),
+            num_warps=1,
         )
-        return reduce_experts(down, x, topk, output, True)
-
-    # Path C: M >= 49 prefill (chunk if exceeding raw buffer 2GB limit)
-    if output is None:
-        output = x.new_empty(x.shape)
-    max_chunk_tokens = min(
-        (_MAX_BUF_BYTES // (topk * w1.shape[1] * 2)),
-        (_MAX_BUF_BYTES // (topk * hidden * 4)),
+    act = torch.empty((routes, w1.shape[1]), device=x.device, dtype=x.dtype)
+    _decode_matmul(
+        x_contig,
+        w1,
+        s1,
+        act,
+        topk_ids,
+        topk_weights,
+        clamp_scale,
+        False,
+        groups=groups,
     )
-    if tokens <= max_chunk_tokens:
-        return _run_prefill_chunk(
-            x_contig, w1, s1, w2, s2, topk_ids, topk_weights, clamp_scale, output
-        )
-    for start in range(0, tokens, max_chunk_tokens):
-        end = min(start + max_chunk_tokens, tokens)
-        _run_prefill_chunk(
-            x_contig[start:end],
-            w1,
-            s1,
-            w2,
-            s2,
-            topk_ids[start:end],
-            topk_weights[start:end],
-            clamp_scale,
-            output[start:end],
-        )
-    return output
+    down = torch.empty((routes, hidden), device=x.device, dtype=torch.float32)
+    if tokens == 1:
+        w2_fn = _build_zskip_w2_fma(_ROUTE_DIRECT, 16, 6, 0, False)
+        aux_buf = topk_ids.view(-1)
+    elif groups is not None:
+        w2_fn = _build_zskip_w2_fma(_ROUTE_GROUPS, 8, 0, 6, True)
+        aux_buf = groups.view(-1)
+    else:
+        w2_fn = _build_zskip_w2_fma(_ROUTE_DIRECT, 8, 0, 6, True)
+        aux_buf = topk_ids.view(-1)
+    w2_fn(
+        act.contiguous().view(-1).view(torch.int32),
+        w2.view(-1).view(torch.int32),
+        s2.view(-1),
+        down.view(-1),
+        topk_ids.view(-1),
+        aux_buf,
+        topk_weights.view(-1),
+        routes,
+        stream,
+    )
+    return reduce_experts(down, x, topk, output, True)
