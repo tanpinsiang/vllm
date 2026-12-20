@@ -175,6 +175,7 @@ if TYPE_CHECKING:
     VLLM_MISTRAL_GFX1151_W2_ZSKIP: bool = False
     VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: bool = False
+    VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_IDX_PREFILL: bool = False
     VLLM_MISTRAL_WIDE_RES_FLYDSL: bool = False
     VLLM_MISTRAL_BF16_FLYDSL: bool = False
@@ -1527,6 +1528,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Keep a separate K-major W2 copy for gfx1151 zero-skip decode.
     "VLLM_MISTRAL_GFX1151_W2_ZSKIP": lambda: (
         os.getenv("VLLM_MISTRAL_GFX1151_W2_ZSKIP", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL", "0").lower() in ("true", "1")
     ),
     # Enable optional R9700 dense BF16 projections during plain prefill.
     "VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL": lambda: (

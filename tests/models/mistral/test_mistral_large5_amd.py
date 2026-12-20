@@ -194,10 +194,10 @@ def test_wide_residual_writes_each_stream(dtype):
 def test_gfx1151_wide_residual_prefill_replay(writes, store, dual):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.layernorm import RMSNorm
-    from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151
+    from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151, GFX1201
 
-    if not GFX1151:
-        pytest.skip("requires gfx1151")
+    if not (GFX1151 or GFX1201):
+        pytest.skip("requires gfx1151 or gfx1201")
     pytest.importorskip("flydsl")
     from vllm.models.mistral.mistral_large5.amd.rdna_wide_residual import _step
 

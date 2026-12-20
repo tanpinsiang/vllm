@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Compiled gfx1151 prefill for the three-stream BF16 decoder."""
+"""Compiled RDNA prefill for the three-stream BF16 decoder."""
 
 import torch
 from torch import nn
@@ -11,14 +11,17 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.models.mistral.mistral_large5.amd.gdp import MistralGDPAttention
 from vllm.models.mistral.mistral_large5.amd.model import MistralLarge5Model
 from vllm.models.mistral.mistral_large5.amd.moe import MistralLatentMoE
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1201
 from vllm.models.mistral.mistral_large5.amd.wide_residual import (
     WideResidualConnection,
     WideResidualReadout,
 )
-from vllm.models.mistral.mistral_large5.amd.wide_residual_flydsl import (
-    wide_residual_step,
-)
 from vllm.utils.torch_utils import direct_register_custom_op
+
+if GFX1201:
+    from .wide_residual_flydsl_gfx1201 import wide_residual_step
+else:
+    from .wide_residual_flydsl import wide_residual_step
 
 
 def _gfx1151_wide_residual_step_fake(

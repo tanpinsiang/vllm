@@ -65,7 +65,11 @@ from vllm.models.mistral.mistral_large5.amd.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts import (
     ML5_MXFP4_MOE_METHODS,
 )
-from vllm.models.mistral.mistral_large5.amd.rdna_decode import GFX1151
+from vllm.models.mistral.mistral_large5.amd.rdna_decode import (
+    GFX1151,
+    GFX1201,
+    INVARIANT,
+)
 from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
 )
@@ -763,7 +767,16 @@ _WIDE_PREFILL_MIN_ROWS = 256
 
 
 def _use_wide_prefill(vllm_config: VllmConfig) -> bool:
-    if not GFX1151 or not envs.VLLM_ROCM_ML5_WIDE_PREFILL:
+    if GFX1201:
+        if (
+            not envs.VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL
+            or INVARIANT
+            or envs.VLLM_BATCH_INVARIANT
+            or vllm_config.parallel_config.tensor_parallel_size != 2
+            or find_spec(f"{__package__}.wide_residual_flydsl_gfx1201") is None
+        ):
+            return False
+    elif not GFX1151 or not envs.VLLM_ROCM_ML5_WIDE_PREFILL:
         return False
     model = vllm_config.model_config
     config = model.hf_text_config
