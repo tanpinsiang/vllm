@@ -175,6 +175,7 @@ if TYPE_CHECKING:
     VLLM_MISTRAL_GFX1151_W2_ZSKIP: bool = False
     VLLM_MISTRAL_GFX1201_W2_ZSKIP: bool = False
     VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL: bool = False
+    VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN: bool = False
     VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL: bool = False
@@ -1561,6 +1562,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL": lambda: (
         os.getenv("VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL", "0").lower()
         in ("true", "1")
+    ),
+    # Enable optional Strix (gfx1151) bit-exact sparse MXFP8 shared-expert
+    # and dense-FFN down projections for decode rows (1 <= M <= 4).
+    "VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN", "0").lower() in ("true", "1")
     ),
     # Enable optional R9700 dense BF16 projections during plain prefill.
     "VLLM_ROCM_ML5_GFX1201_DENSE_PREFILL": lambda: (

@@ -549,6 +549,14 @@ def _gfx1151_short_dense_module():
         return None
 
 
+@functools.cache
+def _gfx1151_sparse_down_module():
+    try:
+        return import_module(".rdna_mxfp8_sparse_down_gfx1151", __package__)
+    except ImportError:
+        return None
+
+
 def rdna_bf16_prefill(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Dense BF16 projection shared by unquantized and expanded weights."""
     if _ON_GFX1151 and envs.VLLM_ROCM_ML5_GFX1151_SHORT_DENSE_PREFILL:
@@ -626,11 +634,28 @@ def _rdna_mxfp8_linear(
     bias: torch.Tensor | None,
     panel_weight: torch.Tensor | None = None,
     panel_scale: torch.Tensor | None = None,
+    col_weight: torch.Tensor | None = None,
+    col_scale: torch.Tensor | None = None,
+    col_fast_scale: bool = False,
 ) -> torch.Tensor:
     # The model compiler traces with a prefill-sized input. Dispatch on the
     # actual token count inside the op, including during HIP graph capture.
     n, k = weight.shape
     m = x.numel() // k
+    if (
+        _ON_GFX1151
+        and col_weight is not None
+        and col_scale is not None
+        and bias is None
+        and 0 < m <= 4
+        and envs.VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN
+        and not envs.VLLM_BATCH_INVARIANT
+    ):
+        module = _gfx1151_sparse_down_module()
+        if module is not None and module.can_use_sparse_down(m, n, k, bias):
+            return module.flydsl_mxfp8_sparse_down(
+                x, col_weight, col_scale, fast_scale=col_fast_scale
+            )
     if m and _fixed_wmma(n, k, panel_weight is not None):
         from .rdna_wmma import _select_config, flydsl_mxfp8_wmma
 
@@ -727,6 +752,9 @@ def _rdna_mxfp8_linear_fake(
     bias: torch.Tensor | None,
     panel_weight: torch.Tensor | None = None,
     panel_scale: torch.Tensor | None = None,
+    col_weight: torch.Tensor | None = None,
+    col_scale: torch.Tensor | None = None,
+    col_fast_scale: bool = False,
 ) -> torch.Tensor:
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
@@ -792,6 +820,27 @@ class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
             module = _gfx1151_short_dense_module()
             if module is not None:
                 module.prewarm_all_rdna_prefill(layer.weight.device)
+        if (
+            _ON_GFX1151
+            and envs.VLLM_ROCM_ML5_GFX1151_SPARSE_DOWN
+            and not envs.VLLM_BATCH_INVARIANT
+            and getattr(layer, "_rdna_relu2_down", False)
+            and getattr(layer, "bias", None) is None
+            and layer.weight.is_cuda
+            and layer.weight.dtype == MXFP8_VALUE_DTYPE
+        ):
+            module = _gfx1151_sparse_down_module()
+            if module is not None and module.is_supported_shape(n, k):
+                col_w, col_s, has_nonfinite, fast_scale = module.repack_mxfp8_col_major(
+                    layer.weight, layer.weight_scale
+                )
+                if not has_nonfinite:
+                    layer.register_buffer("col_weight", col_w, persistent=False)
+                    layer.register_buffer("col_scale", col_s, persistent=False)
+                    layer._col_fast_scale = fast_scale
+                    module.prewarm_sparse_down(
+                        layer.weight.device, n, k, fast_scale=fast_scale
+                    )
 
     def apply_weights(
         self,
@@ -813,5 +862,8 @@ class RdnaMxfp8LinearKernel(EmulationMxfp8LinearKernel):
                 bias,
                 getattr(layer, "panel_weight", None),
                 getattr(layer, "panel_scale", None),
+                getattr(layer, "col_weight", None),
+                getattr(layer, "col_scale", None),
+                bool(getattr(layer, "_col_fast_scale", False)),
             )
         return super().apply_weights(layer, x, bias)

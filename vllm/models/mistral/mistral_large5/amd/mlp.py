@@ -95,6 +95,10 @@ class ClampedReLU2FeedForward(nn.Module):
             prefix=f"{prefix}.w2",
             reduce_results=reduce_results,
         )
+        # Tag ClampedReLU2 down projections (dense FFNs, shared experts, MTP
+        # shared expert) so gfx1151 sparse-down repacking skips non-ReLU^2
+        # projections of the same shape (such as SparseMQA o_proj).
+        self.w2._rdna_relu2_down = True
 
     def forward(
         self, hidden_states: torch.Tensor | QuantizedActivation
