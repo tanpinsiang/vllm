@@ -179,6 +179,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_ML5_GFX1201_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX1201_WIDE_PREFILL: bool = False
     VLLM_ROCM_ML5_GFX950_GDP_PREFILL: bool = False
+    VLLM_ROCM_ML5_TP1_H24_PIPELINE: bool = False
     VLLM_ROCM_GFX950_LARGE_AR: bool = False
     VLLM_ROCM_ML5_GFX1201_IDX_PREFILL: bool = False
     VLLM_MISTRAL_GFX1151_DRAFT_VOCAB: str | None = None
@@ -1546,6 +1547,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ROCM_ML5_GFX950_GDP_PREFILL": lambda: (
         os.getenv("VLLM_ROCM_ML5_GFX950_GDP_PREFILL", "0").lower() in ("true", "1")
+    ),
+    # Overlap gfx950 GDP preparation and scan in stripes for one 8K TP1 prefill.
+    "VLLM_ROCM_ML5_TP1_H24_PIPELINE": lambda: (
+        os.getenv("VLLM_ROCM_ML5_TP1_H24_PIPELINE", "0").lower() in ("true", "1")
     ),
     "VLLM_ROCM_GFX950_LARGE_AR": lambda: (
         os.getenv("VLLM_ROCM_GFX950_LARGE_AR", "0").lower() in ("true", "1")

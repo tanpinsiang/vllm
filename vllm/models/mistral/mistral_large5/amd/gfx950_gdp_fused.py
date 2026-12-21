@@ -2542,6 +2542,64 @@ def gdp_prefill_fused_gfx950_supported(
     )
 
 
+def _launch_stage_a(
+    mixed_qkv, conv_weight, conv_state, g, beta, slots_i64, hi_u8, cu_i32,
+    ci_i32, ws, eps, stream,
+):  # fmt: skip
+    _run_compiled(
+        _build_stage_a(g.shape[1]),
+        mixed_qkv,
+        conv_weight,
+        conv_state,
+        g,
+        beta,
+        slots_i64,
+        hi_u8,
+        cu_i32,
+        ci_i32,
+        ws,
+        fx.Int32(mixed_qkv.stride(0)),
+        fx.Int32(slots_i64.stride(0)),
+        fx.Int32(conv_weight.stride(0)),
+        fx.Int32(conv_weight.stride(1)),
+        fx.Int32(conv_state.stride(0)),
+        fx.Int32(conv_state.stride(1)),
+        fx.Int32(conv_state.stride(2)),
+        fx.Float32(eps),
+        fx.Int32(ci_i32.shape[0]),
+        stream,
+    )
+
+
+def _launch_stage_b(
+    mixed_qkv, conv_state, ws, ssm_state, output, slots_i64, hi_u8, cu_i32,
+    co_i32, nh, cs_seq_stride, stream,
+):  # fmt: skip
+    grid_x = ((nh + 7) // 8) * 8 * _NV
+    _run_compiled(
+        _build_stage_b(ssm_state.shape[1]),
+        mixed_qkv,
+        conv_state,
+        ws,
+        ssm_state,
+        output,
+        slots_i64,
+        hi_u8,
+        cu_i32,
+        co_i32,
+        fx.Int32(nh),
+        fx.Int32(mixed_qkv.stride(0)),
+        fx.Int32(slots_i64.stride(0)),
+        fx.Int32(cs_seq_stride),
+        fx.Int32(conv_state.stride(1)),
+        fx.Int32(conv_state.stride(2)),
+        fx.Int32(ssm_state.stride(0)),
+        fx.Float32(_QSCALE),
+        fx.Int32(grid_x),
+        stream,
+    )
+
+
 def gdp_prefill_fused_gfx950(
     mixed_qkv: torch.Tensor,  # [T, conv_dim] bf16 (token stride free)
     conv_weight: torch.Tensor,  # [conv_dim, 4] bf16
@@ -2588,61 +2646,17 @@ def gdp_prefill_fused_gfx950(
         else chunk_offsets.to(torch.int32)
     )
     ws = _get_workspace(mixed_qkv.device, NT, H)
-
     stream = (
         fx.Stream(torch.cuda.current_stream(mixed_qkv.device))
         if mixed_qkv.is_cuda
         else _DEFAULT_STREAM
     )
-
-    launch_a = _build_stage_a(H)
-    _run_compiled(
-        launch_a,
-        mixed_qkv,
-        conv_weight,
-        conv_state,
-        g,
-        beta,
-        slots_i64,
-        hi_u8,
-        cu_i32,
-        ci_i32,
-        ws,
-        fx.Int32(mixed_qkv.stride(0)),
-        fx.Int32(slots_i64.stride(0)),
-        fx.Int32(conv_weight.stride(0)),
-        fx.Int32(conv_weight.stride(1)),
-        fx.Int32(conv_state.stride(0)),
-        fx.Int32(conv_state.stride(1)),
-        fx.Int32(conv_state.stride(2)),
-        fx.Float32(eps),
-        fx.Int32(NT),
-        stream,
-    )
-
-    nh = N * H
-    grid_x = ((nh + 7) // 8) * 8 * _NV
-    launch_b = _build_stage_b(H)
-    _run_compiled(
-        launch_b,
-        mixed_qkv,
-        conv_state,
-        ws,
-        ssm_state,
-        output,
-        slots_i64,
-        hi_u8,
-        cu_i32,
-        co_i32,
-        fx.Int32(nh),
-        fx.Int32(mixed_qkv.stride(0)),
-        fx.Int32(slots_i64.stride(0)),
-        fx.Int32(conv_state.stride(0)),
-        fx.Int32(conv_state.stride(1)),
-        fx.Int32(conv_state.stride(2)),
-        fx.Int32(ssm_state.stride(0)),
-        fx.Float32(_QSCALE),
-        fx.Int32(grid_x),
-        stream,
-    )
+    _launch_stage_a(
+        mixed_qkv, conv_weight, conv_state, g, beta, slots_i64, hi_u8, cu_i32,
+        ci_i32, ws, eps, stream,
+    )  # fmt: skip
+    _launch_stage_b(
+        mixed_qkv, conv_state, ws, ssm_state, output, slots_i64, hi_u8, cu_i32,
+        co_i32, N * H, conv_state.stride(0), stream,
+    )  # fmt: skip
     return output

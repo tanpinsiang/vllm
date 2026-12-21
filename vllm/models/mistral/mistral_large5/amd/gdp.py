@@ -176,6 +176,11 @@ def _gfx950_flydsl_fused():
             gdp_prefill_fused_gfx950,
             gdp_prefill_fused_gfx950_supported,
         )
+
+        if envs.VLLM_ROCM_ML5_TP1_H24_PIPELINE:
+            from .gfx950_gdp_h24_pipeline import (
+                gdp_prefill_h24_pipeline as gdp_prefill_fused_gfx950,
+            )
     except ImportError:
         return None
     return gdp_prefill_fused_gfx950, gdp_prefill_fused_gfx950_supported
