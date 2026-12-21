@@ -194,6 +194,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_ML5_MTP1_WARMUP_64: bool = False
     VLLM_ROCM_ML5_OVERLAP_64: bool = False
     VLLM_ROCM_ML5_OVERLAP_128: bool = False
+    VLLM_ROCM_ML5_TP1_ROUTE_UP: bool = False
     VLLM_ROCM_ML5_PREFILL_OVERLAP: bool = False
     VLLM_ROCM_ML5_GDP_PREFILL: bool = False
     VLLM_ROCM_ML5_WIDE_PREFILL: bool = False
@@ -1617,6 +1618,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Allow 128 routed rows for gfx950 TP1 single-draft verification.
     "VLLM_ROCM_ML5_OVERLAP_128": lambda: (
         os.getenv("VLLM_ROCM_ML5_OVERLAP_128", "0").lower() in ("true", "1")
+    ),
+    # Run the gfx950 TP1 MTP3 routed norm and up projection on the MoE side stream.
+    "VLLM_ROCM_ML5_TP1_ROUTE_UP": lambda: (
+        os.getenv("VLLM_ROCM_ML5_TP1_ROUTE_UP", "0").lower() in ("true", "1")
     ),
     # Overlap gfx950 TP2 large shared-expert AR with local routed experts on prefill.
     "VLLM_ROCM_ML5_PREFILL_OVERLAP": lambda: (

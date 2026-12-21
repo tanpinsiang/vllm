@@ -57,6 +57,9 @@ from vllm.models.mistral.common.layer_pattern import (
     get_ml5_layer_specs,
 )
 from vllm.models.mistral.mistral_large5.amd.gdp import MistralGDPAttention
+from vllm.models.mistral.mistral_large5.amd.gfx950_tp1_route_up import (
+    latent_moe_class,
+)
 from vllm.models.mistral.mistral_large5.amd.indexer import (
     packed_hybrid_block_size,
 )
@@ -298,7 +301,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             )
             self.ffn_wide_residual = WideResidualConnection(num_streams, max_forget)
             if spec.is_moe:
-                self.mlp = MistralLatentMoE(
+                self.mlp = latent_moe_class(vllm_config)(
                     vllm_config=vllm_config,
                     config=config,
                     prefix=f"{prefix}.mlp",
