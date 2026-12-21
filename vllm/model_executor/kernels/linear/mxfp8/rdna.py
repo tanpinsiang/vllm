@@ -322,6 +322,13 @@ def use_rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> bool:
 
 
 def rdna_bf16_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+    if _ON_GFX1201 and envs.VLLM_ROCM_GFX1201_PACKED_HEAD:
+        from vllm.model_executor.layers.lossless_pack.gfx1201_head import (
+            try_packed_head,
+        )
+
+        if (out := try_packed_head(x, weight)) is not None:
+            return out
     if _ON_GFX1201 and envs.VLLM_ROCM_RDNA_INVARIANT:
         from .rdna_bf16_wmma import bf16_linear
 

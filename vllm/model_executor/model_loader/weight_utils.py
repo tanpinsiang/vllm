@@ -1603,6 +1603,12 @@ def finalize_model_weights(
         from vllm.model_executor.layers.lossless_pack import pack_model
 
         pack_model(model)
+    if envs.VLLM_ROCM_GFX1201_PACKED_HEAD:
+        from vllm.model_executor.layers.lossless_pack.gfx1201_head import (
+            pack_target_head,
+        )
+
+        pack_target_head(model)
 
 
 def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:

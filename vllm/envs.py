@@ -211,6 +211,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
     VLLM_ROCM_LOSSLESS_PACK: bool = False
+    VLLM_ROCM_GFX1201_PACKED_HEAD: bool = False
     VLLM_ROCM_MXFP8_WMMA: str = "auto"
     VLLM_ROCM_FP8_PADDING: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
@@ -1710,6 +1711,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Retain lossless bf16x12 decode copies on gfx1151 and gfx1201.
     "VLLM_ROCM_LOSSLESS_PACK": lambda: (
         os.getenv("VLLM_ROCM_LOSSLESS_PACK", "0").lower() in ("true", "1")
+    ),
+    # Pack only the 131072x3072 BF16 target lm_head on gfx1201 using lossless
+    # bf16x12 decoded into the incumbent WMMA reduction order.
+    "VLLM_ROCM_GFX1201_PACKED_HEAD": lambda: (
+        os.getenv("VLLM_ROCM_GFX1201_PACKED_HEAD", "0").lower() in ("true", "1")
     ),
     # Fixed reduction order for Mistral Large 5 TP2 on gfx1201.
     "VLLM_ROCM_RDNA_INVARIANT": lambda: (
