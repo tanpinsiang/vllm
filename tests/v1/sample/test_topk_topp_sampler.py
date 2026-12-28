@@ -153,7 +153,8 @@ TRITON_KERNEL_AVAILABLE = _triton_kernel_available()
 
 
 @pytest.mark.skipif(
-    not TRITON_KERNEL_AVAILABLE, reason="requires CUDA SM80+ or ROCm gfx942/gfx950"
+    not TRITON_KERNEL_AVAILABLE,
+    reason="requires a supported CUDA or ROCm Triton sampler",
 )
 class TestTritonTopkTopp:
     """Tests for the Triton top-k/top-p kernel."""
@@ -168,6 +169,17 @@ class TestTritonTopkTopp:
         """Set up test fixtures."""
         torch.set_default_device(DEVICE_TYPE)
         self.generator = Generator(device=DEVICE_TYPE).manual_seed(42)
+
+    @pytest.mark.parametrize("rows", [1, 8, 16, 32, 64])
+    def test_glimmer_uniform_cutoff_keeps_lowest_ids(self, rows):
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
+
+        logits = torch.zeros((rows, 202048), dtype=torch.float32)
+        k = torch.full((rows,), 64, dtype=torch.int32)
+        p = torch.full((rows,), 0.95, dtype=torch.float32)
+        out = apply_top_k_top_p_triton(logits, k, p)
+        assert torch.isfinite(out[:, :61]).all()
+        assert torch.isneginf(out[:, 61:]).all()
 
     def _compare_results(
         self,

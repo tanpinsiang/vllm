@@ -559,6 +559,9 @@ class Attention(nn.Module, AttentionLayerBase):
         # definition specify the output tensor shape.
         output_shape: torch.Size | None = None,
         output_dtype: torch.dtype | None = None,
+        *,
+        cache_write_dep: torch.Tensor | None = None,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The KV cache is stored inside this class and is accessed via
         `self.kv_cache`.
@@ -606,11 +609,12 @@ class Attention(nn.Module, AttentionLayerBase):
             key = key.view(-1, self.num_kv_heads, self.head_size)
         if value is not None:
             value = value.view(-1, self.num_kv_heads, self.head_size_v)
-        kv_cache_dummy_dep = None
+        kv_cache_dummy_dep = cache_write_dep
         if self.use_direct_call:
             # Skip this if sharing KV cache with an earlier attention layer.
             if (
-                not self.attn_backend.forward_includes_kv_cache_update
+                cache_write_dep is None
+                and not self.attn_backend.forward_includes_kv_cache_update
                 and self.kv_sharing_target_layer_name is None
                 and key is not None
                 and value is not None
@@ -626,12 +630,14 @@ class Attention(nn.Module, AttentionLayerBase):
                 self.layer_name,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
                 unquantized_query=unquantized_query,
+                output_gate=output_gate,
             )
         else:
             # Skip this if sharing KV cache with an earlier attention layer.
             encoded = _encode_layer_name(self.layer_name)
             if (
-                not self.attn_backend.forward_includes_kv_cache_update
+                cache_write_dep is None
+                and not self.attn_backend.forward_includes_kv_cache_update
                 and self.kv_sharing_target_layer_name is None
                 and key is not None
                 and value is not None
@@ -647,6 +653,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 encoded,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
                 unquantized_query=unquantized_query,
+                output_gate=output_gate,
             )
         return output.view(-1, hidden_size)
 
@@ -897,13 +904,28 @@ def unified_attention_with_output(
     output_block_scale: torch.Tensor | None = None,
     kv_cache_dummy_dep: torch.Tensor | None = None,
     unquantized_query: torch.Tensor | None = None,
+    output_gate: torch.Tensor | None = None,
 ) -> None:
     # kv_cache_dummy_dep is not used but accepting it creates a data dependency
     # that ensures torch.compile preserves ordering between KV cache update and
     # attention forward.
     del kv_cache_dummy_dep
     layer_name = _resolve_layer_name(layer_name)
-    attn_metadata, self, kv_cache, _ = get_attention_context(layer_name)
+    attn_metadata, self, kv_cache, slots = get_attention_context(layer_name)
+    if envs.VLLM_GLIMMER_TREE_DRAFT:
+        from vllm.v1.worker.gpu.spec_decode.dflash2.tree_runtime import (
+            active_tree_round,
+        )
+
+        tree = active_tree_round.get()
+        if tree is not None:
+            assert slots is not None
+            tree.attend(self, attn_metadata, query, key, value, kv_cache, slots, output)
+            if output_gate is not None:
+                from vllm.models.muse_glimmer.common.kernels import apply_packed_gate
+
+                apply_packed_gate(output.flatten(1), output_gate, inplace=True)
+            return
 
     self.impl.forward(
         self,
@@ -915,6 +937,7 @@ def unified_attention_with_output(
         output=output,
         output_scale=output_scale,
         output_block_scale=output_block_scale,
+        **({"output_gate": output_gate} if output_gate is not None else {}),
         **(
             {"unquantized_query": unquantized_query}
             if unquantized_query is not None

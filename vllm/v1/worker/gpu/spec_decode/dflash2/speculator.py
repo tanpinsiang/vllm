@@ -4,9 +4,12 @@
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.watermarking.spec_decode import DraftWatermarker
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
@@ -27,6 +30,7 @@ def _selector_walk_kernel(
     seeds_ptr,
     tokens_ptr,
     realized_scores_ptr,
+    tokens_stride,
     num_steps: tl.constexpr,
     top_k: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -76,7 +80,7 @@ def _selector_walk_kernel(
             mask=mask & valid,
         )
         token = tl.load(candidate_ptr + candidate_base + index, mask=valid, other=0)
-        tl.store(tokens_ptr + flat, token, mask=valid)
+        tl.store(tokens_ptr + row * tokens_stride + step, token, mask=valid)
         previous = index
 
 
@@ -91,6 +95,7 @@ def _cache_draft_logits_kernel(
     draft_logits_stride_0,
     draft_logits_stride_1,
     num_steps: tl.constexpr,
+    cache_steps: tl.constexpr,
     top_k: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -101,7 +106,9 @@ def _cache_draft_logits_kernel(
     row = draft_logits_row(req_state, draft_logits_row_mapping_ptr)
     mask = (row >= 0) & (offsets < top_k)
     candidate_base = flat * top_k
-    cache_base = (row * num_steps + step) * top_k
+    # The cache keeps one row of cache_steps steps per request, whatever the
+    # width of this draft pass, so later passes reset the right entries.
+    cache_base = (row * cache_steps + step) * top_k
     old_token_ids = tl.load(cached_candidate_ptr + cache_base + offsets, mask=mask)
     logits_base = (
         draft_logits_ptr + row * draft_logits_stride_0 + step * draft_logits_stride_1
@@ -141,11 +148,16 @@ class CandidateSampler:
         draft_logits: DraftLogitsCache | None,
         use_fp64: bool,
         draft_watermarker: DraftWatermarker | None = None,
+        num_steps: int | None = None,
     ) -> None:
+        """Walk the first `num_steps` steps (default: all) of each request."""
+        num_steps = self.num_steps if num_steps is None else num_steps
         candidate_ids = candidate_ids.contiguous()
         sample_pos = sample_pos.contiguous()
         idx_mapping = idx_mapping.contiguous()
         if draft_logits is not None and draft_watermarker is not None:
+            # Full-width only; see DFlash2Speculator._use_narrow_draft_block.
+            assert num_steps == self.num_steps
             draft_watermarker.sample_candidates(
                 candidate_ids,
                 scores.contiguous(),
@@ -167,7 +179,8 @@ class CandidateSampler:
                 seeds,
                 draft_tokens,
                 self.scores,
-                num_steps=self.num_steps,
+                draft_tokens.stride(0),
+                num_steps=num_steps,
                 top_k=self.top_k,
                 BLOCK_K=triton.next_power_of_2(self.top_k),
                 SAMPLE_PROBABILISTIC=draft_logits is not None,
@@ -178,9 +191,10 @@ class CandidateSampler:
         if draft_logits is not None:
             self._cache_draft_logits(
                 candidate_ids,
-                num_reqs * self.num_steps,
+                num_reqs * num_steps,
                 idx_mapping,
                 draft_logits,
+                num_steps,
             )
 
     def _cache_draft_logits(
@@ -189,6 +203,7 @@ class CandidateSampler:
         num_sample: int,
         idx_mapping: torch.Tensor,
         draft_logits: DraftLogitsCache,
+        num_steps: int,
     ) -> None:
         block_k = triton.next_power_of_2(self.top_k)
         _cache_draft_logits_kernel[(num_sample,)](
@@ -200,7 +215,8 @@ class CandidateSampler:
             draft_logits.row_mapping,
             draft_logits.values.stride(0),
             draft_logits.values.stride(1),
-            num_steps=self.num_steps,
+            num_steps=num_steps,
+            cache_steps=self.num_steps,
             top_k=self.top_k,
             BLOCK_K=block_k,
             num_warps=1,
@@ -215,9 +231,77 @@ class DFlash2Speculator(DFlashSpeculator):
         super().__init__(vllm_config, device)
         draft_config = self.draft_model_config.hf_config.dflash_config
         self.top_k = int(draft_config[self._candidate_top_k_key])
+        self.capture_lattice = False
+        self.captured_lattice: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
+        self.captured_batched_lattice: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
+        self.graph_lattice: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = (
+            None
+        )
+        self.batched_graph_lattice: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
+        if (
+            envs.VLLM_GLIMMER_TREE_DRAFT
+            and envs.VLLM_ROCM_GLIMMER_ROWWISE_VERIFY
+            and not vllm_config.model_config.enforce_eager
+            and self.num_speculative_steps == self.top_k - 1 == 15
+        ):
+            self.graph_lattice = (
+                torch.empty((15, 16), dtype=torch.long, device=device),
+                torch.empty((15, 16, 16), dtype=torch.float32, device=device),
+                torch.empty((), dtype=torch.long, device=device),
+            )
+        if (
+            envs.VLLM_GLIMMER_TREE_DRAFT
+            and envs.VLLM_GLIMMER_BATCHED_TREE
+            and envs.VLLM_ROCM_GLIMMER_ROWWISE_VERIFY
+            and not vllm_config.model_config.enforce_eager
+            and self.top_k == 16
+            and self.num_speculative_steps in (7, 11, 15)
+        ):
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_runtime import (
+                parse_batched_tree_max_reqs,
+            )
+
+            max_tree_reqs = parse_batched_tree_max_reqs(
+                envs.VLLM_GLIMMER_BATCHED_TREE_MAX_REQS,
+                dynamic=envs.VLLM_GLIMMER_BATCHED_TREE_DYNAMIC_BUDGET,
+            )
+            self.batched_graph_lattice = (
+                torch.empty(
+                    (max_tree_reqs, self.num_speculative_steps, self.top_k),
+                    dtype=torch.long,
+                    device=device,
+                ),
+                torch.empty(
+                    (
+                        max_tree_reqs,
+                        self.num_speculative_steps,
+                        self.top_k,
+                        self.top_k,
+                    ),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+                torch.empty((max_tree_reqs,), dtype=torch.long, device=device),
+            )
         self.candidate_sampler = CandidateSampler(
             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
         )
+
+    def _use_narrow_draft_block(self, speculative_config) -> bool:
+        narrow = super()._use_narrow_draft_block(speculative_config)
+        if narrow and self.draft_watermarker is not None:
+            # The watermarked walk writes tokens flattened as (request, step).
+            raise ValueError(
+                f"narrow_dflash_draft_block is not supported for "
+                f"{self._speculator_name} with draft watermarking."
+            )
+        return narrow
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         # fp32 so the walk and the rejection that checks it read the same
@@ -233,7 +317,15 @@ class DFlash2Speculator(DFlashSpeculator):
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        *,
+        num_draft_steps: int | None = None,
     ) -> None:
+        num_steps = (
+            self.num_speculative_steps if num_draft_steps is None else num_draft_steps
+        )
+        if self.narrow_draft_block:
+            # Inside the FULL graph, so each width's graph sets its own.
+            self.model.model.set_draft_block_size(1 + num_steps)
         model_output = self._run_model(
             num_tokens_padded,
             attn_metadata,
@@ -241,7 +333,63 @@ class DFlash2Speculator(DFlashSpeculator):
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
-        candidate_ids, scores = self._prepare_candidates(model_output, num_reqs)
+        candidate_ids, scores = self._prepare_candidates(
+            model_output, num_reqs, num_steps
+        )
+        if self.graph_lattice is not None and num_reqs > 0 and num_steps == 15:
+            ids, weights, anchor = self.graph_lattice
+            ids.copy_(candidate_ids[0])
+            weights.copy_(scores[0])
+            anchor.copy_(self.input_buffers.input_ids[0])
+        elif (
+            self.capture_lattice and num_reqs == 1 and num_steps == self.top_k - 1 == 15
+        ):
+            self.captured_lattice = (
+                candidate_ids[0],
+                scores[0],
+                self.input_buffers.input_ids[0].clone(),
+            )
+        allow_batched_lattice = (
+            num_steps in (7, 11, 15)
+            and (
+                envs.VLLM_GLIMMER_BATCHED_TREE_DYNAMIC_BUDGET
+                or num_reqs * (1 + num_steps) <= 64
+            )
+        )
+        if (
+            self.batched_graph_lattice is not None
+            and num_reqs >= 1
+            and allow_batched_lattice
+            and num_steps <= self.batched_graph_lattice[0].shape[1]
+        ):
+            b_ids, b_weights, b_anchors = self.batched_graph_lattice
+            n_cap = min(num_reqs, b_ids.shape[0])
+            b_ids[:n_cap, :num_steps].copy_(candidate_ids[:n_cap, :num_steps])
+            b_weights[:n_cap, :num_steps].copy_(scores[:n_cap, :num_steps])
+            qlen = 1 + num_steps
+            b_anchors[:n_cap].copy_(
+                self.input_buffers.input_ids[: n_cap * qlen : qlen]
+            )
+        elif (
+            self.capture_lattice
+            and envs.VLLM_GLIMMER_BATCHED_TREE
+            and allow_batched_lattice
+        ):
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_runtime import (
+                parse_batched_tree_max_reqs,
+            )
+
+            max_tree_reqs = parse_batched_tree_max_reqs(
+                envs.VLLM_GLIMMER_BATCHED_TREE_MAX_REQS,
+                dynamic=envs.VLLM_GLIMMER_BATCHED_TREE_DYNAMIC_BUDGET,
+            )
+            if 1 <= num_reqs <= max_tree_reqs:
+                qlen = 1 + num_steps
+                self.captured_batched_lattice = (
+                    candidate_ids[:num_reqs, :num_steps],
+                    scores[:num_reqs, :num_steps],
+                    self.input_buffers.input_ids[: num_reqs * qlen : qlen].clone(),
+                )
         self.candidate_sampler.sample(
             candidate_ids,
             scores,
@@ -254,26 +402,25 @@ class DFlash2Speculator(DFlashSpeculator):
             self.draft_logits,
             self.use_fp64_gumbel,
             self.draft_watermarker,
+            num_steps,
         )
         if self.enable_adaptive_verification:
-            num_sample = num_reqs * self.num_speculative_steps
+            num_sample = num_reqs * num_steps
             self._maybe_predict_acceptance(
-                self.candidate_sampler.scores[:num_reqs].flatten(0, 1),
+                self.candidate_sampler.scores.view(-1, self.top_k)[:num_sample],
                 self.sample_idx_mapping[:num_sample],
-                self.sample_col[:num_sample],
+                self._sample_cols[num_steps][:num_sample],
             )
 
-    def _prepare_candidates(self, model_output, num_reqs):
-        num_sample = num_reqs * self.num_speculative_steps
+    def _prepare_candidates(self, model_output, num_reqs, num_steps):
+        num_sample = num_reqs * num_steps
         hidden_states = model_output[self.sample_indices[:num_sample]].view(
-            num_reqs, self.num_speculative_steps, -1
+            num_reqs, num_steps, -1
         )
         candidate_ids, unary_logits = self.model.compute_candidates(
             self.to_head_dtype(hidden_states.flatten(0, 1))
         )
-        candidate_ids = candidate_ids.view(
-            num_reqs, self.num_speculative_steps, self.top_k
-        )
+        candidate_ids = candidate_ids.view(num_reqs, num_steps, self.top_k)
         scores = self._score_candidates(
             candidate_ids, unary_logits.view_as(candidate_ids), hidden_states
         )
@@ -285,10 +432,93 @@ class DFlash2Speculator(DFlashSpeculator):
         unary_logits: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        num_reqs = candidate_ids.shape[0]
+        num_reqs, num_steps = candidate_ids.shape[:2]
+        num_query_per_req = 1 + num_steps
         anchor_token_ids = self.input_buffers.input_ids[
-            : num_reqs * self.num_query_per_req : self.num_query_per_req
+            : num_reqs * num_query_per_req : num_query_per_req
         ]
-        return self.model.model.candidate_selector(
-            candidate_ids, unary_logits, hidden_states, anchor_token_ids
+        num_pad = self.num_speculative_steps - num_steps
+        # The ROCm selector can capture edges at each configured draft width.
+        # Its valid edges only depend on the previous and current positions.
+        if num_pad == 0 or (
+            self.narrow_draft_block
+            and current_platform.is_rocm()
+            and envs.VLLM_ROCM_GLIMMER_DFLASH_NARROW_SELECTOR
+            and getattr(self.model.model, "supports_narrow_draft_selector", False)
+        ):
+            return self.model.model.candidate_selector(
+                candidate_ids, unary_logits, hidden_states, anchor_token_ids
+            )
+        # The selector is compiled for num_speculative_steps steps. A step's
+        # scores depend only on it and the step before, so padded trailing
+        # steps leave the first num_steps unchanged.
+        scores = self.model.model.candidate_selector(
+            F.pad(candidate_ids, (0, 0, 0, num_pad)),
+            F.pad(unary_logits, (0, 0, 0, num_pad)),
+            F.pad(hidden_states, (0, 0, 0, num_pad)),
+            anchor_token_ids,
         )
+        return scores[:, :num_steps]
+
+    @torch.inference_mode()
+    def warmup_narrow_tiers(self) -> None:
+        """Warm selector and candidate-sampler kernels for every narrow K tier."""
+        if not self.narrow_draft_block:
+            return
+        step_offset = int(not self.sample_from_anchor)
+        tier_steps = sorted(
+            {
+                q - step_offset
+                for q in self._get_decode_query_lens()
+                if 0 < q - step_offset <= self.num_speculative_steps
+            }
+            | {self.num_speculative_steps}
+        )
+        dummy_draft_tokens = torch.zeros(
+            (1, self.num_speculative_steps), dtype=torch.int64, device=self.device
+        )
+        for num_steps in tier_steps:
+            candidate_ids = torch.zeros(
+                (1, num_steps, self.top_k), dtype=torch.int64, device=self.device
+            )
+            unary_logits = torch.zeros(
+                (1, num_steps, self.top_k), dtype=torch.float32, device=self.device
+            )
+            hidden_states = torch.zeros(
+                (1, num_steps, self.hidden_size), dtype=self.dtype, device=self.device
+            )
+            scores = self._score_candidates(candidate_ids, unary_logits, hidden_states)
+            sample_pos = torch.ones((num_steps,), dtype=torch.int64, device=self.device)
+            # -1 marks every row inert so warmup leaves live request state untouched.
+            idx_mapping = torch.full(
+                (num_steps,), -1, dtype=torch.int64, device=self.device
+            )
+            self.candidate_sampler.sample(
+                candidate_ids,
+                scores,
+                1,
+                sample_pos,
+                idx_mapping,
+                self.temperature,
+                self.seeds,
+                dummy_draft_tokens,
+                None,
+                self.use_fp64_gumbel,
+                self.draft_watermarker,
+                num_steps,
+            )
+            if self.draft_logits is not None:
+                self.candidate_sampler.sample(
+                    candidate_ids,
+                    scores,
+                    1,
+                    sample_pos,
+                    idx_mapping,
+                    self.temperature,
+                    self.seeds,
+                    dummy_draft_tokens,
+                    self.draft_logits,
+                    self.use_fp64_gumbel,
+                    self.draft_watermarker,
+                    num_steps,
+                )

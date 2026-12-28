@@ -149,6 +149,8 @@ def split_k_segment_layout(
     SLIDING_WINDOW: tl.constexpr,
     TILE_SIZE: tl.constexpr,
     WINDOW_SEGMENTS: tl.constexpr,
+    MIN_SPLIT_SEQ_LEN: tl.constexpr = 0,
+    query_len=1,
 ):
     """Split-K (3D) segment layout of one sequence.
 
@@ -156,18 +158,22 @@ def split_k_segment_layout(
     covers tiles `[base_tile + s * tiles_per_segment, base_tile + (s + 1) *
     tiles_per_segment)` and segments `s >= num_active` have no tiles. The
     segments split the whole sequence, or with `WINDOW_SEGMENTS` only the
-    sliding window of a single decode query at position `seq_len - 1` (as
-    pruned by `compute_tile_loop_bounds`). Shared by
+    union of the sliding windows of the final `query_len` tokens (as pruned
+    by `compute_tile_loop_bounds`). Shared by
     `kernel_unified_attention` and `reduce_segments`, which must agree on
     the layout.
     """
     if WINDOW_SEGMENTS:
-        base_tile = tl.maximum(seq_len - SLIDING_WINDOW, 0) // TILE_SIZE
+        base_tile = tl.maximum(seq_len - query_len - SLIDING_WINDOW + 1, 0) // TILE_SIZE
         num_tiles = cdiv_fn(seq_len, TILE_SIZE) - base_tile
     else:
         base_tile = 0
         num_tiles = cdiv_fn(seq_len, TILE_SIZE)
     tiles_per_segment = cdiv_fn(num_tiles, NUM_SEGMENTS)
+    if MIN_SPLIT_SEQ_LEN > 0:
+        tiles_per_segment = tl.where(
+            seq_len < MIN_SPLIT_SEQ_LEN, num_tiles, tiles_per_segment
+        )
     num_active = cdiv_fn(num_tiles, tiles_per_segment)
     return base_tile, tiles_per_segment, num_active
 
@@ -197,6 +203,7 @@ def compute_tile_loop_bounds(
     mm_prefix_range_ptr=None,
     seq_idx=0,
     segm_base_tile_or_0=0,
+    window_query_lo=None,
 ):
     """Compute the tile-loop bounds `(loop_lo, loop_hi)` and the
     derived `max_seq_prefix_len` used for per-tile masking.
@@ -255,6 +262,8 @@ def compute_tile_loop_bounds(
             qpos_lo + (BLOCK_M - 1) // num_queries_per_kv,
             cur_batch_query_len - 1,
         )
+        if window_query_lo is not None:
+            qpos_lo = window_query_lo
         # For sliding window, each query position q can only attend to
         # keys in the range [q_abs - SLIDING_WINDOW + 1, q_abs]
         # where q_abs = context_len + q

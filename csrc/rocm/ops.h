@@ -130,7 +130,9 @@ void rdna_decode_attn(int64_t config, torch::stable::Tensor& q,
                       torch::stable::Tensor& cnt,
                       torch::stable::Tensor& seq_lens, double scale,
                       const std::optional<torch::stable::Tensor>& mm_ranges,
-                      bool batched);
+                      bool batched, int64_t query_padding,
+                      const std::optional<torch::stable::Tensor>& tree_rows,
+                      int64_t verify_rows, bool rowwise_batch);
 
 std::vector<int64_t> rdna_prefill_configs();
 std::vector<int64_t> rdna_prefill_batch_configs();

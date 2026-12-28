@@ -8,6 +8,7 @@ from functools import cache
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     tensor_model_parallel_all_gather,
@@ -282,6 +283,9 @@ class LogitsProcessor(PluggableLayer):
         embedding_bias: torch.Tensor | None = None,
         *,
         return_log_probs: bool = False,
+        local_topk: Callable[
+            [torch.Tensor, int], tuple[torch.Tensor, torch.Tensor]
+        ] = _topk,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Vocab-parallel top-k without all-gathering full logits.
 
@@ -319,15 +323,43 @@ class LogitsProcessor(PluggableLayer):
                     keepdim=True,
                 )
 
-        values, ids = _topk(logits, k)
+        values, ids = local_topk(logits, k)
         # Convert shard-local indices to global vocab indices.
         ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
 
         if lm_head.tp_size > 1:
-            values = tensor_model_parallel_all_gather(values, dim=-1)
-            ids = tensor_model_parallel_all_gather(ids, dim=-1)
-            values, selected = _topk(values, k)
-            ids = ids.gather(-1, selected)
+            if (
+                lm_head.tp_size == 2
+                and envs.VLLM_ROCM_GLIMMER_TP2_LOCAL_TOPK_LOGITS
+                and not return_log_probs
+            ):
+                # Pack (values, ids) into one dim-0 gather to halve TP2 round-trips.
+                packed = torch.stack(
+                    (values.float().view(torch.int32), ids.to(torch.int32)),
+                    dim=0,
+                ).contiguous()
+                gathered = tensor_model_parallel_all_gather(packed, dim=0).view(
+                    2, 2, -1, k
+                )
+                g_vals = (
+                    gathered[:, 0]
+                    .view(torch.float32)
+                    .permute(1, 0, 2)
+                    .reshape(values.shape[0], 2 * k)
+                )
+                g_ids = (
+                    gathered[:, 1]
+                    .to(torch.int64)
+                    .permute(1, 0, 2)
+                    .reshape(ids.shape[0], 2 * k)
+                )
+                values, selected = _topk(g_vals, k)
+                ids = g_ids.gather(-1, selected)
+            else:
+                values = tensor_model_parallel_all_gather(values, dim=-1)
+                ids = tensor_model_parallel_all_gather(ids, dim=-1)
+                values, selected = _topk(values, k)
+                ids = ids.gather(-1, selected)
 
         values = values.float()
         if return_log_probs:

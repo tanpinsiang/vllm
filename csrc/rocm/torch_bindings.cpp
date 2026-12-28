@@ -124,7 +124,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "rdna_decode_attn(int config, Tensor q, Tensor kv_cache, "
       "Tensor block_table, Tensor! out, Tensor! acc, Tensor! m, Tensor! l, "
       "Tensor! cnt, Tensor seq_lens, float scale, Tensor? mm_ranges=None, "
-      "bool batched=False) -> ()");
+      "bool batched=False, int query_padding=0, Tensor? tree_rows=None, "
+      "int verify_rows=0, bool rowwise_batch=False) -> ()");
   // RDNA prefill attention (gfx1150..gfx1153, RDNA4).
   rocm_ops.def("rdna_prefill_configs() -> int[]");
   rocm_ops.def("rdna_prefill_batch_configs() -> int[]");

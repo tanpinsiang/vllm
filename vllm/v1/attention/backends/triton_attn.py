@@ -42,6 +42,8 @@ from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
 )
 from vllm.v1.attention.ops.triton_unified_attention import (
     MAX_3D_QUERY_LEN,
+    MAX_DFLASH_3D_QUERY_LEN,
+    default_query_block_m,
     unified_attention,
 )
 from vllm.v1.kv_cache_interface import (
@@ -147,7 +149,13 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 key=lambda x: abs(x - self.seq_threshold_3D),
             )
 
+        dflash_3d = (
+            vllm_config.attention_config.use_non_causal
+            and current_platform.is_rocm()
+            and envs.VLLM_ROCM_GLIMMER_DFLASH_TRITON_3D_ATTN
+        )
         self.num_par_softmax_segments = NUM_PAR_SOFTMAX_SEGMENTS
+        cdna_version = 0
         # On SM120, batches whose 16-segment decode grid under-fills the SMs use
         # 64. This counts requests, not Q blocks, on purpose: for 1..11 verify
         # requests (K=3/5, 8 q / 1 KV head, 2k-128k context) 64 segments were
@@ -164,7 +172,8 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
 
             # 64 segments stay faster until the 16-segment grid has about two
             # programs per CU (measured on MI325X, 304 CUs).
-            if get_cdna_version() == 3:
+            cdna_version = get_cdna_version()
+            if cdna_version == 3 or (dflash_3d and cdna_version >= 3):
                 self.max_seqs_64_segments = (
                     2 * current_platform.num_compute_units() - 1
                 ) // (NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv)
@@ -180,17 +189,24 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             query_len = 1 + num_speculative_tokens * (
                 2 if speculative_config.speculator_config.parallel_drafting else 1
             )
-            max_query_len_3d = min(query_len, MAX_3D_QUERY_LEN)
+            max_query_len_3d = min(
+                query_len, MAX_DFLASH_3D_QUERY_LEN if dflash_3d else MAX_3D_QUERY_LEN
+            )
         # Scratch is indexed by query token, including verification tokens.
         max_num_seqs_3d = min(
             self.seq_threshold_3D, vllm_config.scheduler_config.max_num_seqs
         )
         max_num_tokens_3d = max_num_seqs_3d * max_query_len_3d
+        if dflash_3d and cdna_version >= 3:
+            # CDNA uses the default Q tile, and dispatch bounds the Q-block count.
+            queries_per_kv = self.num_heads_q // self.num_heads_kv
+            block_q = default_query_block_m(queries_per_kv) // queries_per_kv
+            max_num_tokens_3d = min(max_num_tokens_3d, self.seq_threshold_3D * block_q)
         if self.max_seqs_64_segments > 0:
             self.num_par_softmax_segments = 64
             # build() reuses this scratch at 16 segments with proportionally more rows.
             max_num_tokens_3d = max(
-                min(self.max_seqs_64_segments, max_num_seqs_3d) * max_query_len_3d,
+                min(self.max_seqs_64_segments * max_query_len_3d, max_num_tokens_3d),
                 cdiv(
                     max_num_tokens_3d,
                     self.num_par_softmax_segments // NUM_PAR_SOFTMAX_SEGMENTS,
@@ -608,6 +624,8 @@ class TritonAttentionImpl(AttentionImpl):
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
+        *,
+        tree_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass with Paged Attention impl. in Triton.
 
@@ -623,6 +641,7 @@ class TritonAttentionImpl(AttentionImpl):
             output_scale: Scale for fused output quantization.
             output_block_scale: Block scale for fused output quantization;
                 not supported by this backend.
+            tree_rows: Optional [16, 2] ancestor bits and logical depths.
 
         Returns:
             shape = [num_tokens, num_heads * head_size]
@@ -713,9 +732,182 @@ class TritonAttentionImpl(AttentionImpl):
         softmax_segm_max = attn_metadata.softmax_segm_max
         softmax_segm_expsum = attn_metadata.softmax_segm_expsum
 
+        if (
+            tree_rows is None
+            and envs.VLLM_GLIMMER_TREE_DRAFT
+            and envs.VLLM_ROCM_GLIMMER_ROWWISE_VERIFY
+            and num_actual_tokens == attn_metadata.max_query_len == 16
+            and attn_metadata.seq_lens.numel() == 1
+        ):
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_runtime import (
+                gfx950_tree_graph,
+                supports_cache,
+                supports_graph_cache,
+                triton_graph_rows,
+            )
+
+            if (
+                gfx950_tree_graph()
+                and supports_cache(layer)
+                and supports_graph_cache(layer, attn_metadata)
+            ):
+                tree_rows, _ = triton_graph_rows(query.device)
+                logger.info_once("Glimmer gfx950 Triton verify mask bound.")
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
-        if mm_prefix_range_tensor is not None and not layer.use_mm_prefix:
+        if tree_rows is not None or not layer.use_mm_prefix:
             mm_prefix_range_tensor = None
+
+        if (
+            envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2
+            and current_platform.is_rocm()
+            and attn_metadata.causal is True
+            and 1 <= max_seqlen_q <= 16
+            and self.alibi_slopes is None
+            and mm_prefix_range_tensor is None
+            and attn_metadata.rswa_prefix_lens is None
+            and self.chunk_lookback < 0
+            and not self.use_td
+            and self._kv_quant_mode == KVQuantMode.NONE
+            and output_scale is None
+            and self.sliding_window[0] < 0
+        ):
+            from vllm.platforms.rocm import on_gfx1100, on_gfx1151, on_gfx1201
+            from vllm.v1.attention.backends.rocm_rdna_attn import (
+                capture_native_verify,
+            )
+
+            max_seqs = int(envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2_MAX_SEQS)
+            min_seq = envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2_MIN_SEQ
+            seq_ok = (
+                not capture_native_verify.get()
+                and (max_seqs <= 0 or seqused_k.numel() <= max_seqs)
+                and (
+                    min_seq <= 0
+                    or torch.cuda.is_current_stream_capturing()
+                    or max_seqlen_k >= min_seq
+                )
+            )
+            if seq_ok and (on_gfx1100() or on_gfx1151() or on_gfx1201()):
+                from vllm.v1.attention.ops.shared_kv_rdna_v2_flydsl import (
+                    shared_kv_rdna_v2_attention,
+                    supports_shared_kv_v2,
+                )
+
+                q_slice = query[:num_actual_tokens]
+                out_slice = output[:num_actual_tokens]
+                if supports_shared_kv_v2(
+                    q_slice,
+                    key_cache,
+                    value_cache,
+                    out_slice,
+                    max_query_len=max_seqlen_q,
+                ):
+                    tr = tree_rows
+                    if (
+                        tr is None
+                        and envs.VLLM_GLIMMER_TREE_DRAFT
+                        and num_actual_tokens == max_seqlen_q == 16
+                        and seqused_k.numel() == 1
+                    ):
+                        from vllm.v1.worker.gpu.spec_decode.dflash2 import (
+                            tree_runtime as _tree_rt,
+                        )
+
+                        tr, _ = _tree_rt.triton_graph_rows(query.device)
+                    uniform_q = num_actual_tokens == seqused_k.numel() * max_seqlen_q
+                    shared_kv_rdna_v2_attention(
+                        q_slice,
+                        key_cache,
+                        value_cache,
+                        seqused_k,
+                        block_table,
+                        out_slice,
+                        scale=self.scale,
+                        window=-1,
+                        softcap=float(self.logits_soft_cap or 0.0),
+                        sinks=self.sinks,
+                        tree_rows=tr,
+                        query_starts=None if uniform_q else cu_seqlens_q,
+                        max_query_len=max_seqlen_q,
+                    )
+                    logger.info_once(
+                        "RDNA FlyDSL shared-KV v2 attention (TRITON_ATTN path) active."
+                    )
+                    return output
+
+        if (
+            envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_ATTN
+            and current_platform.is_rocm()
+            and attn_metadata.causal is True
+            and 1 <= max_seqlen_q <= 16
+            and self.alibi_slopes is None
+            and mm_prefix_range_tensor is None
+            and attn_metadata.rswa_prefix_lens is None
+            and self.chunk_lookback < 0
+            and not self.use_td
+            and self._kv_quant_mode == KVQuantMode.NONE
+            and output_scale is None
+            and (self.sliding_window[0] < 0 or self.sliding_window[1] == 0)
+        ):
+            from vllm.platforms.rocm import on_gfx1100, on_gfx1201
+            from vllm.v1.attention.backends.rocm_rdna_attn import (
+                capture_native_verify,
+            )
+
+            min_seq = envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_MIN_SEQ
+            seq_ok = not capture_native_verify.get() and (
+                min_seq <= 0
+                or torch.cuda.is_current_stream_capturing()
+                or max_seqlen_k >= min_seq
+            )
+            # Strix shared-KV is scoped to the native target verify route.
+            if seq_ok and (on_gfx1100() or on_gfx1201()):
+                from vllm.v1.attention.ops.glimmer_rdna_shared_kv_attn_flydsl import (
+                    rdna_shared_kv_attention,
+                    supports_rdna_shared_kv_attention,
+                )
+
+                q_slice = query[:num_actual_tokens]
+                out_slice = output[:num_actual_tokens]
+                if supports_rdna_shared_kv_attention(
+                    q_slice,
+                    key_cache,
+                    value_cache,
+                    out_slice,
+                    max_query_len=max_seqlen_q,
+                ):
+                    tr = tree_rows
+                    if (
+                        tr is None
+                        and envs.VLLM_GLIMMER_TREE_DRAFT
+                        and num_actual_tokens == max_seqlen_q == 16
+                        and seqused_k.numel() == 1
+                    ):
+                        from vllm.v1.worker.gpu.spec_decode.dflash2 import (
+                            tree_runtime as _tree_rt,
+                        )
+
+                        tr, _ = _tree_rt.triton_graph_rows(query.device)
+                    uniform_q = num_actual_tokens == seqused_k.numel() * max_seqlen_q
+                    rdna_shared_kv_attention(
+                        q_slice,
+                        key_cache,
+                        value_cache,
+                        seqused_k,
+                        block_table,
+                        out_slice,
+                        scale=self.scale,
+                        window=self.sliding_window[0],
+                        softcap=float(self.logits_soft_cap or 0.0),
+                        sinks=self.sinks,
+                        tree_rows=tr,
+                        query_starts=None if uniform_q else cu_seqlens_q,
+                        max_query_len=max_seqlen_q,
+                    )
+                    logger.info_once(
+                        "RDNA FlyDSL shared-KV attention (TRITON_ATTN path) active."
+                    )
+                    return output
 
         unified_attention(
             q=query[:num_actual_tokens],
@@ -754,6 +946,7 @@ class TritonAttentionImpl(AttentionImpl):
             mm_prefix_clamp_sliding_window=getattr(
                 layer, "mm_prefix_clamp_sliding_window", False
             ),
+            tree_rows=tree_rows,
         )
 
         return output

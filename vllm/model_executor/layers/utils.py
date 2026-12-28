@@ -498,6 +498,18 @@ def rocm_unquantized_gemm_impl(
     from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_rdna4
 
     n = x.numel() // x.size(-1)
+    if (
+        envs.VLLM_ROCM_GLIMMER_BF16_MATCH_VERIFY_ROWS
+        and on_gfx950()
+        and x.dim() == 2
+        and 0 < n < 16
+        and x.dtype == weight.dtype == torch.bfloat16
+        and (bias is None or bias.ndim == 1)
+    ):
+        # Glimmer verifies 16 rows at a time. Dispatch the same GEMM for
+        # narrower inputs so their K reduction matches the verify pass.
+        padded = torch.nn.functional.pad(x, (0, 0, 0, 16 - n))
+        return rocm_unquantized_gemm_impl(padded, weight, bias)[:n]
     m = weight.shape[0]
     k = weight.shape[1]
 

@@ -472,6 +472,33 @@ inline constexpr PrefillConfig kGfx1151PrefillConfigs[] = {
     {HeadDim::k512, 32, 4, 0, Dtype::kBf16, 32, 16, 16, 16, 4, 1, 0, 1, 4, 4},
     {HeadDim::k512, 32, 4, 0, Dtype::kBf16, 32, 32, 16, 16, 4, 1, 0, 1, 16, 2},
     {HeadDim::k512, 32, 4, 0, Dtype::kBf16, 32, 256, 16, 16, 4, 1, 0, 1, 16, 1},
+    // Muse Glimmer (VLLM_ROCM_RDNA_ATTN_GLIMMER).
+    {HeadDim::k128, 32, 2, 2048, Dtype::kFp16, 16, 16, 4, 16, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kFp16, 16, 32, 4, 32, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kFp16, 16, 128, 8, 64, 1, 1, 0, 1, 4, 4},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kFp16, 16, 256, 4, 16, 1, 1, 0, 1, 1, 2},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kFp16, 16, 512, 8, 64, 1, 1, 0, 1, 16, 1},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 16, 16, 4, 16, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 16, 32, 4, 32, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 16, 128, 8, 64, 1, 1, 0, 1, 4, 4},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 16, 256, 4, 16, 1, 1, 0, 1, 1, 2},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 16, 512, 8, 64, 1, 1, 0, 1, 16, 1},
+    {HeadDim::k128, 32, 8, 2048, Dtype::kFp16, 16, 16, 4, 16, 1, 1, 0, 1, 4, 1},
+    {HeadDim::k128, 32, 8, 2048, Dtype::kFp16, 16, 128, 8, 64, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 8, 2048, Dtype::kBf16, 16, 16, 4, 16, 1, 1, 0, 1, 4, 1},
+    {HeadDim::k128, 32, 8, 2048, Dtype::kBf16, 16, 128, 8, 64, 1, 1, 0, 1, 16, 2},
+    // Muse Glimmer end.
+    // Full and sliding Glimmer prefill on page-64 BF16 KV.
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 64, 16, 4, 16, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 64, 16, 4, 16, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 64, 32, 4, 32, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 64, 32, 4, 32, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 64, 128, 8, 64, 1, 1, 0, 1, 4, 4},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 64, 128, 8, 64, 1, 1, 0, 1, 4, 4},
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 64, 256, 8, 16, 1, 1, 0, 1, 4, 4},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 64, 256, 8, 16, 1, 1, 0, 1, 4, 4},
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 64, 512, 8, 16, 1, 2, 0, 1, 4, 4},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 64, 512, 8, 16, 1, 2, 0, 1, 4, 4},
 };
 
 inline constexpr PrefillConfig kGfx1150PrefillConfigs[] = {
@@ -1256,12 +1283,52 @@ inline constexpr PrefillConfig kGfx1201PrefillConfigs[] = {
     {HeadDim::k512, 32, 4, 0, Dtype::kBf16, 32, 128, 16, 16, 4, 2, 0, 1, 4, 4},
     {HeadDim::k512, 32, 4, 0, Dtype::kBf16, 32, 256, 16, 16, 4, 2, 0, 1, 4, 4},
     {HeadDim::k512, 32, 4, 0, Dtype::kBf16, 32, 512, 16, 16, 4, 2, 0, 1, 4, 4},
+    // Muse Glimmer target KV uses 64-token physical pages.
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 64, 16, 4, 16, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 64, 16, 4, 16, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 64, 32, 4, 32, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 64, 32, 4, 32, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 64, 128, 8, 64, 1, 1, 0, 1, 4, 4},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 64, 128, 8, 64, 1, 1, 0, 1, 4, 4},
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 64, 256, 8, 16, 1, 1, 0, 1, 4, 4},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 64, 256, 8, 16, 1, 1, 0, 1, 4, 4},
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 64, 512, 8, 16, 1, 2, 0, 1, 4, 4},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 64, 512, 8, 16, 1, 2, 0, 1, 4, 4},
+    // Glimmer TP2 native page-64 prefill coverage.
+    {HeadDim::k128, 16, 1, 0, Dtype::kBf16, 64, 16, 4, 16, 1, 1, 0, 1, 16, 1},
+    {HeadDim::k128, 16, 1, 2048, Dtype::kBf16, 64, 16, 4, 16, 1, 1, 0, 1, 16, 1},
+    {HeadDim::k128, 16, 1, 0, Dtype::kBf16, 64, 32, 4, 32, 1, 1, 0, 1, 16, 1},
+    {HeadDim::k128, 16, 1, 2048, Dtype::kBf16, 64, 32, 4, 32, 1, 1, 0, 1, 16, 1},
+    {HeadDim::k128, 16, 1, 0, Dtype::kBf16, 64, 128, 8, 64, 1, 1, 0, 1, 4, 1},
+    {HeadDim::k128, 16, 1, 2048, Dtype::kBf16, 64, 128, 8, 64, 1, 1, 0, 1, 4, 1},
+    {HeadDim::k128, 16, 1, 0, Dtype::kBf16, 64, 256, 8, 16, 1, 1, 0, 1, 4, 1},
+    {HeadDim::k128, 16, 1, 2048, Dtype::kBf16, 64, 256, 8, 16, 1, 1, 0, 1, 4, 1},
+    {HeadDim::k128, 16, 1, 0, Dtype::kBf16, 64, 512, 8, 16, 1, 2, 0, 1, 4, 1},
+    {HeadDim::k128, 16, 1, 2048, Dtype::kBf16, 64, 512, 8, 16, 1, 2, 0, 1, 4, 1},
+};
+inline constexpr PrefillConfig kGfx1100PrefillConfigs[] = {
+    {HeadDim::k128, 32, 2, 0, Dtype::kFp16, 16, 16, 4, 16, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 0, Dtype::kFp16, 16, 512, 8, 32, 1, 1, 0, 1, 4, 1},
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 16, 16, 4, 16, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 16, 512, 8, 32, 1, 1, 0, 1, 4, 1},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kFp16, 16, 16, 4, 16, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kFp16, 16, 512, 8, 32, 1, 1, 0, 1, 4, 1},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 16, 16, 4, 16, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 16, 512, 8, 32, 1, 1, 0, 1, 4, 1},
+    {HeadDim::k128, 32, 8, 2048, Dtype::kFp16, 16, 16, 4, 32, 1, 1, 0, 1, 16, 8},
+    {HeadDim::k128, 32, 8, 2048, Dtype::kBf16, 16, 16, 4, 32, 1, 1, 0, 1, 16, 8},
+    // Glimmer target BF16 on a 64-token HND page.
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 64, 16, 4, 16, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 0, Dtype::kBf16, 64, 512, 8, 32, 1, 1, 0, 1, 4, 1},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 64, 16, 4, 16, 1, 1, 0, 1, 16, 2},
+    {HeadDim::k128, 32, 2, 2048, Dtype::kBf16, 64, 512, 8, 32, 1, 1, 0, 1, 4, 1},
 };
 // clang-format on
 
 // The tables, in Arch order.
 inline constexpr std::span<const PrefillConfig> kPrefillConfigs[] = {
-    kGfx1151PrefillConfigs, kGfx1150PrefillConfigs, kGfx1201PrefillConfigs};
+    kGfx1151PrefillConfigs, kGfx1150PrefillConfigs, kGfx1201PrefillConfigs,
+    kGfx1100PrefillConfigs};
 static_assert(std::size(kPrefillConfigs) == kNumArches);
 
 }  // namespace rdna

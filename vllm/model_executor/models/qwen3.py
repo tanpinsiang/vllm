@@ -105,6 +105,37 @@ class Qwen3MLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x):
+        rows = x.numel() // max(1, x.shape[-1])
+        use_w4a16_fused = False
+        if (
+            getattr(self.gate_up_proj, "glimmer_int4_w4a16_fused_swiglu", False)
+            and x.dtype == torch.bfloat16
+            and rows > 0
+        ):
+            if (
+                rows <= 32
+                or rows == 64
+                and getattr(self.gate_up_proj, "glimmer_xtx_dp2_w4a16_swiglu", False)
+            ):
+                use_w4a16_fused = True
+            elif rows <= 96 and getattr(
+                self.gate_up_proj, "glimmer_r9700_bw_midm_w4a16_swiglu", False
+            ):
+                from vllm.models.muse_glimmer.amd.int4 import (
+                    r9700_bw_midm_w4a16_swiglu_enabled,
+                )
+
+                use_w4a16_fused = r9700_bw_midm_w4a16_swiglu_enabled(
+                    self.gate_up_proj, rows
+                )
+        if use_w4a16_fused:
+            from vllm.models.muse_glimmer.amd.int4 import (
+                int4_fused_w4a16_gate_up_swiglu,
+            )
+
+            x = int4_fused_w4a16_gate_up_swiglu(self.gate_up_proj, x)
+            x, _ = self.down_proj(x)
+            return x
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)

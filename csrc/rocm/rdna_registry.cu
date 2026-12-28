@@ -25,6 +25,7 @@ rdna::LaunchFn* rdna::decode_launchers(Arch arch) {
   static LaunchFn gfx1151[std::size(kGfx1151DecodeConfigs)] = {};
   static LaunchFn gfx1150[std::size(kGfx1150DecodeConfigs)] = {};
   static LaunchFn gfx1201[std::size(kGfx1201DecodeConfigs)] = {};
+  static LaunchFn gfx1100[std::size(kGfx1100DecodeConfigs)] = {};
   switch (arch) {
     case Arch::kGfx1151:
       return gfx1151;
@@ -32,6 +33,8 @@ rdna::LaunchFn* rdna::decode_launchers(Arch arch) {
       return gfx1150;
     case Arch::kGfx1201:
       return gfx1201;
+    case Arch::kGfx1100:
+      return gfx1100;
   }
   return nullptr;
 }
@@ -40,6 +43,7 @@ rdna::LaunchFn* rdna::decode_batch_launchers(Arch arch) {
   static LaunchFn gfx1151[std::size(kGfx1151DecodeBatchConfigs)] = {};
   static LaunchFn gfx1150[std::size(kGfx1150DecodeBatchConfigs)] = {};
   static LaunchFn gfx1201[std::size(kGfx1201DecodeBatchConfigs)] = {};
+  static LaunchFn gfx1100[std::size(kGfx1100DecodeBatchConfigs)] = {};
   switch (arch) {
     case Arch::kGfx1151:
       return gfx1151;
@@ -47,6 +51,8 @@ rdna::LaunchFn* rdna::decode_batch_launchers(Arch arch) {
       return gfx1150;
     case Arch::kGfx1201:
       return gfx1201;
+    case Arch::kGfx1100:
+      return gfx1100;
   }
   return nullptr;
 }
@@ -55,6 +61,7 @@ rdna::PrefillFn* rdna::prefill_launchers(Arch arch) {
   static PrefillFn gfx1151[std::size(kGfx1151PrefillConfigs)] = {};
   static PrefillFn gfx1150[std::size(kGfx1150PrefillConfigs)] = {};
   static PrefillFn gfx1201[std::size(kGfx1201PrefillConfigs)] = {};
+  static PrefillFn gfx1100[std::size(kGfx1100PrefillConfigs)] = {};
   switch (arch) {
     case Arch::kGfx1151:
       return gfx1151;
@@ -62,6 +69,8 @@ rdna::PrefillFn* rdna::prefill_launchers(Arch arch) {
       return gfx1150;
     case Arch::kGfx1201:
       return gfx1201;
+    case Arch::kGfx1100:
+      return gfx1100;
   }
   return nullptr;
 }
@@ -133,6 +142,9 @@ Table device_table() {
 #endif
 #ifdef VLLM_RDNA_ATTN_GFX1201
   if (is("gfx1201")) return table_of(Arch::kGfx1201);
+#endif
+#ifdef VLLM_RDNA_ATTN_GFX1100
+  if (is("gfx1100")) return table_of(Arch::kGfx1100);
 #endif
   (void)is;
   return {};
@@ -256,7 +268,9 @@ void rdna_decode_attn(int64_t config, torch::stable::Tensor& q,
                       torch::stable::Tensor& cnt,
                       torch::stable::Tensor& seq_lens, double scale,
                       const std::optional<torch::stable::Tensor>& mm_ranges,
-                      bool batched) {
+                      bool batched, int64_t query_padding,
+                      const std::optional<torch::stable::Tensor>& tree_rows,
+                      int64_t verify_rows, bool rowwise_batch) {
   using namespace rdna;
   using torch::headeronly::ScalarType;
   const Table t = device_table();
@@ -267,6 +281,32 @@ void rdna_decode_attn(int64_t config, torch::stable::Tensor& q,
                   "no ", batched ? "batched " : "", "decode build ", config);
   const DecodeConfig& c = batched ? t.decode_batch[config] : t.decode[config];
   const int maxm = c.max_query_len;
+  const bool rowwise = verify_rows > 0;
+  STD_TORCH_CHECK(
+      verify_rows >= 0 && verify_rows <= 16 &&
+          (!rowwise_batch || (rowwise && !tree_rows)) &&
+          (!rowwise || (!batched && maxm == 1 && !query_padding && !mm_ranges &&
+                        (rowwise_batch ? q.size(0) % verify_rows == 0
+                                       : q.size(0) == verify_rows))),
+      "Row-wise verification requires an unpadded M=1 build and at most 16 "
+      "rows per request; tree verification requires one request");
+  if (tree_rows) {
+    STD_TORCH_CHECK(
+        (rowwise || maxm == 16) && !batched && !c.dot_product &&
+            !query_padding && !mm_ranges &&
+            tree_rows->scalar_type() == ScalarType::Int &&
+            tree_rows->device() == q.device() && tree_rows->is_contiguous() &&
+            tree_rows->dim() == 2 &&
+            tree_rows->size(0) == (rowwise ? verify_rows : maxm) &&
+            tree_rows->size(1) == (rowwise ? 17 : 2),
+        "tree_rows must be contiguous int32 on the query device for an "
+        "unpadded WMMA build");
+  }
+  STD_TORCH_CHECK(
+      query_padding >= 0 && query_padding < maxm &&
+          (!query_padding || (!mm_ranges.has_value() && !c.dot_product)),
+      "query_padding requires a causal WMMA build and fewer than ", maxm,
+      " leading dummy rows");
   STD_TORCH_CHECK(q.is_contiguous() && out.is_contiguous(),
                   "q and out must be contiguous");
   STD_TORCH_CHECK(block_table.scalar_type() == ScalarType::Int &&
@@ -279,8 +319,11 @@ void rdna_decode_attn(int64_t config, torch::stable::Tensor& q,
   // nseq sequences; sequence s reads row s of the block table and scratch.
   STD_TORCH_CHECK(q.size(0) % maxm == 0 && q.size(0) > 0, "q has ", q.size(0),
                   " tokens, not a multiple of max_query_len=", maxm);
-  const int nseq = q.size(0) / maxm;
-  STD_TORCH_CHECK(batched || nseq == 1, "one-sequence build launched for ",
+  const int nseq = q.size(0) / (rowwise ? verify_rows : maxm);
+  const int grids = rowwise ? q.size(0) : nseq;
+  const bool split_scratch = batched || rowwise;
+  STD_TORCH_CHECK(batched || rowwise_batch || nseq == 1,
+                  "one-sequence build launched for ",
                   nseq, " sequences");
   STD_TORCH_CHECK(seq_lens.numel() >= nseq, "seq_lens has ", seq_lens.numel(),
                   " entries for ", nseq, " sequences");
@@ -288,9 +331,10 @@ void rdna_decode_attn(int64_t config, torch::stable::Tensor& q,
       block_table.dim() == 2 ? block_table.size(0) >= nseq : nseq == 1,
       "block table has too few rows for ", nseq, " sequences");
   STD_TORCH_CHECK(
-      !batched || (acc.dim() == 3 && acc.size(0) >= nseq && m.size(0) >= nseq &&
-                   l.size(0) >= nseq && cnt.dim() == 2 && cnt.size(0) >= nseq),
-      "scratch holds fewer sequences than the ", nseq, " launched");
+      !split_scratch ||
+          (acc.dim() == 3 && acc.size(0) >= grids && m.size(0) >= grids &&
+           l.size(0) >= grids && cnt.dim() == 2 && cnt.size(0) >= grids),
+      "scratch holds fewer rows than the ", grids, " launched");
   STD_TORCH_CHECK(
       q.size(1) == c.num_q_heads && q.size(2) == static_cast<int>(c.head_dim),
       "q shape does not match the build");
@@ -325,7 +369,7 @@ void rdna_decode_attn(int64_t config, torch::stable::Tensor& q,
                       l.scalar_type() == ScalarType::Float &&
                       cnt.scalar_type() == ScalarType::Int,
                   "scratch must be float32 partials and int32 counters");
-  const int64_t seqs = batched ? acc.size(0) : 1;
+  const int64_t seqs = split_scratch ? acc.size(0) : 1;
   STD_TORCH_CHECK(acc.numel() / seqs >= rows * d && m.numel() / seqs >= rows &&
                       l.numel() / seqs >= rows &&
                       cnt.numel() / seqs >= counters,
@@ -368,12 +412,16 @@ void rdna_decode_attn(int64_t config, torch::stable::Tensor& q,
                      get_current_cuda_stream(q.get_device_index()),
                      ranges,
                      capacity,
-                     nseq,
-                     block_table.dim() == 2 ? (int)block_table.stride(0) : 0,
-                     batched ? (int)acc.stride(0) : 0,
-                     batched ? (int)m.stride(0) : 0,
-                     batched ? (int)cnt.stride(0) : 0,
-                     mm_stride});
+                     grids,
+                     batched || rowwise_batch ? (int)block_table.stride(0) : 0,
+                     split_scratch ? (int)acc.stride(0) : 0,
+                     split_scratch ? (int)m.stride(0) : 0,
+                     split_scratch ? (int)cnt.stride(0) : 0,
+                     mm_stride,
+                     (int)query_padding,
+                     tree_rows ? tree_rows->const_data_ptr<int>() : nullptr,
+                     (int)verify_rows,
+                     rowwise_batch});
 }
 
 // One sequence, or a batch with a plan; runs outside CUDA graphs, so

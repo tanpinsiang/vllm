@@ -1,0 +1,1 @@
+../../../benchmarks/kernels/benchmark_mi355x_fp4_c4_non_gemm.py

@@ -47,7 +47,9 @@ from PIL import Image as PILImage
 from torch import nn
 from transformers import BatchFeature, MuseGlimmerConfig, MuseGlimmerProcessor
 
-from vllm.config import CacheConfig, VllmConfig
+from vllm import envs
+from vllm.config import CacheConfig, VllmConfig, get_cached_compilation_config
+from vllm.config.compilation import CompilationMode
 from vllm.config.multimodal import (
     ImageDummyOptions,
     MultiModalDummyOptions,
@@ -103,8 +105,70 @@ from vllm.model_executor.models.vision import (
     get_fp8_padded_hidden_size,
     is_vit_use_data_parallel,
 )
+from vllm.models.muse_glimmer.amd import supports_rdna_qk_cache_page_size
+from vllm.models.muse_glimmer.amd.fuse_mlp import GlimmerInt8Input
+from vllm.models.muse_glimmer.amd.fuse_mlp_serving import (
+    apply_int4_input,
+    ar_sandwich_quant_enabled,
+    backend_for,
+    gate_backend_for,
+    gate_input,
+    packed_gate_input,
+    rdna_ar_sandwich_input,
+    rms_input,
+    silu_input,
+)
+from vllm.models.muse_glimmer.amd.int4 import (
+    QuantizedRows,
+    fused_gate_quant,
+    fused_gate_up_swiglu_enabled,
+    fused_input_enabled,
+    fused_sandwich_quant,
+    fused_silu_quant,
+    gfx11_mlp_v4_swiglu_enabled,
+    gfx11_swiglu_v3_enabled,
+    has_cached_bf16_route,
+    int4_act_quant,
+    int4_fused_gate_up_swiglu_quant,
+    int4_fused_linear,
+    int4_r9700_bw_midm_v1_swiglu_quant,
+    int4_r9700_midm_v1_swiglu_quant,
+    int4_r9700_swiglu_quant_v5,
+    int4_rdna4_c16_prefill_v4_swiglu_quant,
+    int4_rdna_fused_swiglu_quant,
+    r9700_bw_midm_v1_swiglu_enabled,
+    r9700_midm_v1_swiglu_enabled,
+    r9700_swiglu_quant_v5_enabled,
+    rdna4_c16_prefill_v4_swiglu_enabled,
+    rdna4_int4_tp_enabled,
+    rdna4_swiglu_v2_enabled,
+    rdna_fused_swiglu_enabled,
+    xtx_pipelined_swiglu_enabled,
+)
+from vllm.models.muse_glimmer.amd.last_layer import logits_rows
+from vllm.models.muse_glimmer.amd.mxfp4_fusion_flydsl import (
+    GlimmerMxfp4Input,
+    apply_mxfp4_input,
+    fused_sandwich_mxfp4_input,
+    fused_silu_mxfp4_input,
+    sandwich_mxfp4_fusion_enabled,
+    silu_mxfp4_fusion_enabled,
+)
+from vllm.models.muse_glimmer.amd.mxfp4_m16_fused_gu_v2_flydsl import (
+    fused_gu_silu_mxfp4_m16_enabled,
+    run_fused_gu_silu_mxfp4_m16_to_down,
+)
+from vllm.models.muse_glimmer.amd.sandwich_mxfp4_v2_flydsl import (
+    GlimmerMxfp4V2Input,
+    apply_mxfp4_v2_input,
+    decode_norm,
+    decode_norm_enabled,
+    fused_sandwich_mxfp4_v2_input,
+    sandwich_mxfp4_v2_enabled,
+)
 from vllm.models.muse_glimmer.common.kernels import (
     apply_packed_gate,
+    boundary_norm,
     fused_sandwich_norm,
     fused_weightless_qk_norm_rope,
     scale_and_soft_cap,
@@ -1512,6 +1576,8 @@ class MuseGlimmerMLP(nn.Module):
         hidden_activation: str,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        *,
+        allow_int4_fusion: bool = False,
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -1534,10 +1600,297 @@ class MuseGlimmerMLP(nn.Module):
                 f"got `{hidden_activation}`."
             )
         self.act_fn = SiluAndMul()
+        self.allow_int4_fusion = allow_int4_fusion
+        self.silu_single_round = False
+        if self.down_proj.tp_size > 1 and envs.VLLM_ROCM_GLIMMER_INT4_TP:
+            compilation = get_cached_compilation_config()
+            # The compiled native activation rounds only after multiplication.
+            self.silu_single_round = (
+                not self.act_fn.enabled()
+                and compilation.mode != CompilationMode.NONE
+                and compilation.backend != "eager"
+            )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
+    def forward(
+        self,
+        x: (
+            torch.Tensor
+            | QuantizedRows
+            | GlimmerInt8Input
+            | GlimmerMxfp4Input
+            | GlimmerMxfp4V2Input
+        ),
+        *,
+        reduce_output: bool = True,
+    ) -> torch.Tensor:
+        if reduce_output and fused_gu_silu_mxfp4_m16_enabled(
+            self.gate_up_proj, self.down_proj, x
+        ):
+            return run_fused_gu_silu_mxfp4_m16_to_down(
+                self.gate_up_proj, self.down_proj, x
+            )
+        if (
+            isinstance(x, GlimmerInt8Input)
+            and getattr(self.gate_up_proj, "glimmer_strix_v2_ready", False)
+            and self.down_proj.tp_size == 1
+            and getattr(self.down_proj, "bias", None) is None
+            and not getattr(self.down_proj, "requires_unquantized_input", False)
+            and hasattr(self.down_proj, "fractional_q4_ops")
+        ):
+            from vllm.models.muse_glimmer.amd.int4 import strix_pinned_swiglu
+            from vllm.models.muse_glimmer.amd.int4_strix_swiglu_v2_flydsl import (
+                pinned_swiglu_enabled,
+            )
+
+            if pinned_swiglu_enabled(x[0].shape[0]):
+                gate = self.gate_up_proj
+                quantized = strix_pinned_swiglu(
+                    *x, gate.weight_packed, gate.weight_scale, gate.weight_offset
+                )
+                return apply_int4_input(
+                    self.down_proj,
+                    GlimmerInt8Input(*quantized),
+                    reduce_results=reduce_output,
+                )
+        if isinstance(x, GlimmerMxfp4V2Input):
+            gate_up = apply_mxfp4_v2_input(self.gate_up_proj, x)
+        elif isinstance(x, GlimmerMxfp4Input):
+            gate_up = apply_mxfp4_input(self.gate_up_proj, x)
+        else:
+            rows = (
+                x[0].shape[0]
+                if isinstance(x, tuple)
+                else x.reshape(-1, x.shape[-1]).shape[0]
+            )
+            if r9700_swiglu_quant_v5_enabled(self.gate_up_proj, self.down_proj, rows):
+                parallel = getattr(
+                    self.down_proj, "fractional_q4_tp_activations", False
+                )
+                if isinstance(x, GlimmerInt8Input):
+                    down_in = GlimmerInt8Input(
+                        *int4_r9700_swiglu_quant_v5(
+                            self.gate_up_proj, x, self.silu_single_round, parallel
+                        )
+                    )
+                    return apply_int4_input(
+                        self.down_proj, down_in, reduce_results=reduce_output
+                    )
+                if isinstance(x, tuple):
+                    down_in = int4_r9700_swiglu_quant_v5(
+                        self.gate_up_proj, x, self.silu_single_round, parallel
+                    )
+                    return apply_int4_input(
+                        self.down_proj,
+                        GlimmerInt8Input(*down_in),
+                        reduce_results=reduce_output,
+                    )
+                out_shape = x.shape[:-1]
+                q_in = int4_act_quant(x.reshape(-1, x.shape[-1]).contiguous())
+                down_in = GlimmerInt8Input(
+                    *int4_r9700_swiglu_quant_v5(
+                        self.gate_up_proj, q_in, self.silu_single_round, parallel
+                    )
+                )
+                out = apply_int4_input(
+                    self.down_proj, down_in, reduce_results=reduce_output
+                )
+                return out.view(*out_shape, out.shape[-1])
+            if r9700_bw_midm_v1_swiglu_enabled(
+                self.gate_up_proj, self.down_proj, rows
+            ):
+                parallel = getattr(
+                    self.down_proj, "fractional_q4_tp_activations", False
+                )
+                if isinstance(x, GlimmerInt8Input):
+                    down_in = GlimmerInt8Input(
+                        *int4_r9700_bw_midm_v1_swiglu_quant(
+                            self.gate_up_proj, x, self.silu_single_round, parallel
+                        )
+                    )
+                    return apply_int4_input(
+                        self.down_proj, down_in, reduce_results=reduce_output
+                    )
+                if isinstance(x, tuple):
+                    down_in = int4_r9700_bw_midm_v1_swiglu_quant(
+                        self.gate_up_proj, x, self.silu_single_round, parallel
+                    )
+                    return apply_int4_input(
+                        self.down_proj,
+                        GlimmerInt8Input(*down_in),
+                        reduce_results=reduce_output,
+                    )
+                out_shape = x.shape[:-1]
+                q_in = int4_act_quant(x.reshape(-1, x.shape[-1]).contiguous())
+                down_in = GlimmerInt8Input(
+                    *int4_r9700_bw_midm_v1_swiglu_quant(
+                        self.gate_up_proj, q_in, self.silu_single_round, parallel
+                    )
+                )
+                out = apply_int4_input(
+                    self.down_proj, down_in, reduce_results=reduce_output
+                )
+                return out.view(*out_shape, out.shape[-1])
+            if r9700_midm_v1_swiglu_enabled(
+                self.gate_up_proj, self.down_proj, rows
+            ):
+                parallel = getattr(
+                    self.down_proj, "fractional_q4_tp_activations", False
+                )
+                if isinstance(x, GlimmerInt8Input):
+                    down_in = GlimmerInt8Input(
+                        *int4_r9700_midm_v1_swiglu_quant(
+                            self.gate_up_proj, x, self.silu_single_round, parallel
+                        )
+                    )
+                    return apply_int4_input(
+                        self.down_proj, down_in, reduce_results=reduce_output
+                    )
+                if isinstance(x, tuple):
+                    down_in = int4_r9700_midm_v1_swiglu_quant(
+                        self.gate_up_proj, x, self.silu_single_round, parallel
+                    )
+                    return apply_int4_input(
+                        self.down_proj,
+                        GlimmerInt8Input(*down_in),
+                        reduce_results=reduce_output,
+                    )
+                out_shape = x.shape[:-1]
+                q_in = int4_act_quant(x.reshape(-1, x.shape[-1]).contiguous())
+                down_in = GlimmerInt8Input(
+                    *int4_r9700_midm_v1_swiglu_quant(
+                        self.gate_up_proj, q_in, self.silu_single_round, parallel
+                    )
+                )
+                out = apply_int4_input(
+                    self.down_proj, down_in, reduce_results=reduce_output
+                )
+                return out.view(*out_shape, out.shape[-1])
+            if rdna4_c16_prefill_v4_swiglu_enabled(
+                self.gate_up_proj, self.down_proj, rows
+            ):
+                parallel = getattr(
+                    self.down_proj, "fractional_q4_tp_activations", False
+                )
+                if isinstance(x, GlimmerInt8Input):
+                    down_in = GlimmerInt8Input(
+                        *int4_rdna4_c16_prefill_v4_swiglu_quant(
+                            self.gate_up_proj, x, self.silu_single_round, parallel
+                        )
+                    )
+                    return apply_int4_input(
+                        self.down_proj, down_in, reduce_results=reduce_output
+                    )
+                if isinstance(x, tuple):
+                    down_in = int4_rdna4_c16_prefill_v4_swiglu_quant(
+                        self.gate_up_proj, x, self.silu_single_round, parallel
+                    )
+                    return apply_int4_input(
+                        self.down_proj,
+                        GlimmerInt8Input(*down_in),
+                        reduce_results=reduce_output,
+                    )
+                out_shape = x.shape[:-1]
+                q_in = int4_act_quant(x.reshape(-1, x.shape[-1]).contiguous())
+                down_in = GlimmerInt8Input(
+                    *int4_rdna4_c16_prefill_v4_swiglu_quant(
+                        self.gate_up_proj, q_in, self.silu_single_round, parallel
+                    )
+                )
+                out = apply_int4_input(
+                    self.down_proj, down_in, reduce_results=reduce_output
+                )
+                return out.view(*out_shape, out.shape[-1])
+            if (
+                gfx11_mlp_v4_swiglu_enabled(self.gate_up_proj, self.down_proj, rows)
+                or gfx11_swiglu_v3_enabled(
+                    self.gate_up_proj,
+                    self.down_proj,
+                    rows,
+                    single_round=self.silu_single_round,
+                )
+                or xtx_pipelined_swiglu_enabled(self.gate_up_proj, self.down_proj, rows)
+                or rdna4_swiglu_v2_enabled(self.gate_up_proj, self.down_proj, rows)
+                or rdna_fused_swiglu_enabled(self.gate_up_proj, self.down_proj, rows)
+            ):
+                parallel = getattr(
+                    self.down_proj, "fractional_q4_tp_activations", False
+                )
+                if isinstance(x, GlimmerInt8Input):
+                    down_in = GlimmerInt8Input(
+                        *int4_rdna_fused_swiglu_quant(
+                            self.gate_up_proj, x, self.silu_single_round, parallel
+                        )
+                    )
+                    return apply_int4_input(
+                        self.down_proj, down_in, reduce_results=reduce_output
+                    )
+                if isinstance(x, tuple):
+                    down_in = int4_rdna_fused_swiglu_quant(
+                        self.gate_up_proj, x, self.silu_single_round, parallel
+                    )
+                    return apply_int4_input(
+                        self.down_proj,
+                        GlimmerInt8Input(*down_in),
+                        reduce_results=reduce_output,
+                    )
+                out_shape = x.shape[:-1]
+                q_in = int4_act_quant(x.reshape(-1, x.shape[-1]).contiguous())
+                down_in = GlimmerInt8Input(
+                    *int4_rdna_fused_swiglu_quant(
+                        self.gate_up_proj, q_in, self.silu_single_round, parallel
+                    )
+                )
+                out = apply_int4_input(
+                    self.down_proj, down_in, reduce_results=reduce_output
+                )
+                return out.view(*out_shape, out.shape[-1])
+            if isinstance(x, GlimmerInt8Input):
+                gate_up = apply_int4_input(self.gate_up_proj, x)
+            else:
+                if self.allow_int4_fusion and fused_gate_up_swiglu_enabled(
+                    self.gate_up_proj, self.down_proj, rows
+                ):
+                    if isinstance(x, tuple):
+                        down_in = int4_fused_gate_up_swiglu_quant(
+                            self.gate_up_proj, x
+                        )
+                        return int4_fused_linear(self.down_proj, down_in)
+                    out_shape = x.shape[:-1]
+                    q_in = int4_act_quant(x.reshape(-1, x.shape[-1]).contiguous())
+                    down_in = int4_fused_gate_up_swiglu_quant(
+                        self.gate_up_proj, q_in
+                    )
+                    out = int4_fused_linear(self.down_proj, down_in)
+                    return out.view(*out_shape, out.shape[-1])
+                if isinstance(x, tuple):
+                    gate_up = int4_fused_linear(self.gate_up_proj, x)
+                else:
+                    gate_up, _ = self.gate_up_proj(x)
+        if self.allow_int4_fusion and fused_input_enabled(
+            self.down_proj, gate_up.shape[0]
+        ):
+            return int4_fused_linear(self.down_proj, fused_silu_quant(gate_up))
+        backend = backend_for(
+            self.down_proj, gate_up, 2 * self.down_proj.input_size_per_partition
+        )
+        if backend is not None:
+            return apply_int4_input(
+                self.down_proj,
+                silu_input(
+                    gate_up,
+                    backend,
+                    getattr(self.down_proj, "fractional_q4_tp_activations", False),
+                    single_round=self.silu_single_round,
+                ),
+                reduce_results=reduce_output,
+            )
+        if silu_mxfp4_fusion_enabled(self.down_proj, gate_up):
+            return apply_mxfp4_input(
+                self.down_proj, fused_silu_mxfp4_input(self.down_proj, gate_up)
+            )
         x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
+        if not reduce_output:
+            return self.down_proj.quant_method.apply(self.down_proj, x)
         x, _ = self.down_proj(x)
         return x
 
@@ -1552,10 +1905,12 @@ _QKVG_MAPPER = WeightsMapper(
 
 
 def _can_pack_output_gate(vllm_config: VllmConfig, prefix: str) -> bool:
+    quant = vllm_config.quant_config
+    is_int4 = quant is not None and quant.get_name() == "fractional_q4"
     if current_platform.is_rocm():
         from vllm.platforms.rocm import on_gfx950
 
-        if not on_gfx950():
+        if not (on_gfx950() or is_int4):
             return False
     elif not current_platform.is_cuda():
         return False
@@ -1563,14 +1918,19 @@ def _can_pack_output_gate(vllm_config: VllmConfig, prefix: str) -> bool:
     # MergedColumnParallelLinear doesn't replicate KV heads or implement
     # QKVParallelLinear's LoRA sharding.
     if (
-        vllm_config.parallel_config.tensor_parallel_size != 1
-        or vllm_config.lora_config is not None
+        vllm_config.lora_config is not None
         or vllm_config.model_config.dtype != torch.bfloat16
     ):
         return False
+    tp_size = vllm_config.parallel_config.tensor_parallel_size
+    if tp_size != 1:
+        if not is_int4 or not rdna4_int4_tp_enabled(tp_size):
+            return False
+        config = _text_config(vllm_config.model_config.hf_config)
+        return config.num_key_value_heads % tp_size == 0
 
-    quant = vllm_config.quant_config
-    if quant is None:
+    # The INT4 recipe quantizes all four projections and their shared input alike.
+    if quant is None or is_int4:
         return True
     if quant.get_name() != "modelopt_mixed":
         return False
@@ -1626,9 +1986,11 @@ class MuseGlimmerAttention(nn.Module):
         self.scale_query_by = config.qk_scale_factor
 
         if pack_output_gate:
+            q_size = self.total_num_heads * self.head_dim
+            kv_size = self.total_num_kv_heads * self.head_dim
             self.qkv_proj = MergedColumnParallelLinear(
                 self.hidden_size,
-                [self.q_size, self.kv_size, self.kv_size, self.q_size],
+                [q_size, kv_size, kv_size, q_size],
                 bias=False,
                 quant_config=quant_config,
                 prefix=f"{prefix}.qkv_proj",
@@ -1645,6 +2007,7 @@ class MuseGlimmerAttention(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.qkv_proj",
             )
+            self.qkv_proj.requires_unquantized_input = True
             self.output_gate_proj = ColumnParallelLinear(
                 self.hidden_size,
                 self.total_num_heads * self.head_dim,
@@ -1699,20 +2062,95 @@ class MuseGlimmerAttention(nn.Module):
             per_layer_sliding_window=sliding_window,
             prefix=f"{prefix}.attn",
         )
+        self.fuse_row_gate = False
+        row_gate = (
+            envs.VLLM_ROCM_GLIMMER_ROW_ATTN_FUSED_GATE
+            and envs.VLLM_ROCM_GLIMMER_ROW_ATTN
+        )
+        merge_gate = (
+            not is_sliding
+            and envs.VLLM_ROCM_GLIMMER_MERGE_PREFIX_FUSED_GATE
+            and envs.VLLM_ROCM_GLIMMER_BATCH_VERIFY
+        )
+        if (
+            (row_gate or merge_gate)
+            and not envs.VLLM_ROCM_GLIMMER_MI355X_FUSED_GATE_O_PROJ
+            and current_platform.is_rocm()
+        ):
+            from vllm.v1.attention.backends.rocm_aiter_fa import (
+                AiterFlashAttentionBackend,
+            )
 
-    def forward(
+            self.fuse_row_gate = self.attn.attn_backend is AiterFlashAttentionBackend
+        self.fuse_qk_cache = False
+        if envs.VLLM_ROCM_GLIMMER_FUSE_QK_CACHE and current_platform.is_rocm():
+            from vllm._aiter_ops import rocm_aiter_ops
+            from vllm.v1.attention.backends.rocm_aiter_fa import (
+                AiterFlashAttentionBackend,
+            )
+
+            self.fuse_qk_cache = (
+                self.attn.attn_backend is AiterFlashAttentionBackend
+                and self.attn.kv_cache_dtype in ("auto", "bfloat16")
+                and self.attn.kv_sharing_target_layer_name is None
+                and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+            )
+        self.fuse_rdna_qk_cache = False
+        if (
+            envs.VLLM_ROCM_GLIMMER_RDNA_TARGET_FUSED_QKNORM_ROPE_KV
+            and current_platform.is_rocm()
+            and self.use_fused_qk
+            and (self.num_heads, self.num_kv_heads) in ((32, 2), (16, 1))
+            and self.attn.attn_backend.get_name() == "ROCM_RDNA_ATTN"
+            and self.attn.kv_cache_dtype in ("auto", "bfloat16")
+            and self.attn.kv_sharing_target_layer_name is None
+            and self.attn.impl.dcp_world_size == 1
+            and not envs.VLLM_BATCH_INVARIANT
+            and (
+                self.rotary_emb is None
+                or self.rotary_emb.cos_sin_cache.dtype == torch.bfloat16
+            )
+        ):
+            from vllm.models.muse_glimmer.amd.int4_rdna3 import _has_flydsl
+            from vllm.platforms.rocm import on_gfx1100, on_gfx1151, on_gfx1201
+
+            self.fuse_rdna_qk_cache = _has_flydsl() and (
+                on_gfx1100() or on_gfx1151() or on_gfx1201()
+            )
+        self.rdna_qk_cache_max_m = 2048
+        if self.fuse_rdna_qk_cache:
+            max_m = envs.VLLM_ROCM_GLIMMER_RDNA_TARGET_FUSED_QKNORM_ROPE_KV_MAX_M
+            if max_m > 0:
+                self.rdna_qk_cache_max_m = min(max_m, self.rdna_qk_cache_max_m)
+
+    def _forward_attn_and_gate(
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        hidden_states: torch.Tensor | QuantizedRows | GlimmerInt8Input | object,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        from vllm.models.muse_glimmer.amd.rdna_tp2_large_ar_overlap import (
+            PrecomputedQKV,
+        )
+
+        if isinstance(hidden_states, PrecomputedQKV):
+            assert self.output_gate_proj is None
+            qkv = hidden_states.qkv
+        elif isinstance(hidden_states, GlimmerInt8Input):
+            assert self.output_gate_proj is None
+            qkv = apply_int4_input(self.qkv_proj, hidden_states)
+        elif isinstance(hidden_states, tuple):
+            assert self.output_gate_proj is None
+            qkv = int4_fused_linear(self.qkv_proj, hidden_states)
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
         gate = None
         if self.output_gate_proj is None:
             qkv, gate = qkv.split([self.q_size + 2 * self.kv_size, self.q_size], dim=-1)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
+        cache_write_dep = None
         if self.use_fused_qk and qkv.dtype == torch.bfloat16 and positions.ndim == 1:
-            q, k = fused_weightless_qk_norm_rope(
+            args = (
                 qkv,
                 positions,
                 self.rotary_emb.cos_sin_cache if self.rotary_emb is not None else None,
@@ -1721,6 +2159,22 @@ class MuseGlimmerAttention(nn.Module):
                 self.qk_norm.variance_epsilon,
                 self.scale_query_by,
             )
+            if (
+                self.fuse_rdna_qk_cache
+                and supports_rdna_qk_cache_page_size(self.attn.kv_cache)
+                and positions.dtype == torch.int64
+                and positions.is_contiguous()
+                and qkv.shape[0] <= self.rdna_qk_cache_max_m
+            ):
+                q = torch.ops.vllm.glimmer_rdna_target_qk_cache(
+                    *args, self.attn.layer_name
+                )
+                return self.attn(q, None, None, cache_write_dep=q), gate
+            if self.fuse_qk_cache:
+                q, k = torch.ops.vllm.glimmer_qk_cache(*args, self.attn.layer_name)
+                cache_write_dep = q
+            else:
+                q, k = fused_weightless_qk_norm_rope(*args)
         else:
             # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
             q = q.reshape(-1, self.head_dim)
@@ -1733,17 +2187,193 @@ class MuseGlimmerAttention(nn.Module):
             if self.rotary_emb is not None:
                 q, k = self.rotary_emb(positions, q, k)
 
-        attn_output = self.attn(q, k, v)
+        if (
+            self.fuse_row_gate
+            and gate is not None
+            and q.dtype == gate.dtype == torch.bfloat16
+            and gate.stride(-1) == 1
+        ):
+            # The attention op owns the gate, including non-row fallbacks.
+            return self.attn(
+                q, k, v, cache_write_dep=cache_write_dep, output_gate=gate
+            ), None
+        attn_output = self.attn(q, k, v, cache_write_dep=cache_write_dep)
+        return attn_output, gate
 
+    def forward_packed_o_int8_input(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedRows | GlimmerInt8Input | object,
+    ) -> tuple[GlimmerInt8Input | None, torch.Tensor, torch.Tensor | None]:
+        """Compute attention + quantized `GlimmerInt8Input` for packed-gate `o_proj`.
+
+        Returns `(o_in, attn_output, gate)` so callers can always finish the
+        normal `o_proj` path without ever re-executing `self.attn`.
+        """
+        attn_output, gate = self._forward_attn_and_gate(positions, hidden_states)
         if gate is None:
+            return None, attn_output, gate
+        if envs.VLLM_ROCM_GLIMMER_RDNA_FUSED_GATE_ACT_QUANT:
+            from vllm.models.muse_glimmer.amd.rdna_c1_launch_fusion_flydsl import (
+                rdna_fused_gate_act_quant_enabled,
+                rdna_fused_gate_input,
+            )
+
+            if rdna_fused_gate_act_quant_enabled(self.o_proj, attn_output, gate):
+                parallel = getattr(self.o_proj, "fractional_q4_tp_activations", False)
+                return (
+                    rdna_fused_gate_input(attn_output, gate, parallel=parallel),
+                    attn_output,
+                    gate,
+                )
+        backend = gate_backend_for(self.o_proj, attn_output, gate)
+        if backend is not None:
+            parallel = getattr(self.o_proj, "fractional_q4_tp_activations", False)
+            return (
+                gate_input(attn_output, gate, backend, parallel=parallel),
+                attn_output,
+                gate,
+            )
+        backend = backend_for(self.o_proj, attn_output, self.q_size, gate=True)
+        if (
+            backend is not None
+            and gate.dtype == torch.bfloat16
+            and gate.stride(-1) == 1
+        ):
+            parallel = getattr(self.o_proj, "fractional_q4_tp_activations", False)
+            return (
+                packed_gate_input(attn_output, gate, backend, parallel),
+                attn_output,
+                gate,
+            )
+        return None, attn_output, gate
+
+    def _finish_o_proj(
+        self,
+        attn_output: torch.Tensor,
+        gate: torch.Tensor | None,
+        hidden_states: torch.Tensor | QuantizedRows | GlimmerInt8Input | object,
+        *,
+        reduce_output: bool = True,
+    ) -> torch.Tensor:
+        if gate is None and self.output_gate_proj is None:
+            # Packed gate already consumed by attention.
+            assert self.fuse_row_gate
+        elif gate is None:
             assert self.output_gate_proj is not None
             gate, _ = self.output_gate_proj(hidden_states)
+            if envs.VLLM_ROCM_GLIMMER_RDNA_FUSED_GATE_ACT_QUANT:
+                from vllm.models.muse_glimmer.amd.rdna_c1_launch_fusion_flydsl import (
+                    rdna_fused_gate_act_quant_enabled,
+                    rdna_fused_gate_input,
+                )
+
+                if rdna_fused_gate_act_quant_enabled(self.o_proj, attn_output, gate):
+                    parallel = getattr(
+                        self.o_proj, "fractional_q4_tp_activations", False
+                    )
+                    return apply_int4_input(
+                        self.o_proj,
+                        rdna_fused_gate_input(attn_output, gate, parallel=parallel),
+                        reduce_results=reduce_output,
+                    )
+            if envs.VLLM_ROCM_GLIMMER_INT4_TP and self.o_proj.tp_size > 1:
+                backend = gate_backend_for(self.o_proj, attn_output, gate)
+                if backend is not None:
+                    parallel = getattr(
+                        self.o_proj, "fractional_q4_tp_activations", False
+                    )
+                    return apply_int4_input(
+                        self.o_proj,
+                        gate_input(attn_output, gate, backend, parallel=parallel),
+                        reduce_results=reduce_output,
+                    )
+            if envs.VLLM_ROCM_GLIMMER_MI355X_FUSED_GATE_O_PROJ:
+                from vllm.models.muse_glimmer.amd.nvfp4 import (
+                    try_fused_gate_o_proj,
+                )
+
+                fused_out = try_fused_gate_o_proj(
+                    self.o_proj, attn_output, gate, reduce_results=reduce_output
+                )
+                if fused_out is not None:
+                    return fused_out
             attn_output = torch.sigmoid(gate) * attn_output
         else:
+            if envs.VLLM_ROCM_GLIMMER_RDNA_FUSED_GATE_ACT_QUANT:
+                from vllm.models.muse_glimmer.amd.rdna_c1_launch_fusion_flydsl import (
+                    rdna_fused_gate_act_quant_enabled,
+                    rdna_fused_gate_input,
+                )
+
+                if rdna_fused_gate_act_quant_enabled(self.o_proj, attn_output, gate):
+                    parallel = getattr(
+                        self.o_proj, "fractional_q4_tp_activations", False
+                    )
+                    return apply_int4_input(
+                        self.o_proj,
+                        rdna_fused_gate_input(attn_output, gate, parallel=parallel),
+                        reduce_results=reduce_output,
+                    )
+            gate_quant = getattr(self.o_proj, "glimmer_int4_gate_quant", "off")
+            if (
+                gate_quant != "off"
+                and not has_cached_bf16_route(self.o_proj, attn_output.shape[0])
+                and attn_output.dtype == gate.dtype == torch.bfloat16
+                and attn_output.is_contiguous()
+                and gate.stride(-1) == 1
+            ):
+                return int4_fused_linear(
+                    self.o_proj, fused_gate_quant(attn_output, gate, gate_quant)
+                )
+            backend = gate_backend_for(self.o_proj, attn_output, gate)
+            if backend is not None:
+                parallel = getattr(self.o_proj, "fractional_q4_tp_activations", False)
+                return apply_int4_input(
+                    self.o_proj,
+                    gate_input(attn_output, gate, backend, parallel=parallel),
+                    reduce_results=reduce_output,
+                )
+            backend = backend_for(self.o_proj, attn_output, self.q_size, gate=True)
+            if (
+                backend is not None
+                and gate.dtype == torch.bfloat16
+                and gate.stride(-1) == 1
+            ):
+                parallel = getattr(self.o_proj, "fractional_q4_tp_activations", False)
+                return apply_int4_input(
+                    self.o_proj,
+                    packed_gate_input(attn_output, gate, backend, parallel),
+                    reduce_results=reduce_output,
+                )
+            if envs.VLLM_ROCM_GLIMMER_MI355X_FUSED_GATE_O_PROJ:
+                from vllm.models.muse_glimmer.amd.nvfp4 import (
+                    try_fused_gate_o_proj,
+                )
+
+                fused_out = try_fused_gate_o_proj(
+                    self.o_proj, attn_output, gate, reduce_results=reduce_output
+                )
+                if fused_out is not None:
+                    return fused_out
             attn_output = apply_packed_gate(attn_output, gate)
 
+        if not reduce_output:
+            return self.o_proj.quant_method.apply(self.o_proj, attn_output)
         output, _ = self.o_proj(attn_output)
         return output
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedRows | GlimmerInt8Input | object,
+        *,
+        reduce_output: bool = True,
+    ) -> torch.Tensor:
+        attn_output, gate = self._forward_attn_and_gate(positions, hidden_states)
+        return self._finish_o_proj(
+            attn_output, gate, hidden_states, reduce_output=reduce_output
+        )
 
 
 class MuseGlimmerDecoderLayer(nn.Module):
@@ -1769,6 +2399,7 @@ class MuseGlimmerDecoderLayer(nn.Module):
             hidden_activation=config.hidden_activation,
             quant_config=quant_config,
             prefix=f"{prefix}.mlp",
+            allow_int4_fusion=pack_output_gate,
         )
         # Sandwich norms with baked +1 offset. Pre-norms use rms_norm_eps; the
         # post-norms use the (typically smaller) post_norm_eps.
@@ -1783,26 +2414,207 @@ class MuseGlimmerDecoderLayer(nn.Module):
             config.hidden_size, eps=config.post_norm_eps
         )
 
+    def quantize_attn_input(self, rows: int) -> bool:
+        return self.self_attn.output_gate_proj is None and fused_input_enabled(
+            self.self_attn.qkv_proj, rows
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         *,
-        normalized_input: torch.Tensor | None = None,
-        next_input_norm: GemmaRMSNorm | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        normalized_input: torch.Tensor | QuantizedRows | GlimmerInt8Input | None = None,
+        next_input_norm: GemmaRMSNorm | RMSNorm | None = None,
+        next_input_quant: bool = False,
+        next_qkv_proj: nn.Module | None = None,
+        d12_last_layer_spans: tuple[tuple[int, int], ...] | None = None,
+        mlp_indices: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | QuantizedRows | GlimmerInt8Input]:
         # The decoder provides a normalized input or the next layer's norm
         # when fusing across layers. Standalone layers use the ordinary norms.
         fuse = normalized_input is not None or next_input_norm is not None
         residual = hidden_states
         if normalized_input is None:
             normalized_input = self.input_layernorm(hidden_states)
-        x = self.self_attn(positions=positions, hidden_states=normalized_input)
+        pre_attn_pair: tuple[torch.Tensor, torch.Tensor | None] | None = None
+        if (
+            fuse
+            and envs.VLLM_ROCM_RDNA_TP2_LARGE_AR_OVERLAP
+            and not isinstance(next_input_norm, RMSNorm)
+            and mlp_indices is None
+        ):
+            from vllm.models.muse_glimmer.amd.rdna_tp2_large_ar_overlap import (
+                rdna_tp2_large_ar_overlap_enabled,
+                run_overlap_post_attn_block,
+            )
+
+            ov_mode = rdna_tp2_large_ar_overlap_enabled(
+                self,
+                residual.shape[0],
+                residual=residual,
+                next_input_norm=next_input_norm,
+                next_qkv_proj=next_qkv_proj,
+                next_input_quant=next_input_quant,
+            )
+            if ov_mode > 0:
+                o_in, attn_output, gate = self.self_attn.forward_packed_o_int8_input(
+                    positions, normalized_input
+                )
+                if o_in is not None:
+                    hidden_out, next_norm = run_overlap_post_attn_block(
+                        o_in,
+                        residual,
+                        o_proj=self.self_attn.o_proj,
+                        post_attn_norm=self.post_attention_layernorm,
+                        pre_ffn_norm=self.pre_feedforward_layernorm,
+                        mlp=self.mlp,
+                        post_ffn_norm=self.post_feedforward_layernorm,
+                        next_input_norm=next_input_norm,
+                        next_qkv_proj=next_qkv_proj,
+                        mode=ov_mode,
+                    )
+                    if next_input_norm is not None:
+                        return hidden_out, next_norm
+                    return hidden_out, residual
+                pre_attn_pair = (attn_output, gate)
+        fuse_attn_ar_v2 = False
+        if fuse and envs.VLLM_ROCM_GLIMMER_RDNA_FUSED_SANDWICH_QUANT_V2:
+            from vllm.models.muse_glimmer.amd.rdna_c1_launch_fusion_flydsl import (
+                rdna_ar_sandwich_quant_v2_enabled,
+            )
+
+            fuse_attn_ar_v2 = rdna_ar_sandwich_quant_v2_enabled(
+                self.self_attn.o_proj,
+                self.mlp.gate_up_proj,
+                residual,
+                residual.shape[0],
+            )
+        fuse_attn_ar = (
+            not fuse_attn_ar_v2
+            and fuse
+            and ar_sandwich_quant_enabled(
+                self.self_attn.o_proj,
+                self.mlp.gate_up_proj,
+                residual,
+                residual.shape[0],
+            )
+        )
+        if pre_attn_pair is not None:
+            x = self.self_attn._finish_o_proj(
+                pre_attn_pair[0],
+                pre_attn_pair[1],
+                normalized_input,
+                reduce_output=not (fuse_attn_ar_v2 or fuse_attn_ar),
+            )
+        else:
+            x = self.self_attn(
+                positions=positions,
+                hidden_states=normalized_input,
+                reduce_output=not (fuse_attn_ar_v2 or fuse_attn_ar),
+            )
+        if mlp_indices is not None:
+            # The TP2 fused attention reduction only applies through M=64.
+            assert not (fuse_attn_ar_v2 or fuse_attn_ar)
+            if mlp_indices.numel() == 0:
+                return x, residual
+            x = x.index_select(0, mlp_indices)
+            residual = residual.index_select(0, mlp_indices)
+        return self.post_attention(
+            x,
+            residual,
+            fuse=fuse,
+            fuse_attn_ar_v2=fuse_attn_ar_v2,
+            fuse_attn_ar=fuse_attn_ar,
+            next_input_norm=next_input_norm,
+            next_input_quant=next_input_quant,
+            next_qkv_proj=next_qkv_proj,
+            d12_last_layer_spans=d12_last_layer_spans,
+        )
+
+    def post_attention(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        *,
+        fuse: bool,
+        fuse_attn_ar_v2: bool = False,
+        fuse_attn_ar: bool = False,
+        next_input_norm: GemmaRMSNorm | None = None,
+        next_input_quant: bool = False,
+        next_qkv_proj: nn.Module | None = None,
+        d12_last_layer_spans: tuple[tuple[int, int], ...] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | QuantizedRows | GlimmerInt8Input]:
         post = self.post_attention_layernorm
         pre = self.pre_feedforward_layernorm
-        if fuse:
-            x, residual = fused_sandwich_norm(
+        rdna_sw_attn_v2 = False
+        if (
+            not fuse_attn_ar_v2
+            and not fuse_attn_ar
+            and fuse
+            and envs.VLLM_ROCM_GLIMMER_RDNA_FUSED_SANDWICH_QUANT_V2
+        ):
+            from vllm.models.muse_glimmer.amd.rdna_c1_launch_fusion_flydsl import (
+                rdna_sandwich_quant_v2_enabled,
+            )
+
+            rdna_sw_attn_v2 = rdna_sandwich_quant_v2_enabled(
+                self.mlp.gate_up_proj, x, residual
+            )
+        if fuse_attn_ar_v2:
+            from vllm.models.muse_glimmer.amd.rdna_c1_launch_fusion_flydsl import (
+                rdna_ar_sandwich_v2_input,
+            )
+
+            mlp_input, residual = rdna_ar_sandwich_v2_input(x, pre, residual, post)
+        elif fuse_attn_ar:
+            mlp_input, residual = rdna_ar_sandwich_input(x, pre, residual, post)
+        elif rdna_sw_attn_v2:
+            from vllm.models.muse_glimmer.amd.rdna_c1_launch_fusion_flydsl import (
+                rdna_sandwich_v2_input,
+            )
+
+            mlp_input, residual = rdna_sandwich_v2_input(x, pre, residual, post)
+        elif (
+            fuse
+            and self.mlp.allow_int4_fusion
+            and fused_input_enabled(self.mlp.gate_up_proj, x.shape[0])
+        ):
+            qx, xs, sx, residual = fused_sandwich_quant(
+                x,
+                residual,
+                post.weight,
+                pre.weight,
+                post.variance_epsilon,
+                pre.variance_epsilon,
+            )
+            mlp_input = (qx, xs, sx)
+        elif (
+            (backend := backend_for(self.mlp.gate_up_proj, x, 6656)) is not None
+            and residual.is_contiguous()
+        ):
+            if fuse:
+                mlp_input, residual = rms_input(
+                    x, pre, backend, residual=residual, post=post
+                )
+            else:
+                residual = residual + post(x)
+                mlp_input, _ = rms_input(residual, pre, backend)
+        elif fuse and sandwich_mxfp4_v2_enabled(
+            self.mlp.gate_up_proj, x, residual, post, pre
+        ):
+            mlp_input, residual = fused_sandwich_mxfp4_v2_input(
+                self.mlp.gate_up_proj, x, residual, post, pre
+            )
+        elif fuse and sandwich_mxfp4_fusion_enabled(
+            self.mlp.gate_up_proj, x, residual, post, pre
+        ):
+            mlp_input, residual = fused_sandwich_mxfp4_input(
+                self.mlp.gate_up_proj, x, residual, post, pre
+            )
+        elif fuse:
+            mlp_input, residual = fused_sandwich_norm(
                 x,
                 residual,
                 post.weight,
@@ -1812,12 +2624,122 @@ class MuseGlimmerDecoderLayer(nn.Module):
             )
         else:
             residual = residual + post(x)
-            x = pre(residual)
+            mlp_input = pre(residual)
 
-        x = self.mlp(x)
         post = self.post_feedforward_layernorm
+        fuse_mlp_ar_v2 = False
+        if (
+            next_input_norm is not None
+            and next_qkv_proj is not None
+            and not next_input_quant
+            and envs.VLLM_ROCM_GLIMMER_RDNA_FUSED_SANDWICH_QUANT_V2
+        ):
+            from vllm.models.muse_glimmer.amd.rdna_c1_launch_fusion_flydsl import (
+                rdna_ar_sandwich_quant_v2_enabled,
+            )
+
+            fuse_mlp_ar_v2 = rdna_ar_sandwich_quant_v2_enabled(
+                self.mlp.down_proj,
+                next_qkv_proj,
+                residual,
+                residual.shape[0],
+            )
+        fuse_mlp_ar = (
+            not fuse_mlp_ar_v2
+            and next_input_norm is not None
+            and next_qkv_proj is not None
+            and not next_input_quant
+            and ar_sandwich_quant_enabled(
+                self.mlp.down_proj,
+                next_qkv_proj,
+                residual,
+                residual.shape[0],
+            )
+        )
+        if (
+            d12_last_layer_spans is not None
+            and isinstance(mlp_input, tuple)
+            and not isinstance(
+                mlp_input, (GlimmerInt8Input, GlimmerMxfp4Input, GlimmerMxfp4V2Input)
+            )
+            and not (fuse_mlp_ar_v2 or fuse_mlp_ar)
+        ):
+            from vllm.models.muse_glimmer.amd.last_layer_d12 import (
+                try_run_last_layer_d12_mlp_and_norm,
+            )
+
+            pruned = try_run_last_layer_d12_mlp_and_norm(
+                self.mlp,
+                mlp_input,
+                residual,
+                post,
+                next_input_norm,
+                d12_last_layer_spans,
+            )
+            if pruned is not None:
+                return pruned
+        x = self.mlp(mlp_input, reduce_output=not (fuse_mlp_ar_v2 or fuse_mlp_ar))
+        if isinstance(next_input_norm, RMSNorm):
+            return boundary_norm(
+                x,
+                post.weight,
+                post.variance_epsilon,
+                residual,
+                next_input_norm.weight,
+                next_input_norm.variance_epsilon,
+            )
         if next_input_norm is not None:
-            normalized, hidden_states = fused_sandwich_norm(
+            if fuse_mlp_ar_v2:
+                from vllm.models.muse_glimmer.amd.rdna_c1_launch_fusion_flydsl import (
+                    rdna_ar_sandwich_v2_input,
+                )
+
+                normalized, hidden_states = rdna_ar_sandwich_v2_input(
+                    x, next_input_norm, residual, post
+                )
+                return hidden_states, normalized
+            if fuse_mlp_ar:
+                normalized, hidden_states = rdna_ar_sandwich_input(
+                    x, next_input_norm, residual, post
+                )
+                return hidden_states, normalized
+            if next_input_quant:
+                qx, xs, sx, hidden_states = fused_sandwich_quant(
+                    x,
+                    residual,
+                    post.weight,
+                    next_input_norm.weight,
+                    post.variance_epsilon,
+                    next_input_norm.variance_epsilon,
+                )
+                return hidden_states, (qx, xs, sx)
+            if (
+                next_qkv_proj is not None
+                and envs.VLLM_ROCM_GLIMMER_RDNA_FUSED_SANDWICH_QUANT_V2
+            ):
+                from vllm.models.muse_glimmer.amd.rdna_c1_launch_fusion_flydsl import (
+                    rdna_sandwich_quant_v2_enabled,
+                    rdna_sandwich_v2_input,
+                )
+
+                if rdna_sandwich_quant_v2_enabled(next_qkv_proj, x, residual):
+                    normalized, hidden_states = rdna_sandwich_v2_input(
+                        x, next_input_norm, residual, post
+                    )
+                    return hidden_states, normalized
+            if next_qkv_proj is not None and residual.is_contiguous():
+                backend = backend_for(next_qkv_proj, x, 6656)
+                if backend is not None:
+                    normalized, hidden_states = rms_input(
+                        x, next_input_norm, backend, residual=residual, post=post
+                    )
+                    return hidden_states, normalized
+            norm = fused_sandwich_norm
+            if isinstance(mlp_input, GlimmerMxfp4V2Input) and decode_norm_enabled(
+                x, residual, post.weight, next_input_norm.weight
+            ):
+                norm = decode_norm
+            normalized, hidden_states = norm(
                 x,
                 residual,
                 post.weight,
@@ -1856,6 +2778,7 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             and vllm_config.model_config.dtype == torch.bfloat16
             and config.hidden_size <= 8192
         )
+        self.logits_only_shapes: set[tuple[int, int]] = set()
         self.pack_output_gate = _can_pack_output_gate(vllm_config, prefix)
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
@@ -1879,6 +2802,29 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_norm(self.embed_tokens(input_ids))
 
+    def warmup_boundary_norms(self) -> None:
+        if not self.fuse_across_layers or self.start_layer == self.end_layer:
+            return
+        pp = get_pp_group()
+        first = self.layers[self.start_layer].input_layernorm
+        post = self.layers[self.end_layer - 1].post_feedforward_layernorm
+        # The ATen reduction's thread count halves at powers of two to one wave.
+        for rows in (1, 2, 4, 8, 16):
+            x = first.weight.new_zeros(
+                (rows, self.config.hidden_size), dtype=torch.bfloat16
+            )
+            if pp.is_first_rank:
+                boundary_norm(x, first.weight, first.variance_epsilon)
+            if pp.is_last_rank:
+                boundary_norm(
+                    x,
+                    post.weight,
+                    post.variance_epsilon,
+                    x,
+                    self.norm.weight,
+                    self.norm.variance_epsilon,
+                )
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -1900,20 +2846,62 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             [], self.start_layer, hidden_states, None
         )
         fuse = self.fuse_across_layers and hidden_states.dtype == torch.bfloat16
+        boundary = (
+            fuse
+            and envs.VLLM_ROCM_GLIMMER_FAST_BOUNDARY_NORMS
+            and current_platform.is_rocm()
+            and not envs.VLLM_BATCH_INVARIANT
+            and hidden_states.stride(-1) == 1
+            and self.start_layer < self.end_layer
+        )
+        rows = hidden_states.shape[0]
+        row_selection = (
+            logits_rows(self, rows)
+            if envs.VLLM_ROCM_GLIMMER_LAST_LAYER_MLP_LOGITS_ONLY
+            else None
+        )
+        indices, exec_indices = (
+            row_selection if row_selection is not None else (None, None)
+        )
+        d12_last_layer_spans = None
+        if row_selection is None and envs.VLLM_ROCM_GLIMMER_MI355X_INT4_D12_LAST_LAYER:
+            from vllm.models.muse_glimmer.amd.last_layer_d12 import (
+                get_last_layer_d12_spans,
+            )
+
+            d12_last_layer_spans = get_last_layer_d12_spans(self, rows)
         normalized = None
+        if boundary and get_pp_group().is_first_rank:
+            first = self.layers[self.start_layer].input_layernorm
+            _, normalized = boundary_norm(
+                hidden_states, first.weight, first.variance_epsilon
+            )
         for layer_idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
         ):
             next_input_norm = None
+            next_quant = False
+            next_qkv_proj = None
             if fuse and layer_idx + 1 < self.end_layer:
-                next_input_norm = self.layers[layer_idx + 1].input_layernorm
+                next_layer = self.layers[layer_idx + 1]
+                next_input_norm = next_layer.input_layernorm
+                next_quant = next_layer.quantize_attn_input(hidden_states.shape[0])
+                next_qkv_proj = next_layer.self_attn.qkv_proj
+            elif boundary and get_pp_group().is_last_rank:
+                next_input_norm = self.norm
             hidden_states, residual = layer(
                 positions,
                 hidden_states,
                 residual,
                 normalized_input=normalized,
                 next_input_norm=next_input_norm,
+                next_input_quant=next_quant,
+                next_qkv_proj=next_qkv_proj,
+                d12_last_layer_spans=(
+                    d12_last_layer_spans if layer_idx + 1 == self.end_layer else None
+                ),
+                mlp_indices=exec_indices if layer_idx + 1 == self.end_layer else None,
             )
             normalized = residual if next_input_norm is not None else None
             self._maybe_add_hidden_state(
@@ -1923,7 +2911,14 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
-        hidden_states = self.norm(hidden_states)
+        if indices is None:
+            hidden_states = normalized if boundary else self.norm(hidden_states)
+        elif indices.numel():
+            selected = normalized if boundary else self.norm(hidden_states)
+            if selected.shape[0] != indices.numel():
+                selected = selected[: indices.numel()]
+            hidden_states = selected.new_empty((rows, selected.shape[1]))
+            hidden_states.index_copy_(0, indices, selected)
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
         return hidden_states

@@ -41,6 +41,12 @@ tests/kernels/test_shuffle_rows.py  # explicitly --ignore'd in kernels.yaml with
 tests/lora/test_deepseekv2_tp.py  # --ignore'd from sharded LoRA run; no dedicated *_tp job
 tests/lora/test_qwen3moe_tp.py  # --ignore'd from sharded LoRA run; no dedicated *_tp job
 
+# Standalone ROCm kernel verification scripts that require rocJITsu.
+tests/models/muse_glimmer/test_r9700_bw_midm_v1_rocjitsu.py  # standalone rocJITsu runner
+tests/models/muse_glimmer/test_r9700_largem_v6b_rocjitsu.py  # standalone rocJITsu runner
+tests/models/muse_glimmer/test_r9700_splitwave_gu_rocjitsu.py  # standalone rocJITsu runner
+tests/models/muse_glimmer/test_strix_prefill_w4a8_v1_rocjitsu.py  # standalone rocJITsu runner
+
 # tests/platforms/
 tests/platforms/test_cpu.py  # CPU-only unit test; no job targets tests/platforms/
 

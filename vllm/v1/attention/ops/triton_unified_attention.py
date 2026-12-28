@@ -16,6 +16,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import next_power_of_2
 from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_alibi_to_score,
     apply_softcap,
@@ -36,6 +37,11 @@ is_batch_invariant = envs.VLLM_BATCH_INVARIANT
 float8_info = torch.finfo(current_platform.fp8_dtype())
 # Longest per-request query (e.g. 1 + num_speculative_tokens) run by split-K.
 MAX_3D_QUERY_LEN = 8
+MAX_DFLASH_3D_QUERY_LEN = 16
+# Keep the same online-softmax order as 2D on short contexts, where BF16
+# output rounding is most sensitive to segment-local probability rounding.
+_DFLASH_MIN_SPLIT_SEQ_LEN = 1024
+_logged_dflash_3d = False
 
 # RDNA launch tuning: TRITON_ATTN's launch configs for gfx1201 (RDNA4) and gfx1100
 # (RDNA3).
@@ -104,6 +110,10 @@ def _prefill_band_config(configs, head_size_padded, max_seqlen_q):
     return bands[0 if max_seqlen_q <= 64 else 1 if max_seqlen_q < 4096 else 2]
 
 
+def default_query_block_m(queries_per_kv: int) -> int:
+    return max(16, next_power_of_2(queries_per_kv))
+
+
 def _decode_2d_config(configs, head_size_padded, min_tile):
     """2D decode launch: (TILE_SIZE, num_warps, num_stages) from `configs`, with
     TILE_SIZE at least `min_tile`, or None."""
@@ -146,7 +156,7 @@ def _gfx1100_split_kv_segments(head_size_padded, grid_fill, sliding_window):
     """gfx1100: next_pow2(T / (requests x KV heads)) segments, x8 for sliding
     windows >= 512, at most 128."""
     target, _ = _GFX1100_3D_CONFIGS[head_size_padded]
-    segments = triton.next_power_of_2(triton.cdiv(target, grid_fill))
+    segments = next_power_of_2(triton.cdiv(target, grid_fill))
     if sliding_window >= 512:
         segments *= 8
     return min(segments, 128)
@@ -292,7 +302,7 @@ def _store_output_td(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_seqs"])
 def kernel_unified_attention(
     # Output destination for the 2D path.  In 3D mode per-segment partials
     # go to the ``segm_*`` tensors (see bottom of signature) and
@@ -338,6 +348,8 @@ def kernel_unified_attention(
     USE_MM_PREFIX: tl.constexpr,  # bool
     MAX_MM_RANGES: tl.constexpr,  # int
     mm_prefix_range_ptr,
+    tree_rows_ptr,
+    HAS_TREE: tl.constexpr,
     rswa_prefix_lens_ptr,
     R_SWA_WINDOW: tl.constexpr,  # int
     USE_R_SWA: tl.constexpr,  # bool
@@ -406,11 +418,10 @@ def kernel_unified_attention(
     # instead of letting them override it. Default False preserves the
     # original (causal AND SW) OR mm_prefix behavior for all other models.
     MM_PREFIX_CLAMP_SW: tl.constexpr = False,
-    # 3D only: split the sliding window's tiles, not the whole sequence, into
-    # segments so every segment does useful work once seq_len exceeds the
-    # window. Enabled by the launcher for plain causal sliding windows only;
-    # ``reduce_segments`` must be launched with the same value.
+    # Use the visible window to lay out segments. The reducer must agree.
     WINDOW_SEGMENTS: tl.constexpr = False,
+    MIN_SPLIT_SEQ_LEN: tl.constexpr = 0,
+    DFLASH_WINDOW_SPLIT: tl.constexpr = False,
     # Per-token-head K/V alignment and offset of V from K (kv_tile_alignment).
     v_cache_delta: tl.int64 = 0,
     K_ALIGN: tl.constexpr = 1,
@@ -464,15 +475,24 @@ def kernel_unified_attention(
         query_start_len_ptr, seq_lens_ptr, q_block_global_idx, num_seqs, BLOCK_Q
     )
 
-    if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
+    if seq_len <= 0 or q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
         return
 
+    direct_output = False
     if IS_3D:
         segm_base_tile, tiles_per_segment, num_active_segments = split_k_segment_layout(
-            seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
+            seq_len,
+            NUM_SEGMENTS_PER_SEQ,
+            SLIDING_WINDOW,
+            TILE_SIZE,
+            WINDOW_SEGMENTS,
+            MIN_SPLIT_SEQ_LEN,
+            cur_batch_query_len if DFLASH_WINDOW_SPLIT else 1,
         )
         if segm_idx >= num_active_segments:
             return
+        if DFLASH_WINDOW_SPLIT:
+            direct_output = num_active_segments == 1
     else:
         tiles_per_segment = 0
         segm_base_tile = 0
@@ -538,6 +558,12 @@ def kernel_unified_attention(
         value_scale = tl.load(v_scale)
 
     context_len = seq_len - cur_batch_query_len
+    window_query_lo = q_block_local_idx * BLOCK_Q
+    if HAS_TREE and SLIDING_WINDOW > 0:
+        query_depth = tl.load(
+            tree_rows_ptr + 2 * query_pos + 1, mask=query_mask_0, other=16
+        )
+        window_query_lo = tl.min(query_depth, axis=0)
 
     if USE_ALIBI_SLOPES:
         alibi_slope = tl.load(
@@ -571,6 +597,7 @@ def kernel_unified_attention(
         mm_prefix_range_ptr,
         seq_idx,
         segm_base_tile_or_0=segm_base_tile,
+        window_query_lo=window_query_lo,
     )
 
     # iterate through tiles (now limited to the sliding window range)
@@ -645,8 +672,7 @@ def kernel_unified_attention(
             if MASK_V_IN_LOAD:
                 # P is 0 outside the window, but stale blocks may hold inf/NaN.
                 v_tile_mask = v_tile_mask & (
-                    context_len + q_block_local_idx * BLOCK_Q - seq_offset
-                    < SLIDING_WINDOW
+                    context_len + window_query_lo - seq_offset < SLIDING_WINDOW
                 )
             V_load = tl.load(
                 value_cache_ptr + v_offset,
@@ -676,25 +702,47 @@ def kernel_unified_attention(
             )
 
         query_abs_pos = context_len + query_pos[:, None]
-        seq_mask = compute_kv_seq_mask(
-            query_abs_pos,
-            seq_offset,
-            seq_idx,
-            seq_len,
-            mm_prefix_range_ptr,
-            SLIDING_WINDOW,
-            USE_MM_PREFIX,
-            MAX_MM_RANGES,
-            USE_CAUSAL,
-            USE_PER_SEQ_CAUSAL,
-            per_seq_causal_ptr,
-            rswa_prefix_lens_ptr,
-            R_SWA_WINDOW,
-            USE_R_SWA,
-            CHUNK_LOOKBACK,
-            CHUNK_SIZE,
-            MM_PREFIX_CLAMP_SW,
-        )
+        if HAS_TREE:
+            tail_row = seq_offset - context_len
+            seq_mask = tl.full((BLOCK_M, TILE_SIZE), True, tl.int1)
+            if SLIDING_WINDOW > 0:
+                seq_mask = query_depth[:, None] - tail_row[None, :] < SLIDING_WINDOW
+            # The tree mask only changes the last one or two tiles.
+            if (j + 1) * TILE_SIZE > context_len:
+                in_tail = (tail_row >= 0) & (tail_row < cur_batch_query_len)
+                ancestors = tl.load(
+                    tree_rows_ptr + 2 * query_pos, mask=query_mask_0, other=0
+                ).to(tl.uint32)
+                bits = (ancestors[:, None] >> (tail_row[None, :] & 15)) & 1
+                tree_visible = in_tail[None, :] & (bits != 0)
+                if SLIDING_WINDOW > 0:
+                    key_depth = tl.load(
+                        tree_rows_ptr + 2 * tail_row + 1, mask=in_tail, other=0
+                    )
+                    tree_visible = tree_visible & (
+                        query_depth[:, None] - key_depth[None, :] < SLIDING_WINDOW
+                    )
+                seq_mask = (seq_mask & (tail_row[None, :] < 0)) | tree_visible
+        else:
+            seq_mask = compute_kv_seq_mask(
+                query_abs_pos,
+                seq_offset,
+                seq_idx,
+                seq_len,
+                mm_prefix_range_ptr,
+                SLIDING_WINDOW,
+                USE_MM_PREFIX,
+                MAX_MM_RANGES,
+                USE_CAUSAL,
+                USE_PER_SEQ_CAUSAL,
+                per_seq_causal_ptr,
+                rswa_prefix_lens_ptr,
+                R_SWA_WINDOW,
+                USE_R_SWA,
+                CHUNK_LOOKBACK,
+                CHUNK_SIZE,
+                MM_PREFIX_CLAMP_SW,
+            )
 
         # S : (BLOCK_M, TILE_SIZE)
         S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
@@ -726,8 +774,7 @@ def kernel_unified_attention(
         acc = acc * alpha[:, None]
 
         if SLIDING_WINDOW and not MASK_V_IN_LOAD:
-            qpos_lo = q_block_local_idx * BLOCK_Q
-            dist = context_len + qpos_lo - seq_offset[:, None]
+            dist = context_len + window_query_lo - seq_offset[:, None]
             if USE_PER_SEQ_CAUSAL:
                 is_causal_seq = tl.load(per_seq_causal_ptr + seq_idx)
                 sw_mask_v = tl.where(
@@ -756,7 +803,7 @@ def kernel_unified_attention(
             acc += tl.dot((P * p_scale).to(V.dtype), V) / p_scale
 
     # ---- Epilogue ---------------------------------------------------------
-    if IS_3D:
+    if IS_3D and not direct_output:
         if USE_FP8_Q_DESCALE:
             acc *= value_scale
         # Store per-segment partials; finalized by ``reduce_segments``.
@@ -853,7 +900,7 @@ def kernel_unified_attention(
             )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_seqs"])
 def reduce_segments(
     output_ptr,  # [num_tokens, num_query_heads, head_size]
     segm_output_ptr,
@@ -880,6 +927,8 @@ def reduce_segments(
     # produced with (see kernel_unified_attention).
     WINDOW_SEGMENTS: tl.constexpr = False,
     SLIDING_WINDOW: tl.constexpr = 0,
+    MIN_SPLIT_SEQ_LEN: tl.constexpr = 0,
+    DFLASH_WINDOW_SPLIT: tl.constexpr = False,
 ):
     query_token_idx = tl.program_id(0)
     query_head_idx = tl.program_id(1)
@@ -896,11 +945,27 @@ def reduce_segments(
     seq_len = tl.load(seq_lens_ptr + seq_idx)
     if seq_len <= 0:
         return
+    if DFLASH_WINDOW_SPLIT and seq_len < MIN_SPLIT_SEQ_LEN:
+        return
+
+    query_len = 1
+    if DFLASH_WINDOW_SPLIT:
+        query_len = tl.load(query_start_len_ptr + seq_idx + 1) - tl.load(
+            query_start_len_ptr + seq_idx
+        )
 
     # number of segments for this particular sequence
     _, _, act_num_segments = split_k_segment_layout(
-        seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
+        seq_len,
+        NUM_SEGMENTS_PER_SEQ,
+        SLIDING_WINDOW,
+        TILE_SIZE,
+        WINDOW_SEGMENTS,
+        MIN_SPLIT_SEQ_LEN,
+        query_len,
     )
+    if DFLASH_WINDOW_SPLIT and act_num_segments == 1:
+        return
 
     # create masks for subsequent loads
     segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
@@ -1213,14 +1278,21 @@ def unified_attention(
     # Default False keeps the original behavior for every other model.
     mm_prefix_clamp_sliding_window: bool = False,
     # Split only the sliding window's tiles into the 3D segments (see
-    # WINDOW_SEGMENTS). Takes effect only for plain causal sliding windows;
-    # False forces the whole-sequence split (for testing and A/B runs).
+    # WINDOW_SEGMENTS). False forces the whole-sequence split.
     window_aware_segments: bool = True,
+    tree_rows: torch.Tensor | None = None,
 ):
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
     use_causal = bool(causal) if not use_per_seq_causal else True
     per_seq_causal_ptr = causal if use_per_seq_causal else None
+    if tree_rows is not None:
+        assert q.shape[0] == max_seqlen_q == 16 and seqused_k.numel() == 1
+        assert tree_rows.shape == (16, 2) and tree_rows.dtype == torch.int32
+        assert tree_rows.is_contiguous() and tree_rows.device == q.device
+        assert use_causal and not use_per_seq_causal and rswa_prefix_lens is None
+        assert not use_td and kv_quant_mode == KVQuantMode.NONE
+        assert chunk_lookback < 0 and mm_prefix_range is None
 
     # Sub-byte packed mode (INT4) needs a bespoke kernel (split-dot +
     # sub-byte unpack); everything else goes through the core kernel below.
@@ -1297,11 +1369,9 @@ def unified_attention(
     num_kv_heads = k.shape[2]
     num_queries_per_kv = num_query_heads // num_kv_heads
     head_size = q.shape[2]
-    head_size_padded = triton.next_power_of_2(head_size)
+    head_size_padded = next_power_of_2(head_size)
 
-    BLOCK_M = (
-        16 if num_queries_per_kv <= 16 else triton.next_power_of_2(num_queries_per_kv)
-    )
+    BLOCK_M = default_query_block_m(num_queries_per_kv)
     BLOCK_Q = BLOCK_M // num_queries_per_kv
 
     # Tuned launch parameters; ``None`` lets Triton pick its defaults.
@@ -1468,12 +1538,18 @@ def unified_attention(
     ):
         seq_threshold_3D = max(1, seq_threshold_3D // 2)
 
+    dflash_3d = (
+        not use_causal
+        and envs.VLLM_ROCM_GLIMMER_DFLASH_TRITON_3D_ATTN
+        and current_platform.is_rocm()
+        and num_seqs == 1
+    )
+    max_query_len_3d = MAX_DFLASH_3D_QUERY_LEN if dflash_3d else MAX_3D_QUERY_LEN
     # Launch the 2D kernel if
     # 1. No split-K threshold or scratch buffers, or the scratch has fewer
     #    rows than query tokens, or
-    # 2. max_seqlen_q > 1 and either it exceeds MAX_3D_QUERY_LEN, masking is
-    #    non-causal, per-sequence causal, or mm-prefix, or the tuned
-    #    large-head path applies, or
+    # 2. The query exceeds the split-K limit, or a multi-token query uses
+    #    unsupported masking or the tuned large-head path, or
     # 3. The number of Q blocks exceeds seq_threshold_3D, or
     # 4. Batch invariance is enabled
     use_3d = not (
@@ -1482,11 +1558,11 @@ def unified_attention(
         or softmax_segm_output is None
         or softmax_segm_max is None
         or softmax_segm_expsum is None
+        or max_seqlen_q > max_query_len_3d
         or (
             max_seqlen_q > 1
             and (
-                max_seqlen_q > MAX_3D_QUERY_LEN
-                or not use_causal
+                (not use_causal and not dflash_3d)
                 or use_per_seq_causal
                 or use_mm_prefix
                 or tuned_large_head
@@ -1632,22 +1708,28 @@ def unified_attention(
                 if config is not None:
                     TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config
 
-    # With a sliding window, splitting the whole sequence into segments leaves
-    # most of them outside the window once seq_len exceeds it. For a plain
-    # causal window and one query token per sequence (what
-    # split_k_segment_layout assumes), split only the window's tiles
-    # instead. Every other case keeps the whole-sequence split.
+    min_split_seq_len = _DFLASH_MIN_SPLIT_SEQ_LEN if use_3d and dflash_3d else 0
+    if min_split_seq_len and (max_seqlen_q > 1 or not (is_gfx1100 or is_gfx1201)):
+        # Match the non-causal 2D tile width for short and partial KV tiles.
+        TILE_SIZE_DECODE = TILE_SIZE_PREFILL
+
+    # Split only tiles visible to at least one query in a plain sliding window.
     window_segments = (
         use_3d
         and window_aware_segments
-        and max_seqlen_q == 1
         and sliding_window_val > 0
         and chunk_lookback < 0
-        and use_causal
+        and (dflash_3d or (max_seqlen_q == 1 and use_causal))
         and not use_per_seq_causal
         and not use_mm_prefix
         and not use_rswa
     )
+    dflash_window_split = window_segments and dflash_3d
+    if dflash_window_split:
+        # Keep short contexts on the producer's direct-output path. For longer
+        # ones the bounded window needs fewer partials than full attention.
+        min_split_seq_len = max(min_split_seq_len, 2 * sliding_window_val)
+        num_par_softmax_segments = min(num_par_softmax_segments, 16)
     # The kernel signature is the same for 2D and 3D — only the launch
     # grid + a handful of constexpr toggles differ.  Per-token-head scale
     # caches and their strides are passed as ``None`` when the
@@ -1755,6 +1837,8 @@ def unified_attention(
         USE_MM_PREFIX=use_mm_prefix,
         MAX_MM_RANGES=max_mm_ranges,
         mm_prefix_range_ptr=mm_prefix_range,
+        tree_rows_ptr=tree_rows,
+        HAS_TREE=tree_rows is not None,
         rswa_prefix_lens_ptr=rswa_prefix_lens if use_rswa else seqused_k,
         R_SWA_WINDOW=rswa_window or 0,
         USE_R_SWA=use_rswa,
@@ -1779,6 +1863,8 @@ def unified_attention(
         NUM_SEGMENTS_PER_SEQ=num_segments,
         USE_FP8=output_scale is not None,
         IS_3D=use_3d,
+        MIN_SPLIT_SEQ_LEN=min_split_seq_len,
+        DFLASH_WINDOW_SPLIT=dflash_window_split,
         KV_QUANT_MODE=kv_quant_mode,
         Q_IS_FP8=(q.dtype == current_platform.fp8_dtype()),
         CHUNK_LOOKBACK=chunk_lookback,
@@ -1794,6 +1880,15 @@ def unified_attention(
     )
 
     if use_3d:
+        global _logged_dflash_3d
+        if dflash_3d and not _logged_dflash_3d:
+            logger.info_once(
+                "Glimmer DFlash2 Triton 3D split-K attention active "
+                "(segments=%d, max_q=%d).",
+                num_segments,
+                MAX_DFLASH_3D_QUERY_LEN,
+            )
+            _logged_dflash_3d = True
         reduce_segments[(q.shape[0], num_query_heads)](
             output_ptr=out,
             segm_output_ptr=softmax_segm_output,
@@ -1814,5 +1909,7 @@ def unified_attention(
             NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
             WINDOW_SEGMENTS=window_segments,
             SLIDING_WINDOW=sliding_window_val if window_segments else 0,
+            MIN_SPLIT_SEQ_LEN=min_split_seq_len,
+            DFLASH_WINDOW_SPLIT=dflash_window_split,
             USE_FP8=output_scale is not None,
         )

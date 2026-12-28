@@ -40,6 +40,12 @@ requires_gfx115x_or_rdna4 = pytest.mark.skipif(
 _CONFIG_ENTRY = re.compile(r"^\s*\{([\w:, ]+)\},$")
 
 
+def _glimmer_entry(kind: str, entry: list[str]) -> bool:
+    """Behind VLLM_ROCM_RDNA_ATTN_GLIMMER (hip.glimmer_build)."""
+    long_decode = kind.startswith("decode") and int(entry[4]) > hip.MAX_M
+    return int(entry[3]) == hip.GLIMMER_WINDOW or long_decode
+
+
 @pytest.mark.parametrize(
     "kind, shape_fields",
     [("decode", 7), ("decode_batch", 7), ("prefill", 6), ("prefill_batch", 5)],
@@ -56,7 +62,13 @@ def test_family_configs_cover_the_same_shapes(kind, shape_fields):
                 for m in map(_CONFIG_ENTRY.match, table.split("\n"))
                 if m
             ]
-            shapes[name[1]] = {tuple(e[:shape_fields]) for e in entries}
+            shapes[name[1]] = {
+                tuple(e[:shape_fields])
+                for e in entries
+                if not _glimmer_entry(kind, e)
+            }
+    # gfx1100's tables hold Muse Glimmer's shapes only.
+    shapes.pop("Gfx1100")
     assert shapes["Gfx1151"]
     assert shapes["Gfx1151"] == shapes["Gfx1150"] == shapes["Gfx1201"]
 

@@ -148,7 +148,269 @@ if TYPE_CHECKING:
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
+    VLLM_ROCM_AITER_MXFP4_ASM_ONLY: bool = False
     VLLM_ROCM_USE_AITER: bool = False
+    # Muse Glimmer / ROCm campaign switches (sorted alphabetically, default-OFF).
+    VLLM_GLIMMER_BATCHED_TREE: bool = False
+    VLLM_GLIMMER_BATCHED_TREE_BUDGET: int = 0
+    VLLM_GLIMMER_BATCHED_TREE_DYNAMIC_BUDGET: bool = False
+    VLLM_GLIMMER_BATCHED_TREE_MAX_REQS: int = 0
+    VLLM_GLIMMER_SAMPLED_TREE: bool = False
+    VLLM_GLIMMER_SAMPLED_TREE_RNG_COUPLE: bool = False
+    VLLM_GLIMMER_SAMPLED_TREE_RNG_MAX_DEPTH: str = ""
+    VLLM_GLIMMER_SAMPLED_TREE_RNG_MODE: str = ""
+    VLLM_GLIMMER_SAMPLED_TREE_RNG_SCALE: str = ""
+    VLLM_GLIMMER_SAMPLED_TREE_TRUST_SCALE: str = ""
+    VLLM_GLIMMER_SAMPLED_TREE_ZE_BETA: str = ""
+    VLLM_GLIMMER_TREE_DRAFT: bool = False
+    VLLM_GLIMMER_TREE_DRAFT_SINGLETON: bool = False
+    VLLM_GLIMMER_TREE_DRAFT_TP: bool = False
+    VLLM_GLIMMER_WARMUP_THINKING_BUDGET: bool = False
+    VLLM_ROCM_GLIMMER_BATCHED_COMPACT: bool = False
+    VLLM_ROCM_GLIMMER_BATCH_VERIFY: bool = False
+    VLLM_ROCM_GLIMMER_BF16_AITER_SWIGLU: bool = False
+    VLLM_ROCM_GLIMMER_BF16_MATCH_VERIFY_ROWS: bool = False
+    VLLM_ROCM_GLIMMER_CDNA_DRAFTER_FUSED_QKNORM_ROPE_KV: bool = False
+    VLLM_ROCM_GLIMMER_DFLASH_AITER_TOPK: bool = False
+    VLLM_ROCM_GLIMMER_DFLASH_FUSED_KV_ONLY: bool = False
+    VLLM_ROCM_GLIMMER_DFLASH_NARROW_SELECTOR: bool = False
+    VLLM_ROCM_GLIMMER_DFLASH_TRITON_3D_ATTN: bool = False
+    VLLM_ROCM_GLIMMER_DRAFTER_LARGEM: bool = False
+    VLLM_ROCM_GLIMMER_FAST_BOUNDARY_NORMS: bool = False
+    VLLM_ROCM_GLIMMER_FAST_NORMS: bool = False
+    VLLM_ROCM_GLIMMER_FUSED_GATE_UP_SWIGLU: bool = False
+    VLLM_ROCM_GLIMMER_FUSED_SANDWICH_MXFP4_QUANT: bool = False
+    VLLM_ROCM_GLIMMER_FUSED_SILU_MXFP4_QUANT: bool = False
+    VLLM_ROCM_GLIMMER_FUSE_GATE_QUANT: bool = False
+    VLLM_ROCM_GLIMMER_FUSE_MLP: bool = False
+    VLLM_ROCM_GLIMMER_FUSE_MLP_BACKEND: Literal["flydsl", "triton"] = "flydsl"
+    VLLM_ROCM_GLIMMER_FUSE_QK_CACHE: bool = False
+    VLLM_ROCM_GLIMMER_GATE_QUANT: bool = False
+    VLLM_ROCM_GLIMMER_GFX1100_LDS_GATE_UP: bool = False
+    VLLM_ROCM_GLIMMER_GFX1100_LDS_W4A8: str | None = None
+    VLLM_ROCM_GLIMMER_GFX1100_TUNED_WMMA: bool = False
+    VLLM_ROCM_GLIMMER_GFX11_MLP_V4: bool = False
+    VLLM_ROCM_GLIMMER_GFX11_MLP_V4_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_GFX11_SWIGLU_V3: bool = False
+    VLLM_ROCM_GLIMMER_GFX11_W4A8_V3: bool = False
+    VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_ATTN: bool = False
+    VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_MIN_BATCH: int = 0
+    VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_MIN_SEQ: int = 0
+    VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_SWA_ONLY: bool = False
+    VLLM_ROCM_GLIMMER_INT4_BF16_A8_ACT: bool = False
+    VLLM_ROCM_GLIMMER_INT4_BF16_HEAD: bool = True
+    VLLM_ROCM_GLIMMER_INT4_BF16_LARGEM: bool = False
+    VLLM_ROCM_GLIMMER_INT4_BF16_MIN_M: int = 384
+    VLLM_ROCM_GLIMMER_INT4_BF16_TUNABLE_CSV: str | None = None
+    VLLM_ROCM_GLIMMER_INT4_BF16_TUNED: bool = False
+    VLLM_ROCM_GLIMMER_INT4_BF16_TUNED_CSV: str | None = None
+    VLLM_ROCM_GLIMMER_INT4_FUSE_QUANT: bool = False
+    VLLM_ROCM_GLIMMER_INT4_GATE_QUANT: str = "off"
+    VLLM_ROCM_GLIMMER_INT4_KERNELS: bool = False
+    VLLM_ROCM_GLIMMER_INT4_LARGEM: bool = False
+    VLLM_ROCM_GLIMMER_INT4_PREFILL: bool = False
+    VLLM_ROCM_GLIMMER_INT4_RDNA4_HIP_LARGEM: bool = False
+    VLLM_ROCM_GLIMMER_INT4_RDNA4_LARGEM: bool = False
+    VLLM_ROCM_GLIMMER_INT4_SILU_TILES: str = "off"
+    VLLM_ROCM_GLIMMER_INT4_TP: bool = False
+    VLLM_ROCM_GLIMMER_INT4_TUNED_TILES: bool = False
+    VLLM_ROCM_GLIMMER_INT4_TUNE_M16: bool = False
+    VLLM_ROCM_GLIMMER_JOIN_NATIVE: bool = False
+    VLLM_ROCM_GLIMMER_KARG_PRELOAD: bool = False
+    VLLM_ROCM_GLIMMER_LAST_LAYER_MLP_LOGITS_ONLY: bool = False
+    VLLM_ROCM_GLIMMER_MEDIUM_INT4_TILES: bool = False
+    VLLM_ROCM_GLIMMER_MERGE_PREFIX_FUSED_GATE: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_AITER_UNIFIED_VERIFY: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_AITER_UNIFIED_VERIFY_MIN_BATCH: int = 0
+    VLLM_ROCM_GLIMMER_MI355X_DOWN_M16_V2: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_DOWN_M16_V2_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_MI355X_EXACT_TOPK16: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_FLYDSL_MXFP4_LARGEM: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_FLYDSL_MXFP4_LARGEM_SPEC: str | None = None
+    VLLM_ROCM_GLIMMER_MI355X_FLYDSL_MXFP4_M16: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_FLYDSL_NVFP4_V2: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_FLYDSL_NVFP4_V3: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_FP4_DECODE_NORM: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_FUSED_GATE_O_PROJ: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_FUSED_GU_SILU_MXFP4_M16: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_FUSED_GU_SILU_MXFP4_M16_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_MI355X_FUSED_SANDWICH_MXFP4_V2: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_INT4_D12_LAST_LAYER: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_INT4_GATE_QUANT_FLYDSL: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_INT4_GATE_QUANT_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_S3: str = ""
+    VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_V2: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_V2_PQ: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_V2_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V3: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V3_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V4: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V4_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V5: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V5_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_MI355X_INT4_PEAK_QUANT_V3: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_INT4_PEAK_QUANT_V3_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_MI355X_INT4_SANDWICH_QUANT_FLYDSL: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_INT4_SANDWICH_QUANT_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_MI355X_NVFP4_M16_V4: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_NVFP4_M16_V4_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_MI355X_NVFP4_MIDM: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_NVFP4_MIDM_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_MI355X_NVFP4_V3_FUSED_SK_REDUCE: bool = False
+    VLLM_ROCM_GLIMMER_MI355X_NVFP4_V4_DRAFTER_M28: bool = False
+    VLLM_ROCM_GLIMMER_NVFP4_BF16_CACHE: bool = False
+    VLLM_ROCM_GLIMMER_NVFP4_BF16_MIN_M: int = 0
+    VLLM_ROCM_GLIMMER_NVFP4_BF16_TUNED_CSV: str | None = None
+    VLLM_ROCM_GLIMMER_NVFP4_BF16_TUNED_GEMM: bool = False
+    VLLM_ROCM_GLIMMER_NVFP4_BF16_TUNED_MODE: str = "cold"
+    VLLM_ROCM_GLIMMER_NVFP4_MIDM_MIN_M: int = 64
+    VLLM_ROCM_GLIMMER_NVFP4_MIDM_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_NVFP4_MIDM_V1: bool = False
+    VLLM_ROCM_GLIMMER_PRESET: str = ""
+    VLLM_ROCM_GLIMMER_PROMPT_LOOKUP: bool = False
+    VLLM_ROCM_GLIMMER_PROMPT_LOOKUP_MAX_REQS: int = 0
+    VLLM_ROCM_GLIMMER_PROMPT_LOOKUP_MIN_LEN: int = 0
+    VLLM_ROCM_GLIMMER_R9700_BW_MIDM_V1: bool = False
+    VLLM_ROCM_GLIMMER_R9700_BW_MIDM_V1_SPEC: str = "auto"
+    VLLM_ROCM_GLIMMER_R9700_DRAFTER_V4: bool = False
+    VLLM_ROCM_GLIMMER_R9700_DRAFTER_V4_SPEC: str = "auto"
+    VLLM_ROCM_GLIMMER_R9700_LARGEM_GU_V6: bool = False
+    VLLM_ROCM_GLIMMER_R9700_LARGEM_GU_V6_MODE: str = "auto"
+    VLLM_ROCM_GLIMMER_R9700_LARGEM_LIN_V6_MODE: str = "auto"
+    VLLM_ROCM_GLIMMER_R9700_LARGEM_V6: bool = False
+    VLLM_ROCM_GLIMMER_R9700_LARGEM_V6B: bool = False
+    VLLM_ROCM_GLIMMER_R9700_LARGEM_V6B_SPEC: str = "auto"
+    VLLM_ROCM_GLIMMER_R9700_MIDM_V1: bool = False
+    VLLM_ROCM_GLIMMER_R9700_MIDM_V1_SPEC: str = "auto"
+    VLLM_ROCM_GLIMMER_R9700_SPLITWAVE_GU: bool = False
+    VLLM_ROCM_GLIMMER_R9700_SPLITWAVE_GU_SPEC: str = "auto"
+    VLLM_ROCM_GLIMMER_R9700_SPLITWAVE_GU_V2: bool = False
+    VLLM_ROCM_GLIMMER_R9700_SPLITWAVE_GU_V2_SPEC: str = "auto"
+    VLLM_ROCM_GLIMMER_R9700_SWIGLU_QUANT_V5: bool = False
+    VLLM_ROCM_GLIMMER_R9700_W4A8_V5: bool = False
+    VLLM_ROCM_GLIMMER_R9700_W4A8_V5_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_RDNA4_C16_PREFILL_V4: bool = False
+    VLLM_ROCM_GLIMMER_RDNA4_FAST_LARGEM: bool = False
+    VLLM_ROCM_GLIMMER_RDNA4_IU4_SWIGLU_V3: bool = False
+    VLLM_ROCM_GLIMMER_RDNA4_K3V2_FUSED_SWIGLU: bool = False
+    VLLM_ROCM_GLIMMER_RDNA4_K3_V2: bool = False
+    VLLM_ROCM_GLIMMER_RDNA4_PIPELINED_M16: bool = False
+    VLLM_ROCM_GLIMMER_RDNA4_PIPELINED_SWIGLU: bool = False
+    VLLM_ROCM_GLIMMER_RDNA4_PREFILL_ATTN_V2: bool = False
+    VLLM_ROCM_GLIMMER_RDNA4_PREFILL_ATTN_V2_MODE: str = "auto"
+    VLLM_ROCM_GLIMMER_RDNA4_PREFILL_SWA_V2: bool = False
+    VLLM_ROCM_GLIMMER_RDNA4_W4A8_M16_V4: bool = False
+    VLLM_ROCM_GLIMMER_RDNA4_W4A8_V3: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_AR_SANDWICH_QUANT: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FAST_CONV_NORM: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FUSED_QKNORM_ROPE_KV: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FUSED_SWIGLU: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_DRAFTER_W4A16_V3: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_FLYDSL_W4A16: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_FUSED_GATE_ACT_QUANT: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_FUSED_SANDWICH_QUANT_V2: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_FUSED_SWIGLU: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_LMHEAD_W4A8_V2: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_ATTN: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_MIN_SEQ: int = 0
+    VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2_MAX_SEQS: int = 0
+    VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2_MIN_SEQ: int = 4096
+    VLLM_ROCM_GLIMMER_RDNA_TARGET_FUSED_QKNORM_ROPE_KV: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_TARGET_FUSED_QKNORM_ROPE_KV_MAX_M: int = 0
+    VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V2: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V3: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V3_13W: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V3_26W: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V3_8W: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_TP2_FUSED_SCALE_AR: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_TP2_FUSED_SWIGLU: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_TREE_DEDICATED_STREAM: bool = False
+    VLLM_ROCM_GLIMMER_RDNA_TREE_GRAPH_FIX: bool = False
+    VLLM_ROCM_GLIMMER_ROWWISE_VERIFY: bool = False
+    VLLM_ROCM_GLIMMER_ROW_ATTN: bool = False
+    VLLM_ROCM_GLIMMER_ROW_ATTN_FUSED_GATE: bool = False
+    VLLM_ROCM_GLIMMER_SKINNY_LONG_K: bool = False
+    VLLM_ROCM_GLIMMER_SKINNY_W4A16: bool = False
+    VLLM_ROCM_GLIMMER_SKIP_SINGLE_TOKEN_DRAFT_KV: bool = False
+    VLLM_ROCM_GLIMMER_SKIP_SINGLE_TOKEN_DRAFT_KV_TP: bool = False
+    VLLM_ROCM_GLIMMER_SMALL_INT4_TILES: bool = False
+    VLLM_ROCM_GLIMMER_STREAM_W4A8: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_DRAFTER_W4A16_V2: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_K2_SWIGLU_V2: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_LARGEM_FUSED_SWIGLU: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_LARGEM_W4A8_V2: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_LDS_CAP_KB: int = 0
+    VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2_MIN_SEQ: int = 16384
+    VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2_SPLITS: int = 0
+    VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2_VARIANT: str = "auto"
+    VLLM_ROCM_GLIMMER_STRIX_M64_SINGLE_LOAD: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_M64_SINGLE_LOAD_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_STRIX_MIDM_BRIDGE_V1: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_MIDM_BRIDGE_V1_SPEC: str = "auto"
+    VLLM_ROCM_GLIMMER_STRIX_MIDM_IU8_V2: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_MIDM_IU8_V2_SPEC: str = "auto"
+    VLLM_ROCM_GLIMMER_STRIX_MIDM_V1: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_MIDM_V1_SPEC: str = "auto"
+    VLLM_ROCM_GLIMMER_STRIX_PAGE64: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_PREFETCH_M16: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_PREFILL_ATTN_V2: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_PREFILL_ATTN_V2_VARIANT: str = "auto"
+    VLLM_ROCM_GLIMMER_STRIX_PREFILL_LDS: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_PREFILL_SWA_V2: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_PREFILL_W4A8_V1: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_PREFILL_W4A8_V1_SPEC: str = "auto"
+    VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2: bool = False
+    VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2_FULL_MIN_SEQ: int = 0
+    VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2_SPLITS: int = 0
+    VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2_VARIANT: str = "auto"
+    VLLM_ROCM_GLIMMER_STRIX_TILES: bool = False
+    VLLM_ROCM_GLIMMER_TILED_LONG_VERIFY: bool = False
+    VLLM_ROCM_GLIMMER_TILED_LONG_VERIFY_SPLIT_128K: int = 0
+    VLLM_ROCM_GLIMMER_TILED_LONG_VERIFY_SPLIT_32K: int = 0
+    VLLM_ROCM_GLIMMER_TP2_LOCAL_LM_HEAD: bool = False
+    VLLM_ROCM_GLIMMER_TP2_LOCAL_TOPK_LOGITS: bool = False
+    VLLM_ROCM_GLIMMER_W4A16_MODE: Literal["auto", "bf16_cache", "flydsl", "triton"] = (
+        "auto"
+    )
+    VLLM_ROCM_GLIMMER_WARMUP_MIXED: bool = False
+    VLLM_ROCM_GLIMMER_XTX_DECODE_ATTN_V3: Literal[0, 1, 2] = 0
+    VLLM_ROCM_GLIMMER_XTX_DECODE_ATTN_V3_SWA: bool = False
+    VLLM_ROCM_GLIMMER_XTX_DP2_MIDM_V2: bool = False
+    VLLM_ROCM_GLIMMER_XTX_DP2_MIDM_V2_SPEC: str = ""
+    VLLM_ROCM_GLIMMER_XTX_FUSED_SWIGLU_V2: bool = False
+    VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2: bool = False
+    VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2_MIN_SEQ: int = 16384
+    VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2_SPLITS: int = 0
+    VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2_VARIANT: str = "auto"
+    VLLM_ROCM_GLIMMER_XTX_M16_V4: bool = False
+    VLLM_ROCM_GLIMMER_XTX_M16_V4_SPEC: str = "auto"
+    VLLM_ROCM_GLIMMER_XTX_PIPELINED_SWIGLU: bool = False
+    VLLM_ROCM_GLIMMER_XTX_PIPELINED_W4A8: bool = False
+    VLLM_ROCM_GLIMMER_XTX_PREFILL_ATTN_V2: bool = False
+    VLLM_ROCM_GLIMMER_XTX_PREFILL_ATTN_V2_VARIANT: str = "auto"
+    VLLM_ROCM_GLIMMER_XTX_PREFILL_SWA_V2: bool = False
+    VLLM_ROCM_GLIMMER_XTX_PREFILL_W4A8: bool = False
+    VLLM_ROCM_GLIMMER_XTX_W4A8_V2: bool = False
+    VLLM_ROCM_ML5_GFX1201_FAST_GATHER: bool = False
+    VLLM_ROCM_RDNA_ALLREDUCE: Literal["off", "auto", "p2p", "push", "shm"] = "off"
+    VLLM_ROCM_RDNA_ALLREDUCE_FP32: bool = False
+    VLLM_ROCM_RDNA_ALLREDUCE_LARGE: bool = False
+    VLLM_ROCM_RDNA_AR_MID_MIN_BYTES: int = 65536
+    VLLM_ROCM_RDNA_ATTN_EXT: str | None = None
+    VLLM_ROCM_RDNA_ATTN_GLIMMER: bool = False
+    VLLM_ROCM_RDNA_ATTN_GLIMMER_PREFILL: bool = False
+    VLLM_ROCM_RDNA_ATTN_SCRATCH_MB: int = 64
+    VLLM_ROCM_RDNA_FAST_GATHER: bool = False
+    VLLM_ROCM_RDNA_FAST_SAMPLER: bool = False
+    VLLM_ROCM_RDNA_PAIR_REDUCE: bool = False
+    VLLM_ROCM_RDNA_TP2_LARGE_AR_OVERLAP: int = 0
+    VLLM_ROCM_RDNA_TP2_LARGE_AR_OVERLAP_BLOCKS: int = 8
+    VLLM_ROCM_RDNA_TP2_LARGE_AR_OVERLAP_MIN_M: int = 1024
+    VLLM_ROCM_RDNA_TP2_P2P_BROADCAST: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
     VLLM_ROCM_MUSE_MOE_ONLINE_QUANT: str = ""
@@ -594,6 +856,19 @@ def get_vllm_port() -> int | None:
 # --8<-- [start:env-vars-definition]
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_rdna_allreduce_env(raw: str) -> str:
+    value = raw.strip().lower()
+    if not value:
+        return "off"
+    valid = ("off", "auto", "p2p", "push", "shm")
+    if value not in valid:
+        raise ValueError(
+            f"Invalid value '{raw}' for VLLM_ROCM_RDNA_ALLREDUCE. "
+            f"Valid options are: {list(valid)} (or empty string for 'off')."
+        )
+    return value
 
 
 def _use_rust_frontend() -> bool | None:
@@ -1379,10 +1654,1092 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_RESIDUAL_SP_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "1024")
     ),
+    "VLLM_ROCM_AITER_MXFP4_ASM_ONLY": lambda: (
+        os.getenv("VLLM_ROCM_AITER_MXFP4_ASM_ONLY", "0") == "1"
+    ),
     # Disable aiter ops unless specifically enabled.
     # Acts as a parent switch to enable the rest of the other operations.
     "VLLM_ROCM_USE_AITER": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER", "False").lower() in ("true", "1")
+    ),
+    # ================== Muse Glimmer / ROCm Campaign Switches ==================
+    # Keep alphabetically sorted and default-OFF so other GPUs stay untouched.
+    "VLLM_GLIMMER_BATCHED_TREE": lambda: (
+        os.getenv("VLLM_GLIMMER_BATCHED_TREE", "0").lower() in ("true", "1")
+    ),
+    # Optional fixed shared row budget for dynamic batched trees (32, 48, or 64;
+    # 0 = ZINC Size.choose() automatic rate-optimal selection across 16/32/48/64).
+    "VLLM_GLIMMER_BATCHED_TREE_BUDGET": lambda: max(
+        0, int(os.getenv("VLLM_GLIMMER_BATCHED_TREE_BUDGET", "0"))
+    ),
+    # Enable dynamic confidence-weighted row allocation across concurrent
+    # requests sharing <= 64 verify rows (MIT ZINC draft_tree.zig). Default OFF.
+    "VLLM_GLIMMER_BATCHED_TREE_DYNAMIC_BUDGET": lambda: (
+        os.getenv("VLLM_GLIMMER_BATCHED_TREE_DYNAMIC_BUDGET", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_GLIMMER_BATCHED_TREE_MAX_REQS": lambda: max(
+        0, int(os.getenv("VLLM_GLIMMER_BATCHED_TREE_MAX_REQS", "0"))
+    ),
+    "VLLM_GLIMMER_SAMPLED_TREE": lambda: (
+        os.getenv("VLLM_GLIMMER_SAMPLED_TREE", "0").lower() in ("true", "1")
+    ),
+    "VLLM_GLIMMER_SAMPLED_TREE_RNG_COUPLE": lambda: (
+        os.getenv("VLLM_GLIMMER_SAMPLED_TREE_RNG_COUPLE", "0").lower() in ("true", "1")
+    ),
+    "VLLM_GLIMMER_SAMPLED_TREE_RNG_MAX_DEPTH": lambda: os.getenv(
+        "VLLM_GLIMMER_SAMPLED_TREE_RNG_MAX_DEPTH", ""
+    ),
+    "VLLM_GLIMMER_SAMPLED_TREE_RNG_MODE": lambda: os.getenv(
+        "VLLM_GLIMMER_SAMPLED_TREE_RNG_MODE", ""
+    ),
+    "VLLM_GLIMMER_SAMPLED_TREE_RNG_SCALE": lambda: os.getenv(
+        "VLLM_GLIMMER_SAMPLED_TREE_RNG_SCALE", ""
+    ),
+    "VLLM_GLIMMER_SAMPLED_TREE_TRUST_SCALE": lambda: os.getenv(
+        "VLLM_GLIMMER_SAMPLED_TREE_TRUST_SCALE", ""
+    ),
+    "VLLM_GLIMMER_SAMPLED_TREE_ZE_BETA": lambda: os.getenv(
+        "VLLM_GLIMMER_SAMPLED_TREE_ZE_BETA", ""
+    ),
+    "VLLM_GLIMMER_TREE_DRAFT": lambda: os.getenv("VLLM_GLIMMER_TREE_DRAFT", "0") == "1",
+    "VLLM_GLIMMER_TREE_DRAFT_SINGLETON": lambda: (
+        os.getenv("VLLM_GLIMMER_TREE_DRAFT_SINGLETON", "0") == "1"
+    ),
+    "VLLM_GLIMMER_TREE_DRAFT_TP": lambda: (
+        os.getenv("VLLM_GLIMMER_TREE_DRAFT_TP", "0") == "1"
+    ),
+    "VLLM_GLIMMER_WARMUP_THINKING_BUDGET": lambda: (
+        os.getenv("VLLM_GLIMMER_WARMUP_THINKING_BUDGET", "0") == "1"
+    ),
+    # 1-launch batched FlyDSL tree KV + hidden compaction on gfx950.
+    "VLLM_ROCM_GLIMMER_BATCHED_COMPACT": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_BATCHED_COMPACT", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_BATCH_VERIFY": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_BATCH_VERIFY", "0") == "1"
+    ),
+    # Dispatch large contiguous BF16 prefill SwiGLU (M >= 8192) to AITER
+    # silu_and_mul on ROCm (verified in mi-g7-51: 26,270 / 25,400 input tok/s).
+    "VLLM_ROCM_GLIMMER_BF16_AITER_SWIGLU": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_BF16_AITER_SWIGLU", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_BF16_MATCH_VERIFY_ROWS": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_BF16_MATCH_VERIFY_ROWS", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_CDNA_DRAFTER_FUSED_QKNORM_ROPE_KV": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_CDNA_DRAFTER_FUSED_QKNORM_ROPE_KV", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_DFLASH_AITER_TOPK": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_DFLASH_AITER_TOPK", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_DFLASH_FUSED_KV_ONLY": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_DFLASH_FUSED_KV_ONLY", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_DFLASH_NARROW_SELECTOR": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_DFLASH_NARROW_SELECTOR", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_DFLASH_TRITON_3D_ATTN": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_DFLASH_TRITON_3D_ATTN", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_DRAFTER_LARGEM": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_DRAFTER_LARGEM", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_FAST_BOUNDARY_NORMS": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_FAST_BOUNDARY_NORMS", "0") == "1"
+    ),
+    # Issue every norm/residual/weight load in a single wave before the first
+    # reduction in fuse_mlp_flydsl (gfx1100/gfx1151/gfx1201).
+    "VLLM_ROCM_GLIMMER_FAST_NORMS": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_FAST_NORMS", "0").lower() in ("true", "1")
+    ),
+    # Fuse SwiGLU and tile peak reduction inside gfx950 W4A8 gate_up_proj matmul.
+    "VLLM_ROCM_GLIMMER_FUSED_GATE_UP_SWIGLU": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_FUSED_GATE_UP_SWIGLU", "0").lower()
+        in ("true", "1")
+    ),
+    # Fuse Glimmer pre-MLP sandwich norm + block-32 MXFP4 quant on gfx950 (FlyDSL).
+    "VLLM_ROCM_GLIMMER_FUSED_SANDWICH_MXFP4_QUANT": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_FUSED_SANDWICH_MXFP4_QUANT", "0").lower()
+        in ("true", "1")
+    ),
+    # Fuse Glimmer SiLU-and-mul + block-32 MXFP4 quant on gfx950 (FlyDSL).
+    "VLLM_ROCM_GLIMMER_FUSED_SILU_MXFP4_QUANT": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_FUSED_SILU_MXFP4_QUANT", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_FUSE_GATE_QUANT": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_FUSE_GATE_QUANT", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_FUSE_MLP": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_FUSE_MLP", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_FUSE_MLP_BACKEND": env_with_choices(
+        "VLLM_ROCM_GLIMMER_FUSE_MLP_BACKEND", "flydsl", ["flydsl", "triton"]
+    ),
+    "VLLM_ROCM_GLIMMER_FUSE_QK_CACHE": lambda: bool(
+        int(os.getenv("VLLM_ROCM_GLIMMER_FUSE_QK_CACHE", "0"))
+    ),
+    "VLLM_ROCM_GLIMMER_GATE_QUANT": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_GATE_QUANT", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_GFX1100_LDS_GATE_UP": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_GFX1100_LDS_GATE_UP", "0") == "1"
+    ),
+    # Optional absolute path to an experimental gfx1100 LDS W4A8 library.
+    "VLLM_ROCM_GLIMMER_GFX1100_LDS_W4A8": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_GFX1100_LDS_W4A8"
+    ),
+    "VLLM_ROCM_GLIMMER_GFX1100_TUNED_WMMA": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_GFX1100_TUNED_WMMA", "0") == "1"
+    ),
+    # Native FlyDSL 0.5.5 ultra-BW GFX11 MLP v4 (gfx1151/gfx1100) kernels.
+    "VLLM_ROCM_GLIMMER_GFX11_MLP_V4": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_GFX11_MLP_V4", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_GFX11_MLP_V4_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_GFX11_MLP_V4_SPEC", ""
+    ),
+    # Native FlyDSL v3 fused gate+up W4A8 SwiGLU + quant for gfx1151/gfx1100
+    # (M=1..16 persistent N-panel + M=32..2048 double-buffered A+B LDS iu4).
+    "VLLM_ROCM_GLIMMER_GFX11_SWIGLU_V3": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_GFX11_SWIGLU_V3", "0").lower() in ("true", "1")
+    ),
+    # Native FlyDSL v3 W4A8 & extended W4A16 kernels for gfx1151/gfx1100
+    # (M=1..16 persistent N-panel + M=32..2048 2D A+B LDS iu4 + MALL swizzle).
+    "VLLM_ROCM_GLIMMER_GFX11_W4A8_V3": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_GFX11_W4A8_V3", "0").lower() in ("true", "1")
+    ),
+    # Native FlyDSL Wave64 shared-KV verify attention on MI355X (gfx950).
+    # Default OFF.
+    "VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_ATTN": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_ATTN", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_MIN_BATCH": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_MIN_BATCH", "0")
+    ),
+    "VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_MIN_SEQ": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_MIN_SEQ", "0")
+    ),
+    "VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_SWA_ONLY": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_SWA_ONLY", "0") == "1"
+    ),
+    # Enforce Meta fractional_q4 per-token symmetric INT8 activation quantization
+    # on cached BF16 fallback paths (lm_head / QKV M>=2048 when BF16 cache runs).
+    "VLLM_ROCM_GLIMMER_INT4_BF16_A8_ACT": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_BF16_A8_ACT", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_BF16_HEAD": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_BF16_HEAD", "1") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_BF16_LARGEM": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_BF16_LARGEM", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_BF16_MIN_M": lambda: max(
+        1, int(os.getenv("VLLM_ROCM_GLIMMER_INT4_BF16_MIN_M", "384"))
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_BF16_TUNABLE_CSV": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_INT4_BF16_TUNABLE_CSV"
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_BF16_TUNED": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_BF16_TUNED", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_BF16_TUNED_CSV": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_INT4_BF16_TUNED_CSV"
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_FUSE_QUANT": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_FUSE_QUANT", "False").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_GATE_QUANT": env_with_choices(
+        "VLLM_ROCM_GLIMMER_INT4_GATE_QUANT", "off", ["off", "triton", "flydsl"]
+    ),
+    # Muse Glimmer INT4 on ROCm: run the linear layers on the GPU family's own
+    # kernels instead of the slow PyTorch reference.
+    "VLLM_ROCM_GLIMMER_INT4_KERNELS": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_KERNELS", "False").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_LARGEM": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_LARGEM", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_PREFILL": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_PREFILL", "False").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_RDNA4_HIP_LARGEM": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_RDNA4_HIP_LARGEM", "0") == "1"
+    ),
+    # Use the verified 128-column tile on the gfx1201 Glimmer INT4 LM head.
+    "VLLM_ROCM_GLIMMER_INT4_RDNA4_LARGEM": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_RDNA4_LARGEM", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_SILU_TILES": env_with_choices(
+        "VLLM_ROCM_GLIMMER_INT4_SILU_TILES", "off", ["off", "triton", "flydsl"]
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_TP": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_TP", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_TUNED_TILES": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_TUNED_TILES", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_INT4_TUNE_M16": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_TUNE_M16", "0") == "1"
+    ),
+    # Permit native mixed attention and short prompts on XTX Glimmer.
+    "VLLM_ROCM_GLIMMER_JOIN_NATIVE": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_JOIN_NATIVE", "0") == "1"
+    ),
+    # Preload kernel arguments of gfx950 Glimmer FlyDSL kernels into user SGPRs.
+    "VLLM_ROCM_GLIMMER_KARG_PRELOAD": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_KARG_PRELOAD", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_LAST_LAYER_MLP_LOGITS_ONLY": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_LAST_LAYER_MLP_LOGITS_ONLY", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_MEDIUM_INT4_TILES": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MEDIUM_INT4_TILES", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MERGE_PREFIX_FUSED_GATE": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MERGE_PREFIX_FUSED_GATE", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_AITER_UNIFIED_VERIFY": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_AITER_UNIFIED_VERIFY", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_AITER_UNIFIED_VERIFY_MIN_BATCH": lambda: max(
+        0,
+        int(
+            os.getenv(
+                "VLLM_ROCM_GLIMMER_MI355X_AITER_UNIFIED_VERIFY_MIN_BATCH", "0"
+            )
+        ),
+    ),
+    # Ultra-BW dma==0 deep-lookahead MXFP4 down_proj M=1..32 v2 on gfx950 (FlyDSL).
+    "VLLM_ROCM_GLIMMER_MI355X_DOWN_M16_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_DOWN_M16_V2", "0").lower() in ("true", "1")
+    ),
+    # Optional per-M-bucket override spec for MI355X MXFP4 down_proj M=1..32 v2.
+    "VLLM_ROCM_GLIMMER_MI355X_DOWN_M16_V2_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_MI355X_DOWN_M16_V2_SPEC", ""
+    ),
+    # Exact full-vocab 2-stage sharded FlyDSL Top-16 for small rows (M=1..32) on gfx950.
+    "VLLM_ROCM_GLIMMER_MI355X_EXACT_TOPK16": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_EXACT_TOPK16", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_FLYDSL_MXFP4_LARGEM": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_FLYDSL_MXFP4_LARGEM", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_FLYDSL_MXFP4_LARGEM_SPEC": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_FLYDSL_MXFP4_LARGEM_SPEC")
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_FLYDSL_MXFP4_M16": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_FLYDSL_MXFP4_M16", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_FLYDSL_NVFP4_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_FLYDSL_NVFP4_V2", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_FLYDSL_NVFP4_V3": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_FLYDSL_NVFP4_V3", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_FP4_DECODE_NORM": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_FP4_DECODE_NORM", "0") == "1"
+    ),
+    # Fused apply_packed_gate + NVFP4 W4A16 o_proj (M=1..32) on gfx950 (FlyDSL).
+    "VLLM_ROCM_GLIMMER_MI355X_FUSED_GATE_O_PROJ": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_FUSED_GATE_O_PROJ", "0").lower()
+        in ("true", "1")
+    ),
+    # Fused dma==0 gate_up + SiLU*up + MXFP4 quant v2 (M=1..32) on gfx950 (FlyDSL).
+    "VLLM_ROCM_GLIMMER_MI355X_FUSED_GU_SILU_MXFP4_M16": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_FUSED_GU_SILU_MXFP4_M16", "0").lower()
+        in ("true", "1")
+    ),
+    # Optional per-M-bucket override spec for MI355X fused gate_up+SiLU+MXFP4 v2.
+    "VLLM_ROCM_GLIMMER_MI355X_FUSED_GU_SILU_MXFP4_M16_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_MI355X_FUSED_GU_SILU_MXFP4_M16_SPEC", ""
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_FUSED_SANDWICH_MXFP4_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_FUSED_SANDWICH_MXFP4_V2", "0") == "1"
+    ),
+    # Bit-exact slab-pruned D12 final-layer MLP on MI355X INT4 prefill (gfx950).
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_D12_LAST_LAYER": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_INT4_D12_LAST_LAYER", "0").lower()
+        in ("true", "1")
+    ),
+    # FlyDSL LUT-free coalesced multi-row gate_quant (K=4096) on gfx950.
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_GATE_QUANT_FLYDSL": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_INT4_GATE_QUANT_FLYDSL", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_GATE_QUANT_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_MI355X_INT4_GATE_QUANT_SPEC", ""
+    ),
+    # FlyDSL 5.0-POPS High-M INT4/I8 GEMM+SwiGLU on gfx950 (M=384..16384).
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_S3": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_S3", ""
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_SPEC", ""
+    ),
+    # FlyDSL 5.0-POPS High-M INT4/I8 V2 (4-wave Direct-B + A-LDS, full-256-group
+    # INT32 accum, M=128..65536 including M=256, QKV M>=2048, and lm_head).
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_V2", "0") == "1"
+    ),
+    # Enable coalesced peak_quant_v2 activation quantizer for High-M INT4/I8 V2/D4.
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_V2_PQ": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_V2_PQ", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_V2_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_MI355X_INT4_HIGHM_I8_V2_SPEC", ""
+    ),
+    # FlyDSL 5.0-POPS Mid-M INT4/I8 V3 (M=224..640 decode: native 32x32x32_i8
+    # packed-u4 + exact FP32 ExecuTorch prologue & low-barrier 16x16x64_i8 B-LDS).
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V3": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V3", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V3_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V3_SPEC", ""
+    ),
+    # FlyDSL Design 4 Mid-M INT4/I8 V4 (8-wave zero-overflow ping-pong + lock-free
+    # 256-CU persistent Stream-K for gu/dn/qkv/o at M=224..1024 on gfx950).
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V4": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V4", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V4_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V4_SPEC", ""
+    ),
+    # FlyDSL Design 5 Mid-M INT4/I8 V5 (4-wave 2-3 WG/CU multi-WG burst32/16 +
+    # 8-wave zero-wave-tail 192x128h/192x256 & burst32 for M=224..640 on gfx950).
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V5": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V5", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V5_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_MI355X_INT4_MIDM_V5_SPEC", ""
+    ),
+    # Sub-tile double-buffered coalesced peak_quant_v3 (K=19968) on gfx950.
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_PEAK_QUANT_V3": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_INT4_PEAK_QUANT_V3", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_PEAK_QUANT_V3_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_MI355X_INT4_PEAK_QUANT_V3_SPEC", ""
+    ),
+    # FlyDSL coalesced multi-row _sandwich_quant (K=6656) on gfx950.
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_SANDWICH_QUANT_FLYDSL": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_INT4_SANDWICH_QUANT_FLYDSL", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_MI355X_INT4_SANDWICH_QUANT_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_MI355X_INT4_SANDWICH_QUANT_SPEC", ""
+    ),
+    # Ultra-BW 1-pass (sk=1, dma=0) NVFP4 W4A16 v4 (M=1..32) on gfx950 (FlyDSL).
+    "VLLM_ROCM_GLIMMER_MI355X_NVFP4_M16_V4": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_NVFP4_M16_V4", "0").lower() in ("true", "1")
+    ),
+    # Optional per-shape/bucket override spec for MI355X 1-pass NVFP4 v4.
+    "VLLM_ROCM_GLIMMER_MI355X_NVFP4_M16_V4_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_MI355X_NVFP4_M16_V4_SPEC", ""
+    ),
+    # Direct-NVFP4 W4A16 Mid-M (M=33..512) preshuffled FlyDSL GEMM on gfx950.
+    "VLLM_ROCM_GLIMMER_MI355X_NVFP4_MIDM": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_NVFP4_MIDM", "0").lower() in ("true", "1")
+    ),
+    # Optional per-shape/M-range override spec for MI355X NVFP4 Mid-M GEMM.
+    "VLLM_ROCM_GLIMMER_MI355X_NVFP4_MIDM_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_MI355X_NVFP4_MIDM_SPEC", ""
+    ),
+    # In-kernel deterministic last-split-K epilogue for NVFP4 v3 on gfx950.
+    "VLLM_ROCM_GLIMMER_MI355X_NVFP4_V3_FUSED_SK_REDUCE": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_NVFP4_V3_FUSED_SK_REDUCE", "0").lower()
+        in ("true", "1")
+    ),
+    # Additive exact-M M=28 & M=15 lm_head pins in NVFP4 m16 v4 on gfx950.
+    "VLLM_ROCM_GLIMMER_MI355X_NVFP4_V4_DRAFTER_M28": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_MI355X_NVFP4_V4_DRAFTER_M28", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_NVFP4_BF16_CACHE": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_NVFP4_BF16_CACHE", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_NVFP4_BF16_MIN_M": lambda: max(
+        0, int(os.getenv("VLLM_ROCM_GLIMMER_NVFP4_BF16_MIN_M", "0"))
+    ),
+    # Optional CSV override for MI355X NVFP4 cached-BF16 tuned hipBLASLt GEMMs.
+    "VLLM_ROCM_GLIMMER_NVFP4_BF16_TUNED_CSV": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_NVFP4_BF16_TUNED_CSV") or None
+    ),
+    # Enable alpha-aware lossless mid-M hipBLASLt GEMMs on MI355X NVFP4 BF16 cache.
+    "VLLM_ROCM_GLIMMER_NVFP4_BF16_TUNED_GEMM": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_NVFP4_BF16_TUNED_GEMM", "0").strip().lower()
+        in ("true", "1")
+    ),
+    # Solution selection mode for NVFP4 BF16 tuned hipBLASLt CSV: "cold" | "warm".
+    "VLLM_ROCM_GLIMMER_NVFP4_BF16_TUNED_MODE": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_NVFP4_BF16_TUNED_MODE", "cold"
+    ).strip().lower(),
+    # Minimum row count M for NVFP4 Mid-M dispatch (default 64; e.g. 40, 48, 64).
+    "VLLM_ROCM_GLIMMER_NVFP4_MIDM_MIN_M": lambda: max(
+        1, int(os.getenv("VLLM_ROCM_GLIMMER_NVFP4_MIDM_MIN_M", "64"))
+    ),
+    # Optional per-shape/M-range override spec for NVFP4 Mid-M v1.
+    "VLLM_ROCM_GLIMMER_NVFP4_MIDM_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_NVFP4_MIDM_SPEC", ""
+    ),
+    # Direct-NVFP4 W4A16 Mid-M v1 (M=40..512 silicon-pinned winners on gfx950).
+    "VLLM_ROCM_GLIMMER_NVFP4_MIDM_V1": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_NVFP4_MIDM_V1", "0").lower() in ("true", "1")
+    ),
+    # Optional single-switch chip preset for Muse Glimmer 1.5 ROCm stacks
+    # (mi355x_fp4, mi355x_int4, mi355x_bf16, r9700_tp1, r9700_tp2, xtx_tp1,
+    # xtx_tp2, strix). Empty string (default) leaves all switches default-OFF;
+    # explicit environment variables always override preset defaults.
+    "VLLM_ROCM_GLIMMER_PRESET": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_PRESET", ""
+    ).strip(),
+    # Opt-in verified prompt/history suffix lookup cascade before DFlash2
+    # drafting (adapted from MIT-licensed ZINC #335 LongCopies). On copy hits,
+    # syncs drafter context KV via propose(num_speculative_tokens=0) and feeds
+    # the copied chain into target verification. Default OFF.
+    "VLLM_ROCM_GLIMMER_PROMPT_LOOKUP": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_PROMPT_LOOKUP", "0").lower() in ("true", "1")
+    ),
+    # Max active requests per step eligible for prompt lookup cascade (<=0 uses
+    # default 2, matching ZINC).
+    "VLLM_ROCM_GLIMMER_PROMPT_LOOKUP_MAX_REQS": lambda: max(
+        0, int(os.getenv("VLLM_ROCM_GLIMMER_PROMPT_LOOKUP_MAX_REQS", "0"))
+    ),
+    # Minimum suffix match length for prompt lookup cascade (<=0 uses default 8,
+    # matching ZINC LongCopies.shortest).
+    "VLLM_ROCM_GLIMMER_PROMPT_LOOKUP_MIN_LEN": lambda: max(
+        0, int(os.getenv("VLLM_ROCM_GLIMMER_PROMPT_LOOKUP_MIN_LEN", "0"))
+    ),
+    # Native FlyDSL R9700 (gfx1201) ultra-BW grid_m==1 M=17..64 W4A8 + fused
+    # SwiGLU v1 kernels (all 5 target ops incl. lm_head, 100% b128 W, 0 W-LDS).
+    "VLLM_ROCM_GLIMMER_R9700_BW_MIDM_V1": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_R9700_BW_MIDM_V1", "0").lower()
+        in ("true", "1")
+    ),
+    # Optional per-projection/row-count tile override spec for R9700 BW mid-M
+    # v1 (e.g. "tp1_gu:48=ldsx_sw_48x64_m3n4_h1,tp1_lmhead:32=ldsx_32x128_m2n8_d2_h1").
+    "VLLM_ROCM_GLIMMER_R9700_BW_MIDM_V1_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_R9700_BW_MIDM_V1_SPEC", "auto"
+    ),
+    "VLLM_ROCM_GLIMMER_R9700_DRAFTER_V4": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_R9700_DRAFTER_V4", "off").lower()
+        in ("1", "on", "true")
+    ),
+    "VLLM_ROCM_GLIMMER_R9700_DRAFTER_V4_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_R9700_DRAFTER_V4_SPEC", "auto"
+    ),
+    # Gate+up-only switch for VLLM_ROCM_GLIMMER_R9700_LARGEM_V6.
+    "VLLM_ROCM_GLIMMER_R9700_LARGEM_GU_V6": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_R9700_LARGEM_GU_V6", "0").lower()
+        in ("true", "1")
+    ),
+    # Kernel schedule selector for gate+up v6 ("auto" picks zero-dup
+    # alds_nodup_{32,64}x128_gn4; also accepts alds_nodup_*, alds_f32f_*,
+    # blds_zig_*, alds_p2/p4_*).
+    "VLLM_ROCM_GLIMMER_R9700_LARGEM_GU_V6_MODE": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_R9700_LARGEM_GU_V6_MODE", "auto"
+    ).strip(),
+    # Kernel schedule selector for standalone linear v6 (down/qkv/o; "auto" picks
+    # zero-dup lin_nodup_{32,64}x256_gn4).
+    "VLLM_ROCM_GLIMMER_R9700_LARGEM_LIN_V6_MODE": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_R9700_LARGEM_LIN_V6_MODE", "auto"
+    ).strip(),
+    # Native FlyDSL 0.5.5 R9700 (gfx1201) Large-M (M >= 128) zero-duplication
+    # A-LDS + VOPD dual-issue suite across ALL 4 prefill GEMMs (gate+up, down,
+    # qkv, o; 0 B qw duplication, ~750 MiB total TP1 FP32 factor sidecar).
+    "VLLM_ROCM_GLIMMER_R9700_LARGEM_V6": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_R9700_LARGEM_V6", "0").lower()
+        in ("true", "1")
+    ),
+    # Native FlyDSL 0.5.5 R9700 (gfx1201) Large-M v6b prefill suite (Citri PR 13
+    # 2x inner-loop unroll + early W prefetch + Gufo PR #2583 fused coalesced
+    # sx_c + V<=192 double-occupancy 2 WG/CU occ2 engine; default OFF).
+    "VLLM_ROCM_GLIMMER_R9700_LARGEM_V6B": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_R9700_LARGEM_V6B", "0").lower()
+        in ("true", "1")
+    ),
+    # Optional per-projection/row-count tile override spec for R9700 large-M v6b
+    # Examples: tp1_gu:2048=pipe_gu_64x128_u2_sxc_gn4 or
+    # tp1_down:2048=occ2_lin_64x256_u1_sxc_gn4.
+    "VLLM_ROCM_GLIMMER_R9700_LARGEM_V6B_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_R9700_LARGEM_V6B_SPEC", "auto"
+    ).strip(),
+    # Native FlyDSL R9700 (gfx1201) mid-M (17 <= M <= 255) single-load
+    # paired-plane W4A8 + fused SwiGLU v1 kernels (TP1 & TP2, 0 qw dup).
+    "VLLM_ROCM_GLIMMER_R9700_MIDM_V1": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_R9700_MIDM_V1", "0").lower() in ("true", "1")
+    ),
+    # Optional per-projection/row-count tile override spec for R9700 mid-M v1
+    # (e.g. "tp1_down:128=qp_32x128_w8_p1_gn4,tp2_qkv:96=alds_32x64_w4_p1_gn4").
+    "VLLM_ROCM_GLIMMER_R9700_MIDM_V1_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_R9700_MIDM_V1_SPEC", "auto"
+    ),
+    # Split-wave fused gate+up SwiGLU for R9700 BW mid-M v1 (M=17..64): gate
+    # and up run on separate waves that meet once in LDS at the epilogue.
+    # Needs VLLM_ROCM_GLIMMER_R9700_BW_MIDM_V1=1.
+    "VLLM_ROCM_GLIMMER_R9700_SPLITWAVE_GU": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_R9700_SPLITWAVE_GU", "0").lower()
+        in ("true", "1")
+    ),
+    # Optional per-row-count tile spec for the split-wave gate+up kernel
+    # (e.g. "tp1_gu:32=swg_32x64_f2m1n4_d2_h0,gu:m64=off").
+    "VLLM_ROCM_GLIMMER_R9700_SPLITWAVE_GU_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_R9700_SPLITWAVE_GU_SPEC", "auto"
+    ),
+    # ATT-guided stall-killer Split-Wave / Paired-Wave fused gate+up SwiGLU v2
+    # for R9700 (gfx1201, M=17..64): hoisted 1-K-group-ahead scalar factors,
+    # 32 KiB LDS cliff fix, coalesced qx staging, and interleaved d2 W prefetch.
+    "VLLM_ROCM_GLIMMER_R9700_SPLITWAVE_GU_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_R9700_SPLITWAVE_GU_V2", "0").lower()
+        in ("true", "1")
+    ),
+    # Optional per-row-count tile override spec for R9700 SplitWave GU v2
+    # (e.g. "tp1_gu:64=swg2_64x64_f4m1n4_d2_h0,tp1_gu:48=swg2_48x64_f3m1n4_d2_h0").
+    "VLLM_ROCM_GLIMMER_R9700_SPLITWAVE_GU_V2_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_R9700_SPLITWAVE_GU_V2_SPEC", "auto"
+    ),
+    # Native FlyDSL 0.5.5 R9700 (gfx1201) fused gate_up + SwiGLU -> tiled INT8
+    # quantizer v5 (M=1..8192+, TP1 & TP2, zero split_planes, zero plx).
+    "VLLM_ROCM_GLIMMER_R9700_SWIGLU_QUANT_V5": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_R9700_SWIGLU_QUANT_V5", "0").lower()
+        in ("true", "1")
+    ),
+    # Native FlyDSL 0.5.5 R9700 (gfx1201) ultra-TOPS W4A8 v5 GEMM suite
+    # (M=16..8192+, TP1 & TP2, 256-col A+B/B LDS, zero split_planes).
+    "VLLM_ROCM_GLIMMER_R9700_W4A8_V5": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_R9700_W4A8_V5", "0").lower() in ("true", "1")
+    ),
+    # Optional per-projection/row-count tile override spec for R9700 W4A8 &
+    # SwiGLU v5 (e.g. "qkv:513..4096=ab_128x256_w4x4_ks64,min_m=48").
+    "VLLM_ROCM_GLIMMER_R9700_W4A8_V5_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_R9700_W4A8_V5_SPEC", ""
+    ),
+    # Native FlyDSL 0.5.5 c16 (M=48..64) & Prefill (M=33..8192) paired-iu4 W4A8
+    # + fused SwiGLU v4 kernels on RDNA 4 (gfx1201).
+    "VLLM_ROCM_GLIMMER_RDNA4_C16_PREFILL_V4": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA4_C16_PREFILL_V4", "0").lower()
+        in ("true", "1")
+    ),
+    # Silicon-gated A-direct W4A8 large-M fallback on RDNA 4 (gfx1201).
+    "VLLM_ROCM_GLIMMER_RDNA4_FAST_LARGEM": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA4_FAST_LARGEM", "0") == "1"
+    ),
+    # Native FlyDSL K3 v2 fused gate+up SwiGLU + quant (M >= 48) on RDNA 4 (gfx1201).
+    "VLLM_ROCM_GLIMMER_RDNA4_IU4_SWIGLU_V3": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA4_IU4_SWIGLU_V3", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_RDNA4_K3V2_FUSED_SWIGLU": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA4_K3V2_FUSED_SWIGLU", "0").lower()
+        in ("true", "1")
+    ),
+    # Next-gen packed-UINT4 LDS + A-direct W4A8 large-M kernels on RDNA 4 (gfx1201).
+    "VLLM_ROCM_GLIMMER_RDNA4_K3_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA4_K3_V2", "0").lower() in ("true", "1")
+    ),
+    # Low-VGPR 64-col pipelined W4A8 M=1..32 kernels on RDNA 4 (gfx1201).
+    "VLLM_ROCM_GLIMMER_RDNA4_PIPELINED_M16": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA4_PIPELINED_M16", "0").lower() in ("true", "1")
+    ),
+    # Low-VGPR pipelined fused gate+up SwiGLU + quant (M=1..32) on RDNA 4 (gfx1201).
+    "VLLM_ROCM_GLIMMER_RDNA4_PIPELINED_SWIGLU": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA4_PIPELINED_SWIGLU", "0").lower()
+        in ("true", "1")
+    ),
+    # Pure-FlyDSL RDNA 4 (gfx1201) split-phase K/V ping-pong causal prefill
+    # attention v2 (bc64 / br256 / bc32) for GQA G=16, D=128 BF16.
+    "VLLM_ROCM_GLIMMER_RDNA4_PREFILL_ATTN_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA4_PREFILL_ATTN_V2", "0").lower()
+        in ("true", "1")
+    ),
+    # Variant selector for RDNA 4 prefill attention v2:
+    # "bc64" | "br256" | "bc32" | "br256_v2" | "br256_db" | "br256_pp" | "auto".
+    "VLLM_ROCM_GLIMMER_RDNA4_PREFILL_ATTN_V2_MODE": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_RDNA4_PREFILL_ATTN_V2_MODE", "auto"
+    ),
+    # Enable pure-FlyDSL RDNA 4 (gfx1201) 3-phase fast-interior prefill attention
+    # v2 on sliding-window (window=2048) layers in addition to full-attention layers.
+    "VLLM_ROCM_GLIMMER_RDNA4_PREFILL_SWA_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA4_PREFILL_SWA_V2", "0").lower()
+        in ("true", "1")
+    ),
+    # Ultra-bandwidth 1-pass (sk=1) native FlyDSL 0.5.5 W4A8 M=1..16 kernels on
+    # RDNA 4 (gfx1201) with strict M=1..16 row invariance.
+    "VLLM_ROCM_GLIMMER_RDNA4_W4A8_M16_V4": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA4_W4A8_M16_V4", "0").lower()
+        in ("true", "1")
+    ),
+    # High-TOPS RDNA 4 (gfx1201) native FlyDSL W4A8 v3 matmul kernels.
+    "VLLM_ROCM_GLIMMER_RDNA4_W4A8_V3": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA4_W4A8_V3", "0") == "1"
+    ),
+    # Fuse TP2 RDNA post-AllReduce partial sum + sandwich RMSNorm + exact
+    # fractional_q4 INT8 quantization in FlyDSL (M in [1, 32], width=6656).
+    "VLLM_ROCM_GLIMMER_RDNA_AR_SANDWICH_QUANT": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_AR_SANDWICH_QUANT", "0").lower()
+        in ("true", "1")
+    ),
+    # Native FlyDSL Wave32 grouped depthwise conv and hoisted RMSNorms for the
+    # Glimmer DFlash-2 drafter on RDNA 3/3.5/4 (gfx1100/gfx1151/gfx1201).
+    "VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FAST_CONV_NORM": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FAST_CONV_NORM", "0") == "1"
+    ),
+    # Query-side DFlash2 QK RMSNorm, NeoX RoPE and paged K/V write.
+    "VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FUSED_QKNORM_ROPE_KV": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FUSED_QKNORM_ROPE_KV", "0") == "1"
+    ),
+    # Fused FlyDSL W4A16 gate+up SwiGLU inside Glimmer DFlash-2 drafter MLPs
+    # on RDNA 3/3.5/4 (M <= 32, TP1 & TP2, zero weight repacking).
+    "VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FUSED_SWIGLU": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FUSED_SWIGLU", "0") == "1"
+    ),
+    # Ultra-BW pure FlyDSL 0.5.5 Wave32 W4A16 drafter GEMM v3 across M=1..128+
+    # on RDNA 4 (gfx1201), RDNA 3 (gfx1100), and RDNA 3.5 (gfx1151): in-register
+    # group_sums (0 extra launches), sk=1 strict row invariance, and tiled mid-M
+    # WMMA eliminating generic _w4_wmma_0 fallbacks. Default OFF.
+    "VLLM_ROCM_GLIMMER_RDNA_DRAFTER_W4A16_V3": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_DRAFTER_W4A16_V3", "0").lower()
+        in ("true", "1")
+    ),
+    # 1-pass native FlyDSL Wave32 WMMA lossless W4A16 drafter linear on RDNA
+    # 3/3.5/4 (M <= 32, TP1 & TP2, zero group_sums/reduce launches).
+    "VLLM_ROCM_GLIMMER_RDNA_FLYDSL_W4A16": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_FLYDSL_W4A16", "0") == "1"
+    ),
+    # 1-pass native FlyDSL Wave32 fused Apply-Gate + exact fractional_q4
+    # Peak-Act-Quant on RDNA 3/3.5/4 (TP1 K=4096 & TP2 K=2048, M in [1, 2048]).
+    "VLLM_ROCM_GLIMMER_RDNA_FUSED_GATE_ACT_QUANT": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_FUSED_GATE_ACT_QUANT", "0").lower()
+        in ("true", "1")
+    ),
+    # 1-load hoisted 13-wave native FlyDSL Wave32 fused Sandwich RMSNorm +
+    # Residual + exact fractional_q4 Peak-Act-Quant v2 on RDNA 3/3.5/4 (TP1 & TP2).
+    "VLLM_ROCM_GLIMMER_RDNA_FUSED_SANDWICH_QUANT_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_FUSED_SANDWICH_QUANT_V2", "0").lower()
+        in ("true", "1")
+    ),
+    # Fuse SwiGLU + tile row-peak reduction inside RDNA3/RDNA4 W4A8 gate_up_proj
+    # matmul (M in [2, 16] on gfx1201, [2, 32] on gfx1100), followed by multi-WG
+    # peak-assisted quantization.
+    "VLLM_ROCM_GLIMMER_RDNA_FUSED_SWIGLU": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_FUSED_SWIGLU", "0").lower()
+        in ("true", "1")
+    ),
+    # Pure FlyDSL 0.5.5 ultra-BW persistent CU-aligned streaming W4A8 lm_head
+    # v2 (M=1..16 incl. M=15 drafter & M=16 target, TP1 & TP2) on RDNA3/3.5/4.
+    "VLLM_ROCM_GLIMMER_RDNA_LMHEAD_W4A8_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_LMHEAD_W4A8_V2", "0").lower()
+        in ("true", "1")
+    ),
+    # Native FlyDSL Wave32 shared-KV 16-row verify attention on RDNA3/3.5/4
+    # (gfx1201, gfx1100, gfx1151). Default OFF.
+    "VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_ATTN": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_ATTN", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_MIN_SEQ": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_MIN_SEQ", "0")
+    ),
+    # Pure FlyDSL 0.5.5 3-arch (gfx1201/gfx1100/gfx1151) & TP1+TP2 16-row
+    # shared-KV Tree/Chain verify & split-K paged full-attention v2. Default OFF.
+    "VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2", "0").lower()
+        in ("true", "1")
+    ),
+    # Maximum batch size (sequences) eligible for non-tree RDNA Shared-KV v2
+    # attention (including FULL CUDA graph capture). 0 = unlimited (legacy);
+    # 1 = single-sequence only so batched decode (c4/c16/c32/c64) stays on
+    # native single-kernel HIP batched decode.
+    "VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2_MAX_SEQS": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2_MAX_SEQS", "0")
+    ),
+    "VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2_MIN_SEQ": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2_MIN_SEQ", "4096")
+    ),
+    "VLLM_ROCM_GLIMMER_RDNA_TARGET_FUSED_QKNORM_ROPE_KV": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_TARGET_FUSED_QKNORM_ROPE_KV", "0") == "1"
+    ),
+    # A positive limit skips the RDNA target fusion above this many tokens.
+    "VLLM_ROCM_GLIMMER_RDNA_TARGET_FUSED_QKNORM_ROPE_KV_MAX_M": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_TARGET_FUSED_QKNORM_ROPE_KV_MAX_M", "0")
+    ),
+    # 1-launch pure FlyDSL 0.5.5 TP2 P2P All-Reduce and Fused P2P AR + Residual
+    # + Sandwich RMSNorm + Global-Scale INT8 Act-Quant v2 (M=1..64) on 2x R9700
+    # (gfx1201) and 2x 7900 XTX (gfx1100). Default OFF.
+    "VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V2", "0").lower()
+        in ("true", "1")
+    ),
+    # 1-launch pure FlyDSL 0.5.5 TP2 P2P All-Reduce & Fused SandwichNorm+Quant
+    # v3 (M=1..128, zero global_wb, zero spin-loop global_inv, zero done_seq,
+    # overlapped residual preload, 13-wave zero-26KiB-LDS path). Default OFF.
+    "VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V3": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V3", "0").lower()
+        in ("true", "1")
+    ),
+    # Optional sub-knob for AR v3: force 13-wave zero-26KiB-LDS swq on ALL
+    # M=1..128 (including M=1 & M=16 so AR==Chain==Tree stays invariant).
+    "VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V3_13W": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V3_13W", "0").lower()
+        in ("true", "1")
+    ),
+    # Optional sub-knob for AR v3: use MIT Plasm-inspired 26-wave (832-thread)
+    # 1-shot zero-inter-store-wait PCIe burst + 3-way preload (`residual` +
+    # `post_w` + `pre_w` overlapped with PCIe RTT) for M=1..32 (falls back to
+    # 13-wave for M=33..128). Default OFF.
+    "VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V3_26W": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V3_26W", "0").lower()
+        in ("true", "1")
+    ),
+    # Optional sub-knob for AR v3: force 8-wave swq (literal diff_bytes==0 vs
+    # ar_v2_swq) for strict bit-exact parity debugging. Default OFF.
+    "VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V3_8W": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_TP2_AR_V3_8W", "0").lower()
+        in ("true", "1")
+    ),
+    # 1-launch pure FlyDSL 0.5.5 TP2 P2P fused shared-scale quantizers
+    # (`p2p_gate_quant` before o_proj & overlapped `p2p_reduce_peak_quant`
+    # before down_proj, M=1..128) eliminating 104 gather_bytes + 104 aux
+    # launches/round on 2x R9700 (gfx1201) and 2x 7900 XTX (gfx1100). Default OFF.
+    "VLLM_ROCM_GLIMMER_RDNA_TP2_FUSED_SCALE_AR": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_TP2_FUSED_SCALE_AR", "0").lower()
+        in ("true", "1")
+    ),
+    # Extend RDNA3/RDNA4 fused gate+up W4A8 SwiGLU (M in [2, 16] on gfx1201,
+    # [2, 32] on gfx1100) to TP2 using the fast global shared row-peak gather
+    # across both ranks.
+    "VLLM_ROCM_GLIMMER_RDNA_TP2_FUSED_SWIGLU": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_TP2_FUSED_SWIGLU", "0").lower()
+        in ("true", "1")
+    ),
+    # Replay Glimmer FULL graphs (and Tree-16 stage/restore brackets) on the
+    # dedicated non-blocking capture stream on RDNA to avoid default-stream
+    # hsa_queue=2 MES multi-queue dispatch bubbles.
+    "VLLM_ROCM_GLIMMER_RDNA_TREE_DEDICATED_STREAM": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_TREE_DEDICATED_STREAM", "0").lower()
+        in ("true", "1")
+    ),
+    # Eliminate the +3.40 ms RDNA Tree-16 intra-graph dispatch gap by skipping
+    # the redundant post-capture warmup_kernels() pass and running all 4 Tree-16
+    # ops via pure native FlyDSL Wave32 kernels on gfx1100/gfx1151/gfx1201.
+    "VLLM_ROCM_GLIMMER_RDNA_TREE_GRAPH_FIX": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_RDNA_TREE_GRAPH_FIX", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_ROWWISE_VERIFY": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_ROWWISE_VERIFY", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_ROW_ATTN": lambda: bool(
+        int(os.getenv("VLLM_ROCM_GLIMMER_ROW_ATTN", "0"))
+    ),
+    "VLLM_ROCM_GLIMMER_ROW_ATTN_FUSED_GATE": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_ROW_ATTN_FUSED_GATE", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_SKINNY_LONG_K": lambda: bool(
+        int(os.getenv("VLLM_ROCM_GLIMMER_SKINNY_LONG_K", "0"))
+    ),
+    "VLLM_ROCM_GLIMMER_SKINNY_W4A16": lambda: bool(
+        int(os.getenv("VLLM_ROCM_GLIMMER_SKINNY_W4A16", "0"))
+    ),
+    "VLLM_ROCM_GLIMMER_SKIP_SINGLE_TOKEN_DRAFT_KV": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_SKIP_SINGLE_TOKEN_DRAFT_KV", "0") == "1"
+    ),
+    # Allow skipping DFlash2 draft-KV context writes for max_tokens=1 requests
+    # across TP > 1 ranks in lockstep (requires SKIP_SINGLE_TOKEN_DRAFT_KV=1).
+    "VLLM_ROCM_GLIMMER_SKIP_SINGLE_TOKEN_DRAFT_KV_TP": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_SKIP_SINGLE_TOKEN_DRAFT_KV_TP", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_SMALL_INT4_TILES": lambda: bool(
+        int(os.getenv("VLLM_ROCM_GLIMMER_SMALL_INT4_TILES", "0"))
+    ),
+    "VLLM_ROCM_GLIMMER_STREAM_W4A8": lambda: bool(
+        int(os.getenv("VLLM_ROCM_GLIMMER_STREAM_W4A8", "0"))
+    ),
+    # Native FlyDSL Strix Halo (gfx1151) Drafter W4A16 & Large-M iu4 W4A8 v2.
+    "VLLM_ROCM_GLIMMER_STRIX_DRAFTER_W4A16_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_DRAFTER_W4A16_V2", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_K2_SWIGLU_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_K2_SWIGLU_V2", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_LARGEM_FUSED_SWIGLU": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_LARGEM_FUSED_SWIGLU", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_LARGEM_W4A8_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_LARGEM_W4A8_V2", "0").lower()
+        in ("true", "1")
+    ),
+    # Enable the per-shape gfx1151 W4A8 residency caps when positive.
+    "VLLM_ROCM_GLIMMER_STRIX_LDS_CAP_KB": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_LDS_CAP_KB", "0")
+    ),
+    # Pure-FlyDSL Strix Halo (gfx1151) M<=16 long-context global decode & tree
+    # verification split-KV attention v2 (default OFF).
+    "VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2", "0").strip().lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2_MIN_SEQ": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2_MIN_SEQ", "16384")
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2_SPLITS": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2_SPLITS", "0")
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2_VARIANT": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2_VARIANT", "auto"
+    ),
+    # Native FlyDSL Strix Halo (gfx1151) M>=32 single-load paired-plane W4A8 & SwiGLU.
+    "VLLM_ROCM_GLIMMER_STRIX_M64_SINGLE_LOAD": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_M64_SINGLE_LOAD", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_M64_SINGLE_LOAD_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_STRIX_M64_SINGLE_LOAD_SPEC", ""
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_MIDM_BRIDGE_V1": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_MIDM_BRIDGE_V1", "0").strip().lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_MIDM_BRIDGE_V1_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_STRIX_MIDM_BRIDGE_V1_SPEC", "auto"
+    ),
+    # Strix Halo (gfx1151) mid-M (M=32..256) iu8 single-load + exact split-K v2
+    # (pointer-only ABI, 0 planes, default OFF).
+    "VLLM_ROCM_GLIMMER_STRIX_MIDM_IU8_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_MIDM_IU8_V2", "0").strip().lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_MIDM_IU8_V2_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_STRIX_MIDM_IU8_V2_SPEC", "auto"
+    ),
+    # Strix Halo (gfx1151) mid-M (M=32..256) single-load paired-plane W4A8 &
+    # paired-wave SwiGLU FlyDSL kernels (pointer-only ABI, default OFF).
+    "VLLM_ROCM_GLIMMER_STRIX_MIDM_V1": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_MIDM_V1", "0").strip().lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_MIDM_V1_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_STRIX_MIDM_V1_SPEC", "auto"
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_PAGE64": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_PAGE64", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_PREFETCH_M16": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_PREFETCH_M16", "0") == "1"
+    ),
+    # Pure-FlyDSL Strix Halo (gfx1151) high-TFLOPS chunked prefill attention v2
+    # (br256_db_qs / br256_db / br128_db / br256_db_bc32 / br128_v2).
+    "VLLM_ROCM_GLIMMER_STRIX_PREFILL_ATTN_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_PREFILL_ATTN_V2", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_PREFILL_ATTN_V2_VARIANT": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_STRIX_PREFILL_ATTN_V2_VARIANT", "auto"
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_PREFILL_LDS": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_PREFILL_LDS", "0") == "1"
+    ),
+    # Enable pure-FlyDSL Strix Halo (gfx1151) 3-phase fast-interior prefill
+    # attention v2 on sliding-window (window=2048) layers.
+    "VLLM_ROCM_GLIMMER_STRIX_PREFILL_SWA_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_PREFILL_SWA_V2", "0").lower()
+        in ("true", "1")
+    ),
+    # Pure-FlyDSL Strix Halo (gfx1151) M>=512 zero-planes single-load W4A8
+    # and fused SwiGLU prefill kernels (iu8_ks_alds / iu4_ks_alds / iu8_wlds).
+    "VLLM_ROCM_GLIMMER_STRIX_PREFILL_W4A8_V1": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_PREFILL_W4A8_V1", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_PREFILL_W4A8_V1_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_STRIX_PREFILL_W4A8_V1_SPEC", "auto"
+    ),
+    # Pure-FlyDSL Strix Halo (gfx1151) M<=16 sliding-window (window=2048) + 4K
+    # shared-KV decode & tree-verify attention v2 (default OFF).
+    "VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2", "0").strip().lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2_FULL_MIN_SEQ": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2_FULL_MIN_SEQ", "0")
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2_SPLITS": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2_SPLITS", "0")
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2_VARIANT": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2_VARIANT", "auto"
+    ),
+    "VLLM_ROCM_GLIMMER_STRIX_TILES": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_STRIX_TILES", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_TILED_LONG_VERIFY": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_TILED_LONG_VERIFY", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_TILED_LONG_VERIFY_SPLIT_128K": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_TILED_LONG_VERIFY_SPLIT_128K", "0")
+    ),
+    "VLLM_ROCM_GLIMMER_TILED_LONG_VERIFY_SPLIT_32K": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_TILED_LONG_VERIFY_SPLIT_32K", "0")
+    ),
+    "VLLM_ROCM_GLIMMER_TP2_LOCAL_LM_HEAD": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_TP2_LOCAL_LM_HEAD", "0").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_TP2_LOCAL_TOPK_LOGITS": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_TP2_LOCAL_TOPK_LOGITS", "0").lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_W4A16_MODE": env_with_choices(
+        "VLLM_ROCM_GLIMMER_W4A16_MODE",
+        "auto",
+        ["auto", "bf16_cache", "flydsl", "triton"],
+    ),
+    "VLLM_ROCM_GLIMMER_WARMUP_MIXED": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_WARMUP_MIXED", "0") == "1"
+    ),
+    # TP1 overrides for the XTX V2 decode backend, independently per window.
+    "VLLM_ROCM_GLIMMER_XTX_DECODE_ATTN_V3": lambda: int(
+        env_with_choices("VLLM_ROCM_GLIMMER_XTX_DECODE_ATTN_V3", "0", ["0", "1", "2"])()
+        or "0"
+    ),
+    "VLLM_ROCM_GLIMMER_XTX_DECODE_ATTN_V3_SWA": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_XTX_DECODE_ATTN_V3_SWA", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_XTX_DP2_MIDM_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_XTX_DP2_MIDM_V2", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_XTX_DP2_MIDM_V2_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_XTX_DP2_MIDM_V2_SPEC", ""
+    ),
+    "VLLM_ROCM_GLIMMER_XTX_FUSED_SWIGLU_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_XTX_FUSED_SWIGLU_V2", "0") == "1"
+    ),
+    # Pure-FlyDSL gfx1100 (RX 7900 XTX) M<=16 long-context global decode & tree
+    # verification attention v2 (hix2 PR #227 + 64 KiB double-buf split-KV).
+    "VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2", "0").strip().lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2_MIN_SEQ": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2_MIN_SEQ", "16384")
+    ),
+    "VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2_SPLITS": lambda: int(
+        os.getenv("VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2_SPLITS", "0")
+    ),
+    "VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2_VARIANT": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2_VARIANT", "auto"
+    ),
+    # High-BW gfx1100 (RX 7900 XTX) M<=16 FlyDSL v4 kernels for O, QKVG, and
+    # split-wave fused gate_up+SwiGLU (TP1 & TP2, diff_bytes == 0, default OFF).
+    "VLLM_ROCM_GLIMMER_XTX_M16_V4": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_XTX_M16_V4", "0").strip().lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_XTX_M16_V4_SPEC": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_XTX_M16_V4_SPEC", "auto"
+    ),
+    "VLLM_ROCM_GLIMMER_XTX_PIPELINED_SWIGLU": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_XTX_PIPELINED_SWIGLU", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_XTX_PIPELINED_W4A8": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_XTX_PIPELINED_W4A8", "0") == "1"
+    ),
+    # Pure-FlyDSL gfx1100 (RX 7900 XTX) chunked prefill attention v2 (TP1 & TP2).
+    "VLLM_ROCM_GLIMMER_XTX_PREFILL_ATTN_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_XTX_PREFILL_ATTN_V2", "0").strip().lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_XTX_PREFILL_ATTN_V2_VARIANT": lambda: os.getenv(
+        "VLLM_ROCM_GLIMMER_XTX_PREFILL_ATTN_V2_VARIANT", "auto"
+    ),
+    # Enable pure-FlyDSL RX 7900 XTX (gfx1100) 3-phase fast-interior prefill
+    # attention v2 on sliding-window (window=2048) layers.
+    "VLLM_ROCM_GLIMMER_XTX_PREFILL_SWA_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_XTX_PREFILL_SWA_V2", "0").strip().lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GLIMMER_XTX_PREFILL_W4A8": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_XTX_PREFILL_W4A8", "0") == "1"
+    ),
+    "VLLM_ROCM_GLIMMER_XTX_W4A8_V2": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_XTX_W4A8_V2", "0") == "1"
+    ),
+    # Legacy alias for VLLM_ROCM_RDNA_FAST_GATHER.
+    "VLLM_ROCM_ML5_GFX1201_FAST_GATHER": lambda: (
+        os.getenv("VLLM_ROCM_ML5_GFX1201_FAST_GATHER", "0").strip().lower()
+        in ("true", "1")
+    ),
+    # Graph-replayable two-card RDNA (gfx1201/gfx1100) all-reduce & all-gather.
+    # All switches default OFF so other GPUs and default TP2 paths stay untouched.
+    "VLLM_ROCM_RDNA_ALLREDUCE": lambda: (
+        _parse_rdna_allreduce_env(os.getenv("VLLM_ROCM_RDNA_ALLREDUCE", ""))
+    ),
+    "VLLM_ROCM_RDNA_ALLREDUCE_FP32": lambda: (
+        os.getenv("VLLM_ROCM_RDNA_ALLREDUCE_FP32", "0").strip().lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_RDNA_ALLREDUCE_LARGE": lambda: (
+        os.getenv("VLLM_ROCM_RDNA_ALLREDUCE_LARGE", "").strip().lower()
+        not in ("", "0", "false", "off", "no")
+    ),
+    # Minimum byte size for multi-WG finegrained mid-size P2P push (64..512 KiB).
+    # Set to 0 to disable the mid-size kernel and fall back to small exchange.
+    "VLLM_ROCM_RDNA_AR_MID_MIN_BYTES": lambda: int(
+        os.getenv("VLLM_ROCM_RDNA_AR_MID_MIN_BYTES", "65536")
+    ),
+    # Optional standalone attention extension for the Glimmer kernels.
+    "VLLM_ROCM_RDNA_ATTN_EXT": lambda: os.getenv("VLLM_ROCM_RDNA_ATTN_EXT"),
+    # Muse Glimmer's shapes in ROCM_RDNA_ATTN: 2,048-token windows, verification of
+    # up to 16 tokens and the drafter's bidirectional block; and the backend on
+    # gfx1100. Off: those calls run on TRITON_ATTN.
+    "VLLM_ROCM_RDNA_ATTN_GLIMMER": lambda: (
+        os.getenv("VLLM_ROCM_RDNA_ATTN_GLIMMER", "False").lower() in ("true", "1")
+    ),
+    "VLLM_ROCM_RDNA_ATTN_GLIMMER_PREFILL": lambda: (
+        os.getenv("VLLM_ROCM_RDNA_ATTN_GLIMMER_PREFILL", "0") == "1"
+    ),
+    # Split-KV decode scratch budget in MiB per (variant, device) in
+    # ROCM_RDNA_ATTN. Larger budgets keep high-concurrency batched decode
+    # (e.g. c64) on the native HIP decode kernel instead of falling back to
+    # Triton.
+    "VLLM_ROCM_RDNA_ATTN_SCRATCH_MB": lambda: int(
+        os.getenv("VLLM_ROCM_RDNA_ATTN_SCRATCH_MB", "64")
+    ),
+    "VLLM_ROCM_RDNA_FAST_GATHER": lambda: (
+        os.getenv("VLLM_ROCM_RDNA_FAST_GATHER", "0").strip().lower()
+        in ("true", "1")
+    ),
+    # Opt in to the Triton sampler's deterministic cutoff ties on RDNA.
+    "VLLM_ROCM_RDNA_FAST_SAMPLER": lambda: (
+        os.getenv("VLLM_ROCM_RDNA_FAST_SAMPLER", "0") == "1"
+    ),
+    "VLLM_ROCM_RDNA_PAIR_REDUCE": lambda: (
+        os.getenv("VLLM_ROCM_RDNA_PAIR_REDUCE", "0").strip().lower()
+        in ("true", "1")
+    ),
+    # Two-card RDNA (gfx1100/gfx1201) large-row (prefill / vision) TP2
+    # 2-stream row-subtile overlap between INT4 GEMMs and ARC-coded P2P
+    # large all-reduce. 0=off, 1=overlap o_proj+MLP, 2=overlap o_proj+MLP+qkv.
+    "VLLM_ROCM_RDNA_TP2_LARGE_AR_OVERLAP": lambda: int(
+        os.getenv("VLLM_ROCM_RDNA_TP2_LARGE_AR_OVERLAP", "0")
+    ),
+    # Number of CUs/workgroups for large P2P all-reduce on the high-priority
+    # overlap comm stream (default 8 so GEMMs retain ~88-92% of CUs).
+    "VLLM_ROCM_RDNA_TP2_LARGE_AR_OVERLAP_BLOCKS": lambda: int(
+        os.getenv("VLLM_ROCM_RDNA_TP2_LARGE_AR_OVERLAP_BLOCKS", "8")
+    ),
+    # Minimum row count M to activate large-row 2-stream TP2 AR overlap.
+    "VLLM_ROCM_RDNA_TP2_LARGE_AR_OVERLAP_MIN_M": lambda: int(
+        os.getenv("VLLM_ROCM_RDNA_TP2_LARGE_AR_OVERLAP_MIN_M", "1024")
+    ),
+    # Direct FlyDSL P2P IPC broadcast for TP2 RDNA (gfx1201/gfx1100) replacing
+    # tiny RCCL broadcasts (e.g. dflash2 tree_runtime sync_tree / sync_path).
+    # Default OFF.
+    "VLLM_ROCM_RDNA_TP2_P2P_BROADCAST": lambda: (
+        os.getenv("VLLM_ROCM_RDNA_TP2_P2P_BROADCAST", "0").strip().lower()
+        in ("true", "1")
     ),
     # Use AITER's CustomAllreduce as the custom-allreduce backend inside vLLM's
     # CudaCommunicator on ROCm. Also enables AITER AG/RS for DP communication.
@@ -2599,6 +3956,38 @@ def _is_envs_cache_enabled() -> bool:
     return hasattr(__getattr__, "cache_clear")
 
 
+def _apply_glimmer_preset_from_env() -> None:
+    """Apply VLLM_ROCM_GLIMMER_PRESET defaults if set (no-op when empty).
+
+    Loads presets.py directly by file path to avoid importing
+    vllm.models.muse_glimmer.__init__ (which depends on vllm.envs).
+    """
+    preset = os.getenv("VLLM_ROCM_GLIMMER_PRESET", "").strip()
+    if not preset:
+        return
+    import importlib.util
+    from pathlib import Path
+
+    mod_name = "vllm.models.muse_glimmer.amd.presets"
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        presets_path = (
+            Path(__file__).resolve().parent
+            / "models"
+            / "muse_glimmer"
+            / "amd"
+            / "presets.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            "_vllm_glimmer_presets_boot", presets_path
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Could not load Glimmer presets from {presets_path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    mod.apply_glimmer_preset(preset)
+
+
 def enable_envs_cache() -> None:
     """Enables caching of environment variables. This is useful for performance
     reasons, as it avoids the need to re-evaluate environment variables on
@@ -2608,6 +3997,7 @@ def enable_envs_cache() -> None:
     runtime overhead. This also means that environment variables should NOT
     be updated after the service is initialized.
     """
+    _apply_glimmer_preset_from_env()
     if _is_envs_cache_enabled():
         # Avoid wrapping functools.cache multiple times
         return
@@ -2816,3 +4206,6 @@ def compile_factors() -> dict[str, object]:
         factors[var] = normalize_value(os.getenv(var))
 
     return factors
+
+
+_apply_glimmer_preset_from_env()

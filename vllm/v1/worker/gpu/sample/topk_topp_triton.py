@@ -32,6 +32,7 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     DispatchSpec,
     TritonWarmupTensor,
@@ -157,12 +158,19 @@ def reset_buffer_cache() -> None:
 
 @functools.cache
 def _supported_device() -> bool:
-    """Tested on SM80, SM90, SM100, SM120, gfx942 (MI325X) and gfx950 (MI355X), and
-    needs all programs of its grid resident at once."""
+    """Allow devices where the persistent grid can be resident at once."""
     if current_platform.is_rocm():
-        from vllm.platforms.rocm import get_cdna_version
+        from vllm.platforms.rocm import _GCN_ARCH, get_cdna_version
 
-        return get_cdna_version() in (3, 4)
+        if get_cdna_version() in (3, 4):
+            return True
+        # Use the CDNA cutoff contract on RDNA. PyTorch's value cutoff can
+        # keep ties past k. This filter orders tied logits by token ID before
+        # taking exactly k and then the smallest prefix with mass at least p.
+        return (
+            envs.VLLM_ROCM_RDNA_FAST_SAMPLER
+            and _GCN_ARCH.split(":", 1)[0] in ("gfx1100", "gfx1151", "gfx1201")
+        )
     if not current_platform.is_cuda():
         return False
     capability = current_platform.get_device_capability()

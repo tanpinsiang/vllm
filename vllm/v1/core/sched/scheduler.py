@@ -1984,12 +1984,13 @@ class Scheduler(SchedulerInterface):
         pending_kv_cache_block_copies = kv_cache_block_copies or None
         pending_mamba_prefill_checkpoints = mamba_prefill_checkpoints or None
 
-        # Dynamic speculative decoding: compute optimal K
+        # Dynamic speculative decoding: compute optimal K from the running
+        # batch size -- the concurrency the schedule is expressed in. The
+        # per-step scheduled count collapses to 1-2 during a chunked-prefill
+        # ramp, pinning a large wave to the K=max tier for the whole ramp.
         num_spec_tokens_to_schedule = self.num_spec_tokens
-        if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
-            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
-                len(num_scheduled_tokens)
-            ]
+        if self.dynamic_sd_lookup is not None and self.running:
+            num_spec_tokens_to_schedule = self.dynamic_sd_lookup[len(self.running)]
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -2839,6 +2840,7 @@ class Scheduler(SchedulerInterface):
                     num_draft_tokens=num_draft_tokens,
                     num_accepted_tokens=num_accepted,
                     num_verified_tokens=num_verified,
+                    tree_verified=model_runner_output.tree_verified,
                 )
                 if request.spec_decode_metrics is not None:
                     request.spec_decode_metrics.observe(
@@ -3968,6 +3970,7 @@ class Scheduler(SchedulerInterface):
         num_draft_tokens: int,
         num_accepted_tokens: int,
         num_verified_tokens: int,
+        tree_verified: bool = False,
     ) -> SpecDecodingStats | None:
         if not self.collect_stats:
             return None
@@ -3978,6 +3981,7 @@ class Scheduler(SchedulerInterface):
             num_accepted_tokens=num_accepted_tokens,
             num_verified_tokens=num_verified_tokens,
         )
+        spec_decoding_stats.num_tree_rounds += int(tree_verified)
         return spec_decoding_stats
 
     def shutdown(self) -> None:

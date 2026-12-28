@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import torch
@@ -55,9 +56,12 @@ class DraftTokensHandler:
         self.copy_stream = new_d2h_stream(device)
 
         # Latest drafts per live request: a row view into an async-copied
-        # pinned array with its copy's event (synced in get_draft_tokens), or
+        # pinned array with its copy's event (synced in get_draft_tokens), a
+        # lazy `(req_pos, pending_widths)` handle for async dynamic trees, or
         # just the draft width when the scheduler doesn't need the token ids.
-        self._draft_tokens_by_req: dict[str, tuple[np.ndarray, _PendingCopy] | int] = {}
+        self._draft_tokens_by_req: dict[
+            str, tuple[np.ndarray, _PendingCopy] | tuple[int, Any] | int
+        ] = {}
         # Requests whose drafts the scheduler will fetch for the latest step's
         # structured-output grammar bitmask; None means all requests.
         self._spec_decode_req_ids: Iterable[str] | None = None
@@ -72,11 +76,29 @@ class DraftTokensHandler:
         )
 
     def set_draft_tokens(
-        self, input_batch: InputBatch, draft_tokens: torch.Tensor
+        self,
+        input_batch: InputBatch,
+        draft_tokens: torch.Tensor,
+        *,
+        num_draft_tokens_per_req: Sequence[int] | None = None,
+        pending_dynamic_widths: Any | None = None,
     ) -> None:
         if not input_batch.has_structured_output_reqs:
             # No draft token validation needs to be performed by
             # the scheduler for this batch. Record draft token widths only.
+            if pending_dynamic_widths is not None:
+                for req_pos, req_id in enumerate(input_batch.req_ids):
+                    self._draft_tokens_by_req[req_id] = (
+                        req_pos,
+                        pending_dynamic_widths,
+                    )
+                return
+            if num_draft_tokens_per_req is not None:
+                for req_id, width in zip(
+                    input_batch.req_ids, num_draft_tokens_per_req
+                ):
+                    self._draft_tokens_by_req[req_id] = max(0, int(width))
+                return
             num_draft_tokens = draft_tokens.shape[1]
             for req_id in input_batch.req_ids:
                 self._draft_tokens_by_req[req_id] = num_draft_tokens
@@ -119,6 +141,10 @@ class DraftTokensHandler:
             if isinstance(drafts, int):
                 # Construct placeholders from draft token width.
                 draft_token_ids.append([-1] * drafts)
+            elif isinstance(drafts[0], int):
+                req_pos, pending = drafts
+                widths = pending.wait_widths()
+                draft_token_ids.append([-1] * max(0, int(widths[req_pos])))
             else:
                 ids, copy = drafts
                 copy.wait()

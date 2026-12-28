@@ -39,6 +39,7 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.attention.backends.utils import (
+    maybe_symmetrize_window,
     split_decodes_prefills_and_extends,
 )
 from vllm.v1.attention.ops import rocm_gqa_verify
@@ -54,6 +55,27 @@ logger = init_logger(__name__)
 
 _PARTITION_SIZE_ROCM = 256
 _CP_TOKENS_PER_ITER_ROCM = 32 * 1024
+
+
+def _can_fuse_gate(
+    output: torch.Tensor, gate: torch.Tensor | None, tokens: int
+) -> bool:
+    # Mixed decode/prefill and padded batches need one gate over the full output.
+    return (
+        gate is not None
+        and tokens == output.shape[0]
+        and gate.dtype == output.dtype == torch.bfloat16
+        and gate.stride(-1) == 1
+        and gate.shape == (tokens, output.shape[1] * output.shape[2])
+    )
+
+
+def _finish_gate(output: torch.Tensor, gate: torch.Tensor | None) -> torch.Tensor:
+    if gate is not None:
+        from vllm.models.muse_glimmer.common.kernels import apply_packed_gate
+
+        apply_packed_gate(output.flatten(1), gate, inplace=True)
+    return output
 
 
 def _cp_tokens_per_iter_rocm() -> int:
@@ -86,7 +108,7 @@ def _uses_fast_verify(vllm_config: VllmConfig | None, kv_cache_dtype: str) -> bo
 if current_platform.is_rocm():
     from vllm.triton_utils import tl, triton
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["max_block_num"])
     def cp_mha_gather_cache_kernel(
         key_cache_ptr,  # [num_blocks, page_size, num_head, head_size]
         value_cache_ptr,  # [num_blocks, page_size, num_head, head_size]
@@ -896,6 +918,13 @@ class AiterFlashAttentionMetadataBuilder(
         decode_metadata = None
         if num_decodes > 0:
             decode_max_query_len = query_lens_cpu[:num_decodes].max().item()
+            if num_prefills == 0 and num_extends == 0:
+                # Honor varlen decode graph max_query_len (e.g. 16) when dummy
+                # capture inputs pack 1 token per padded request.
+                decode_max_query_len = max(
+                    decode_max_query_len,
+                    min(common_attn_metadata.max_query_len, num_decode_tokens),
+                )
             swa_block_table, swa_seq_lens, swa_max_seq_len = None, None, 0
             if decode_max_query_len == 1:
                 swa_block_table, swa_seq_lens, swa_max_seq_len = (
@@ -1017,12 +1046,17 @@ class AiterFlashAttentionMetadataBuilder(
             )
             chunk_seq_lens = chunk_ends - chunk_starts
             chunk_seq_lens.clamp_(min=0)  # [num_chunks, num_extends]
-            cu_seq_lens_cpu = torch.zeros(
-                [num_chunks, num_extends + 1],
+            # Pad each chunk row stride to 4 int32s (16B) so every [chunk_idx]
+            # slice keeps 16B pointer alignment for cp_mha_gather_cache_kernel.
+            cu_seq_lens_width = num_extends + 1
+            cu_seq_lens_stride = cdiv(cu_seq_lens_width, 4) * 4
+            cu_seq_lens_padded = torch.zeros(
+                [num_chunks, cu_seq_lens_stride],
                 dtype=torch.int32,
                 device="cpu",
                 pin_memory=True,
             )
+            cu_seq_lens_cpu = cu_seq_lens_padded[:, :cu_seq_lens_width]
             torch.cumsum(
                 chunk_seq_lens, dim=1, out=cu_seq_lens_cpu[:, 1:], dtype=torch.int32
             )
@@ -1032,21 +1066,47 @@ class AiterFlashAttentionMetadataBuilder(
                 cu_seq_lens_cpu[:, -1].max().item() if num_chunks > 0 else 0
             )
 
-            # A token's row is the number of rows that end at or before it.
-            positions = torch.arange(
-                max_cum_tokens, dtype=torch.int32, device="cpu"
-            ).expand(num_chunks, -1)
-            token_to_batch_tensor = torch.searchsorted(
-                cu_seq_lens_cpu[:, 1:].contiguous(),
-                positions.contiguous(),
-                right=True,
+            chunk_starts_stride = cdiv(num_extends, 4) * 4
+            chunk_starts_padded = torch.zeros(
+                [num_chunks, chunk_starts_stride],
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=True,
             )
+            if num_chunks > 0:
+                chunk_starts_padded[:, :num_extends] = chunk_starts
+
+            # A token's row is the number of rows that end at or before it.
+            # Keep int32 to match swa_token_to_batch and kv_sharing_metadata.
+            token_to_batch_stride = cdiv(max_cum_tokens, 4) * 4
+            token_to_batch_padded = torch.zeros(
+                [num_chunks, token_to_batch_stride],
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=True,
+            )
+            if num_chunks > 0 and max_cum_tokens > 0:
+                positions = torch.arange(
+                    max_cum_tokens, dtype=torch.int32, device="cpu"
+                ).expand(num_chunks, -1)
+                token_to_batch_padded[:, :max_cum_tokens] = torch.searchsorted(
+                    cu_seq_lens_cpu[:, 1:].contiguous(),
+                    positions.contiguous(),
+                    right=True,
+                    out_int32=True,
+                )
 
             chunk_context_metadata = AiterChunkContextMetadata(
                 workspace=self.extend_workspace,
-                cu_seq_lens_chunk=cu_seq_lens_cpu.to(self.device, non_blocking=True),
-                chunk_starts=async_tensor_h2d(chunk_starts, self.device),
-                token_to_batch=async_tensor_h2d(token_to_batch_tensor, self.device),
+                cu_seq_lens_chunk=cu_seq_lens_padded.to(self.device, non_blocking=True)[
+                    :, :cu_seq_lens_width
+                ],
+                chunk_starts=chunk_starts_padded.to(self.device, non_blocking=True)[
+                    :, :num_extends
+                ],
+                token_to_batch=token_to_batch_padded.to(self.device, non_blocking=True)[
+                    :, :max_cum_tokens
+                ],
                 max_seq_lens=chunk_seq_lens.max(dim=1).values.tolist(),
                 num_chunks=num_chunks,
                 total_token_per_batch=cu_seq_lens_cpu[:, -1].tolist(),
@@ -1548,6 +1608,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
+        output_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass with AiterFlashAttention.
 
@@ -1560,6 +1621,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 [num_blocks, 2, block_size, num_kv_heads, head_size]
             attn_metadata: Metadata for attention.
             output: Tensor that the attention result is written into.
+            output_gate: Optional packed sigmoid gate for the entire output.
             output_scale: Scale for fused output quantization; not supported
                 by this backend.
             output_block_scale: Block scale for fused output quantization;
@@ -1580,7 +1642,8 @@ class AiterFlashAttentionImpl(AttentionImpl):
 
         if attn_metadata is None:
             # Profiling run.
-            return output.fill_(0)
+            output.fill_(0)
+            return _finish_gate(output, output_gate)
 
         # IMPORTANT!
         # NOTE(woosuk): With piece-wise CUDA graphs, this method is
@@ -1675,7 +1738,9 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     dropout_p=0.0,
                     softmax_scale=self.scale,
                     causal=attn_metadata.causal,
-                    window_size=self.sliding_window,
+                    window_size=maybe_symmetrize_window(
+                        self.sliding_window, attn_metadata.causal
+                    ),
                     alibi_slopes=self.alibi_slopes,
                     out=output_actual_tokens[num_decode_tokens + num_extend_tokens :],
                     sink_ptr=self.sinks,
@@ -1735,6 +1800,378 @@ class AiterFlashAttentionImpl(AttentionImpl):
             assert attn_metadata.decode_metadata is not None
             decode_max_query_len = attn_metadata.decode_metadata.max_query_len
 
+            batched_tree_shape = False
+            dynamic_tree_shape = False
+            max_batched_reqs = 0
+            if (
+                envs.VLLM_GLIMMER_TREE_DRAFT
+                and envs.VLLM_GLIMMER_BATCHED_TREE
+                and attn_metadata.num_prefills == 0
+                and attn_metadata.num_extends == 0
+                and 1 <= decode_max_query_len <= 16
+                and num_decode_tokens <= 64
+                and attn_metadata.seq_lens.numel() >= num_decodes
+                and getattr(attn_metadata, "rswa_prefix_lens", None) is None
+            ):
+                from vllm.v1.worker.gpu.spec_decode.dflash2 import (
+                    tree_runtime as _tree_rt,
+                )
+
+                is_dyn = bool(envs.VLLM_GLIMMER_BATCHED_TREE_DYNAMIC_BUDGET)
+                max_batched_reqs = _tree_rt.parse_batched_tree_max_reqs(
+                    envs.VLLM_GLIMMER_BATCHED_TREE_MAX_REQS, dynamic=is_dyn
+                )
+                if is_dyn and num_decodes >= 1 and _tree_rt.gfx950_tree_graph():
+                    # Varlen decode FULL graphs capture up to num_decode_tokens
+                    # dummy requests (1 token each); dynamic trees pack up to
+                    # max_batched_reqs active requests within <= 64 total rows.
+                    dynamic_tree_shape = True
+                    batched_tree_shape = True
+                elif (
+                    not is_dyn
+                    and decode_max_query_len in (8, 12, 16)
+                    and num_decode_tokens == num_decodes * decode_max_query_len
+                    and (num_decodes > 1 or decode_max_query_len in (8, 12))
+                    and 1 <= num_decodes <= max_batched_reqs
+                    and _tree_rt.gfx950_tree_graph()
+                ):
+                    batched_tree_shape = True
+
+            unified_min_batch = max(
+                16, envs.VLLM_ROCM_GLIMMER_MI355X_AITER_UNIFIED_VERIFY_MIN_BATCH
+            )
+            route_unified_verify = (
+                envs.VLLM_ROCM_GLIMMER_MI355X_AITER_UNIFIED_VERIFY
+                and not batched_tree_shape
+                and num_decodes >= unified_min_batch
+                and 1 < decode_max_query_len <= 16
+                and attn_metadata.causal
+                and query.dtype == torch.bfloat16
+                and self.supports_row_attention_cache(kv_cache)
+                and attn_metadata.block_table.stride(1) == 1
+            )
+            min_batch = envs.VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_MIN_BATCH
+            swa_only = envs.VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_SWA_ONLY and (
+                num_decodes == 1 or num_decodes < min_batch
+            )
+            route_swa_shared_kv = swa_only and self.sliding_window[0] >= 0
+
+            if (
+                (
+                    route_swa_shared_kv
+                    or (
+                        not swa_only
+                        and not route_unified_verify
+                        and (
+                            envs.VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_ATTN
+                            or batched_tree_shape
+                        )
+                    )
+                )
+                and attn_metadata.causal
+                and 1 <= decode_max_query_len <= 16
+                and self.alibi_slopes is None
+                and (self.sliding_window[0] < 0 or self.sliding_window[1] == 0)
+                and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+                and attn_metadata.block_table.stride(1) == 1
+            ):
+                from vllm.platforms.rocm import on_gfx950
+
+                min_seq = envs.VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_MIN_SEQ
+                # Capture a fixed low-batch route. A positive threshold keeps
+                # short decode graphs on the existing kernel. A dedicated long
+                # context server can set zero to capture Full shared-KV.
+                route_shared_kv = (
+                    route_swa_shared_kv
+                    or batched_tree_shape
+                    or num_decodes >= 16
+                    or (
+                        self.sliding_window[0] < 0
+                        and (
+                            min_seq <= 0
+                            or (
+                                not torch.cuda.is_current_stream_capturing()
+                                and attn_metadata.max_seq_len >= min_seq
+                            )
+                        )
+                    )
+                )
+                if min_batch > 0 and not (batched_tree_shape or route_swa_shared_kv):
+                    route_shared_kv = num_decodes >= min_batch
+                if route_shared_kv and on_gfx950():
+                    from vllm.v1.attention.ops import (
+                        glimmer_gfx950_shared_kv_attn_flydsl as _shared_kv_mod,
+                    )
+
+                    gfx950_shared_kv_attention = (
+                        _shared_kv_mod.gfx950_shared_kv_attention
+                    )
+                    supports_gfx950_shared_kv_attention = (
+                        _shared_kv_mod.supports_gfx950_shared_kv_attention
+                    )
+
+                    q_dec = query[:num_decode_tokens]
+                    out_dec = output[:num_decode_tokens]
+                    if supports_gfx950_shared_kv_attention(
+                        q_dec,
+                        key_cache,
+                        value_cache,
+                        out_dec,
+                        max_query_len=decode_max_query_len,
+                    ):
+                        shared_paths = None
+                        if dynamic_tree_shape:
+                            from vllm.v1.worker.gpu.spec_decode.dflash2 import (
+                                tree_dynamic as _tree_dyn,
+                            )
+
+                            shared_paths = _tree_dyn.batched_dynamic_graph_paths(
+                                query.device
+                            )
+                        elif batched_tree_shape:
+                            from vllm.v1.worker.gpu.spec_decode.dflash2 import (
+                                tree_runtime as _tree_rt,
+                            )
+
+                            b_paths, _ = _tree_rt.batched_rowwise_graph_paths(
+                                query.device, decode_max_query_len
+                            )
+                            shared_paths = b_paths[:num_decode_tokens]
+                        elif (
+                            envs.VLLM_GLIMMER_TREE_DRAFT
+                            and num_decode_tokens == 16
+                            and num_decodes == 1
+                            and attn_metadata.seq_lens.numel() == 1
+                        ):
+                            from vllm.v1.worker.gpu.spec_decode.dflash2 import (
+                                tree_runtime as _tree_rt,
+                            )
+
+                            if _tree_rt.gfx950_tree_graph():
+                                shared_paths, _ = _tree_rt.rowwise_graph_paths(
+                                    query.device
+                                )
+                        uniform_q = (
+                            not dynamic_tree_shape
+                            and num_decode_tokens == num_decodes * decode_max_query_len
+                        )
+                        dynamic_splits = None
+                        if dynamic_tree_shape:
+                            eff_reqs = max(
+                                1,
+                                min(
+                                    num_decodes,
+                                    max_batched_reqs,
+                                    max(1, num_decode_tokens // 8),
+                                ),
+                            )
+                            dynamic_splits = _shared_kv_mod.default_num_splits(
+                                eff_reqs,
+                                self.num_kv_heads,
+                                self.sliding_window[0] >= 0,
+                            )
+                        gfx950_shared_kv_attention(
+                            q_dec,
+                            key_cache,
+                            value_cache,
+                            attn_metadata.seq_lens[:num_decodes],
+                            attn_metadata.block_table[:num_decodes],
+                            out_dec,
+                            scale=self.scale,
+                            window=self.sliding_window[0],
+                            softcap=float(self.logits_soft_cap or 0.0),
+                            sinks=self.sinks,
+                            paths=shared_paths,
+                            query_starts=(
+                                None
+                                if uniform_q
+                                else attn_metadata.query_start_loc[: num_decodes + 1]
+                            ),
+                            max_query_len=decode_max_query_len,
+                            num_splits=dynamic_splits,
+                        )
+                        if route_swa_shared_kv:
+                            logger.info_once(
+                                "Glimmer gfx950 FlyDSL shared-KV SWA-only active."
+                            )
+                        else:
+                            logger.info_once(
+                                "Glimmer gfx950 FlyDSL shared-KV attention active."
+                            )
+                        return _finish_gate(output, output_gate)
+
+            if route_unified_verify:
+                from vllm.platforms.rocm import on_gfx950
+
+                if on_gfx950():
+                    from aiter.ops.triton.unified_attention import unified_attention
+
+                    unified_attention(
+                        q=query[:num_decode_tokens],
+                        k=key_cache,
+                        v=value_cache,
+                        out=output[:num_decode_tokens],
+                        cu_seqlens_q=attn_metadata.query_start_loc[: num_decodes + 1],
+                        max_seqlen_q=decode_max_query_len,
+                        seqused_k=attn_metadata.seq_lens[:num_decodes],
+                        max_seqlen_k=attn_metadata.max_seq_len,
+                        softmax_scale=self.scale,
+                        causal=True,
+                        window_size=self.sliding_window,
+                        block_table=attn_metadata.block_table[:num_decodes],
+                        softcap=float(self.logits_soft_cap or 0.0),
+                        q_descale=None,
+                        k_descale=None,
+                        v_descale=None,
+                        sinks=self.sinks,
+                    )
+                    logger.info_once("Glimmer gfx950 AITER unified verify active.")
+                    return _finish_gate(output, output_gate)
+
+            if (
+                envs.VLLM_ROCM_GLIMMER_BATCH_VERIFY
+                and self.sliding_window[0] == -1
+                and attn_metadata.causal
+                and self.sinks is None
+                and self.alibi_slopes is None
+                and not self.logits_soft_cap
+                and 1 < num_decodes <= 32
+                and 1 < decode_max_query_len <= 8
+                and self.num_heads == 32
+                and self.num_kv_heads == 2
+                and self.head_size == 128
+                and query.dtype
+                == key_cache.dtype
+                == value_cache.dtype
+                == torch.bfloat16
+                and query.stride(-1)
+                == key_cache.stride(-1)
+                == value_cache.stride(-1)
+                == 1
+                and output.is_contiguous()
+                and attn_metadata.block_table.stride(1) == 1
+                and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+            ):
+                from vllm.platforms.rocm import get_cdna_version
+
+                if get_cdna_version() == 4:
+                    from vllm.v1.attention.ops.glimmer_batch_verify import batch_verify
+
+                    fuse = (
+                        envs.VLLM_ROCM_GLIMMER_MERGE_PREFIX_FUSED_GATE
+                        and _can_fuse_gate(output, output_gate, num_decode_tokens)
+                    )
+                    batch_verify(
+                        query[:num_decode_tokens],
+                        key_cache,
+                        value_cache,
+                        output[:num_decode_tokens],
+                        attn_metadata.query_start_loc[: num_decodes + 1],
+                        attn_metadata.seq_lens[:num_decodes],
+                        attn_metadata.block_table[:num_decodes],
+                        decode_max_query_len,
+                        self.scale,
+                        output_gate if fuse else None,
+                    )
+                    logger.info_once("Glimmer gfx950 batched split-KV verify active.")
+                    return output if fuse else _finish_gate(output, output_gate)
+
+            if (
+                envs.VLLM_ROCM_GLIMMER_ROW_ATTN
+                and self.supports_row_attention_cache(kv_cache)
+                and attn_metadata.causal
+                and 1 <= decode_max_query_len <= 16
+                and query.dtype == torch.bfloat16
+                and query.stride(-1) == 1
+                and output.is_contiguous()
+            ):
+                from vllm.v1.attention.ops.glimmer_row_attention import row_attention
+
+                paths = None
+                if (
+                    envs.VLLM_GLIMMER_TREE_DRAFT
+                    and envs.VLLM_ROCM_GLIMMER_ROWWISE_VERIFY
+                    and num_decode_tokens == 16
+                    and attn_metadata.seq_lens.numel() == 1
+                ):
+                    from vllm.v1.worker.gpu.spec_decode.dflash2.tree_runtime import (
+                        gfx950_tree_graph,
+                        rowwise_graph_paths,
+                    )
+
+                    if gfx950_tree_graph():
+                        paths, _ = rowwise_graph_paths(query.device)
+                        logger.info_once("Glimmer gfx950 rowwise tree paths bound.")
+                if (
+                    envs.VLLM_ROCM_GLIMMER_TILED_LONG_VERIFY
+                    and num_decodes == 1
+                    and self.sliding_window[0] == -1
+                    and query.shape[-1] == 128
+                    and query.shape[1] == 16 * key_cache.shape[2]
+                ):
+                    from vllm.platforms.rocm import on_gfx950
+
+                    if on_gfx950():
+                        from vllm.v1.attention.ops.glimmer_tiled_long_attention import (
+                            tiled_long_attention,
+                        )
+
+                        split_32k = envs.VLLM_ROCM_GLIMMER_TILED_LONG_VERIFY_SPLIT_32K
+                        split_128k = envs.VLLM_ROCM_GLIMMER_TILED_LONG_VERIFY_SPLIT_128K
+                        if split_32k > 0:
+                            logger.info_once(
+                                "Glimmer gfx950 shared-KV verify enabled "
+                                "(split_32k=%d).",
+                                split_32k,
+                            )
+                        else:
+                            logger.info_once("Glimmer gfx950 shared-KV verify enabled.")
+                        if split_128k > 0:
+                            logger.info_once(
+                                "Glimmer gfx950 tiled verify split_128k=%d.",
+                                split_128k,
+                            )
+                        tiled_long_attention(
+                            query[:num_decode_tokens],
+                            key_cache,
+                            value_cache,
+                            attn_metadata.seq_lens[:num_decodes],
+                            attn_metadata.block_table[:num_decodes],
+                            output[:num_decode_tokens],
+                            self.scale,
+                            self.logits_soft_cap,
+                            self.sinks,
+                            paths,
+                            split_32k=split_32k,
+                            split_128k=split_128k,
+                        )
+                        return _finish_gate(output, output_gate)
+                fuse = envs.VLLM_ROCM_GLIMMER_ROW_ATTN_FUSED_GATE and _can_fuse_gate(
+                    output, output_gate, num_decode_tokens
+                )
+                row_attention(
+                    query[:num_decode_tokens],
+                    key_cache,
+                    value_cache,
+                    attn_metadata.seq_lens[:num_decodes],
+                    attn_metadata.block_table[:num_decodes],
+                    output[:num_decode_tokens],
+                    self.scale,
+                    self.sliding_window[0],
+                    self.logits_soft_cap,
+                    self.sinks,
+                    paths,
+                    gate=output_gate if fuse else None,
+                    query_starts=(
+                        attn_metadata.query_start_loc[: num_decodes + 1]
+                        if num_decode_tokens != num_decodes * decode_max_query_len
+                        else None
+                    ),
+                )
+                if fuse:
+                    return output
+                return _finish_gate(output, output_gate)
+
             if (
                 self._fast_verify
                 and attn_metadata.causal
@@ -1753,11 +2190,11 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     attn_metadata.decode_metadata.verify_map,
                 )
             ):
-                return output
+                return _finish_gate(output, output_gate)
             if self.akr_decode is not None and self.akr_decode(
                 self, layer, query, kv_cache, attn_metadata, output
             ):
-                return output
+                return _finish_gate(output, output_gate)
 
             # Use unified_attention for the decodes the paged kernels can't
             # take: sliding window, sinks, or a multi-token batch
@@ -1802,7 +2239,11 @@ class AiterFlashAttentionImpl(AttentionImpl):
                         cache_seqlens=attn_metadata.seq_lens[:num_decodes],
                         softmax_scale=self.scale,
                         causal=attn_metadata.causal,
-                        window_size=self.sliding_window,
+                        # The drafter's queries also attend the later
+                        # positions of their own block.
+                        window_size=maybe_symmetrize_window(
+                            self.sliding_window, attn_metadata.causal
+                        ),
                         softcap=self.logits_soft_cap,
                         q_descale=None,
                         k_descale=k_descale,
@@ -1844,7 +2285,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                         v_descale=v_descale,
                         sinks=self.sinks,
                     )
-                return
+                return _finish_gate(output, output_gate)
 
             # The ll4mi kernel in paged_attention_v1 requires
             # HEAD_SIZE >= 16 * NWARPS (= 64 on ROCm with NWARPS=4).
@@ -1946,7 +2387,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     self.sliding_window[0] + 1,
                 )
 
-        return output
+        return _finish_gate(output, output_gate)
 
     def _decode_shuffle_layout(
         self,
@@ -2017,6 +2458,23 @@ class AiterFlashAttentionImpl(AttentionImpl):
             V_QScale_asm=v_qscale_asm,
             out_=output[:num_decode_tokens],
             kv_cache_dtype=self.kv_cache_dtype,
+        )
+
+    def supports_row_attention_cache(self, kv_cache: torch.Tensor) -> bool:
+        return (
+            (
+                envs.VLLM_ROCM_GLIMMER_ROW_ATTN
+                or envs.VLLM_ROCM_GLIMMER_GFX950_SHARED_KV_ATTN
+                or envs.VLLM_GLIMMER_BATCHED_TREE
+            )
+            and self.head_size == 128
+            and self.alibi_slopes is None
+            and kv_cache.dtype == torch.bfloat16
+            and kv_cache.ndim == 4
+            and kv_cache.shape[1] == self.num_kv_heads
+            and kv_cache.shape[-1] == 2 * self.head_size
+            and kv_cache.stride(-1) == 1
+            and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
         )
 
     def _split_kv_cache(

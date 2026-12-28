@@ -1626,6 +1626,7 @@ package_data = {
         "models/inkling2/nvidia/ops/*.cu",
         # ZAYA1 gfx950 kernels, compiled at first use
         "models/zaya/amd/*.hip",
+        "models/muse_glimmer/amd/bf16_glimmer_tuned_conv1664.csv",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         # numa_utils.py execs NUMA-bound workers through this wrapper (default

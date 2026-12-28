@@ -878,6 +878,15 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return input_
+        if (
+            self.world_size == 2
+            and envs.VLLM_ROCM_RDNA_TP2_P2P_BROADCAST
+            and input_.is_cuda
+            and self.device_communicator is not None
+        ):
+            rdna_comm = getattr(self.device_communicator, "rdna_comm", None)
+            if rdna_comm is not None and rdna_comm.broadcast(input_, src=src):
+                return input_
         # Broadcast.
         torch.distributed.broadcast(
             input_, src=self.ranks[src], group=self.device_group

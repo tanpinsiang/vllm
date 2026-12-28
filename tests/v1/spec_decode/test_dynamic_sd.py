@@ -7,6 +7,7 @@ import pytest
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.structured_output import StructuredOutputManager
 
 
@@ -175,6 +176,36 @@ def test_scheduler_clamps_dsd_k_to_runtime_num_speculative_tokens():
     assert output.num_spec_tokens_to_schedule == 3
 
 
+def test_scheduler_keys_dsd_tier_on_running_batch_during_ramp():
+    """The tier follows the running batch -- the concurrency the schedule is
+    expressed in -- not the per-step scheduled count.
+
+    With PP=2 a request whose prompt is fully scheduled stays running but is
+    not scheduled again until its output returns. Admitting one request per
+    step therefore ramps the running batch while the step keeps scheduling
+    only the newest request's prefill: the per-step key would hold the wave
+    in the K=max tier for the whole ramp, while the running-batch key drops
+    to the K=0 band as the wave forms.
+    """
+    scheduler = create_scheduler(
+        pipeline_parallel_size=2,
+        max_num_seqs=8,
+        max_num_batched_tokens=64,
+        num_speculative_tokens=3,
+        num_speculative_tokens_per_batch_size=[(1, 4, 3), (5, 8, 0)],
+    )
+    requests = create_requests(num_requests=5, num_tokens=8)
+    for request in requests:
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        # Only the newly admitted request's prefill is scheduled; the older
+        # requests stay running unscheduled, awaiting their PP output.
+        assert len(output.num_scheduled_tokens) == 1
+
+    assert len(scheduler.running) == 5
+    assert output.num_spec_tokens_to_schedule == 0
+
+
 def test_scheduler_falls_back_to_static_k_when_dsd_not_configured():
     scheduler = create_scheduler(
         max_num_seqs=4,
@@ -252,3 +283,84 @@ def test_scheduler_passes_max_num_seqs_as_dsd_runtime_batch_limit():
     assert len(scheduler.dynamic_sd_lookup) == 17
     assert len(output.num_scheduled_tokens) == 16
     assert output.num_spec_tokens_to_schedule == 3
+
+
+@pytest.mark.parametrize("drafts", ["accept", "reject", "natural"])
+def test_dynamic_k_keeps_greedy_output_across_joins_and_preemption(drafts):
+    """Greedy output is the target's own continuation while K follows the
+    running batch through joins, preemptions and finishes."""
+    schedule = {1: 5, 2: 3, 3: 1, 4: 0}
+    scheduler = create_scheduler(
+        max_num_seqs=4,
+        max_num_batched_tokens=64,
+        num_blocks=14,
+        block_size=4,
+        num_speculative_tokens=5,
+        num_speculative_tokens_per_batch_size=[(b, b, k) for b, k in schedule.items()],
+    )
+
+    def target(tokens: list[int]) -> int:
+        return (tokens[-1] * 31 + len(tokens) * 7) % 97
+
+    requests = create_requests(num_requests=6, num_tokens=6, max_tokens=22)
+    waiting = list(requests)
+    # Accepted drafts finish a request in a few steps, so admit faster.
+    interval = 1 if drafts == "accept" else 3
+    last_k: dict[str, int] = {}
+    seen = []
+    for step in range(400):
+        if waiting and step % interval == 0:
+            scheduler.add_request(waiting.pop(0))
+        computed = {r.request_id: r.num_computed_tokens for r in requests}
+        output = scheduler.schedule()
+        ids = list(output.num_scheduled_tokens)
+        if not ids:
+            if not waiting:
+                break
+            continue
+        k = output.num_spec_tokens_to_schedule
+        assert k == schedule[len(scheduler.running)]
+        seen.append(k)
+        sampled, proposals = [], []
+        for req_id in ids:
+            request = scheduler.requests[req_id]
+            tokens = list(request.all_token_ids)
+            spec = output.scheduled_spec_decode_tokens.get(req_id, [])
+            # A request verifies what its own last step drafted.
+            assert len(spec) <= last_k.get(req_id, 0)
+            end = request.num_computed_tokens - len(spec)
+            assert end >= computed[req_id] or request.num_preemptions
+            new: list[int] = []
+            if end == len(tokens):
+                for draft in [*spec, None]:
+                    new.append(target(tokens + new))
+                    if draft != new[-1]:
+                        break
+            sampled.append(new)
+            chain = tokens + new
+            proposal = []
+            for i in range(k):
+                right = target(chain + proposal)
+                wrong = drafts == "reject" or (
+                    drafts == "natural" and (right + i) % 3 == 0
+                )
+                proposal.append((right + wrong) % 97)
+            proposals.append(proposal)
+            last_k[req_id] = k
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=ids,
+                sampled_token_ids=sampled,
+            ),
+        )
+        scheduler.update_draft_token_ids(DraftTokenIds(ids, proposals))
+    assert sum(r.num_preemptions for r in requests) > 0
+    assert {0, 1, 3, 5} <= set(seen)
+    for request in requests:
+        assert request.is_finished()
+        tokens = list(request.prompt_token_ids)
+        for token in request.output_token_ids:
+            assert token == target(tokens)
+            tokens.append(token)
+        assert request.num_output_tokens == 22

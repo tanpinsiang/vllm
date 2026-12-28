@@ -249,6 +249,29 @@ def _warmup_gemm_rs_ar() -> None:
         logger.info_once("Warmed up %d GEMM-RS/AR variants.", compiled)
 
 
+@torch.inference_mode()
+def _warmup_glimmer_nvfp4(worker: "Worker") -> None:
+    # Imported when a quantized Muse Glimmer is built on ROCm.
+    module = sys.modules.get("vllm.models.muse_glimmer.amd.nvfp4")
+    if module is None:
+        return
+    runner = worker.model_runner
+    models = [runner.get_model()]
+    if runner.speculator is not None:
+        models.append(runner.speculator.model)
+    start = time.perf_counter()
+    num_shapes = module.warmup_nvfp4_linears(
+        (m for model in models for m in model.modules()),
+        worker.scheduler_config.max_num_batched_tokens,
+    )
+    if num_shapes:
+        logger.info(
+            "Warmed up Muse Glimmer NVFP4 linears for %d weight shapes in %.1fs.",
+            num_shapes,
+            time.perf_counter() - start,
+        )
+
+
 def _autotune_kimi_k3_kda_qkvg(model: torch.nn.Module) -> None:
     module = sys.modules.get("vllm.models.kimi_k3.nvidia.low_latency_gemm")
     if module is not None:
@@ -329,6 +352,8 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
             "JIT kernel warmup finished in %.2fs.",
             time.perf_counter() - jit_warmup_start,
         )
+
+        _warmup_glimmer_nvfp4(worker)
 
     qwen_triton_warmup(worker.model_runner, worker.vllm_config.model_config)
     qwen_vl_triton_warmup(worker.model_runner)

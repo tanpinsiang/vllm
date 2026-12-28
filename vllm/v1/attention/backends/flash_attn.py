@@ -41,6 +41,7 @@ from vllm.v1.attention.backends.utils import (
     find_attention_impl_variant,
     get_dcp_local_seq_lens,
     get_num_attention_heads_from_layers,
+    maybe_symmetrize_window,
 )
 from vllm.v1.attention.ops.dcp import (
     cp_lse_ag_out_rs,
@@ -752,20 +753,6 @@ def _get_sliding_window_configs(
     return sliding_window_configs
 
 
-def _maybe_symmetrize_window(
-    window: tuple[int, int] | None,
-    causal: bool | torch.Tensor,
-) -> tuple[int, int] | None:
-    """Make a causal sliding window `(w, 0)` symmetric `(w, w)` when attention
-    is non-causal, so bidirectional queries attend in both directions. Leaves
-    full-attention `(-1, -1)` and already-symmetric windows untouched.
-    """
-    non_causal = isinstance(causal, torch.Tensor) or causal is False
-    if window is not None and window[0] >= 0 and window[1] == 0 and non_causal:
-        return (window[0], window[0])
-    return window
-
-
 class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
     # FA3/FA4:
     # Supports full cudagraphs for all cases.
@@ -832,7 +819,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             cu_seqlens_q=cu_query_lens,
             page_size=self.block_size,
             causal=causal,
-            window_size=_maybe_symmetrize_window(self.aot_sliding_window, causal),
+            window_size=maybe_symmetrize_window(self.aot_sliding_window, causal),
             num_splits=max_num_splits,
         )
 
@@ -1517,7 +1504,7 @@ class FlashAttentionImpl(AttentionImpl):
             # group can hold both windowed and global layers (e.g. Gemma-3
             # with the hybrid KV cache manager disabled), and the group spec
             # cannot describe both.
-            window = _maybe_symmetrize_window(self.sliding_window, causal)
+            window = maybe_symmetrize_window(self.sliding_window, causal)
             sliding_window_size: list[int] | None = (
                 list(window) if window is not None else None
             )

@@ -5,12 +5,15 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm import envs
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
@@ -29,13 +32,13 @@ def _dflash2_grouped_conv_kernel(
     delta_ptr,
     base_ptr,
     output_ptr,
+    block_size_ptr,
     x_stride_row,
     delta_stride_row,
     delta_stride_tap,
     base_stride_tap,
     output_stride_row,
     NUM_CHANNELS: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     TAPS: tl.constexpr,
     ELEMENT_BLOCK: tl.constexpr,
@@ -45,7 +48,7 @@ def _dflash2_grouped_conv_kernel(
     channels = col_block * ELEMENT_BLOCK + tl.arange(0, ELEMENT_BLOCK)
     mask = channels < NUM_CHANNELS
     groups = channels // GROUP_SIZE
-    position = row % BLOCK_SIZE
+    position = row % tl.load(block_size_ptr)
 
     delta_row = delta_ptr + row * delta_stride_row
     x_row = x_ptr + row * x_stride_row
@@ -83,11 +86,31 @@ def dflash2_grouped_conv_impl(
     x: torch.Tensor,
     delta: torch.Tensor,
     base: torch.Tensor,
-    block_size: int,
+    block_size: torch.Tensor,
     group_size: int,
 ) -> torch.Tensor:
-    """DFlash2 grouped convolution adapted from LightSeek TokenSpeed PR #1399."""
+    """DFlash2 grouped convolution adapted from LightSeek TokenSpeed PR #1399.
+
+    `block_size` is a one-element int32 tensor holding the query tokens per
+    request, read at run time so one compiled graph serves every block width.
+    """
     num_rows, num_channels = x.shape
+    if (
+        envs.VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FAST_CONV_NORM
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and delta.dtype == torch.bfloat16
+        and base.dtype == torch.bfloat16
+        and num_channels % 8 == 0
+    ):
+        from vllm.models.muse_glimmer.amd.dflash2_conv_norm_flydsl import (
+            dflash2_grouped_conv_flydsl,
+            is_rdna_flydsl_supported,
+        )
+
+        if is_rdna_flydsl_supported():
+            return dflash2_grouped_conv_flydsl(x, delta, base, block_size, group_size)
+
     output = torch.empty_like(x)
     if num_rows == 0:
         return output
@@ -99,13 +122,13 @@ def dflash2_grouped_conv_impl(
         delta,
         base,
         output,
+        block_size,
         x.stride(0),
         delta.stride(0),
         delta.stride(1),
         base.stride(0),
         output.stride(0),
         NUM_CHANNELS=num_channels,
-        BLOCK_SIZE=block_size,
         GROUP_SIZE=group_size,
         TAPS=base.shape[0],
         ELEMENT_BLOCK=element_block,
@@ -118,7 +141,7 @@ def dflash2_grouped_conv_fake(
     x: torch.Tensor,
     delta: torch.Tensor,
     base: torch.Tensor,
-    block_size: int,
+    block_size: torch.Tensor,
     group_size: int,
 ) -> torch.Tensor:
     return torch.empty_like(x)
@@ -136,7 +159,7 @@ def dflash2_grouped_conv(
     x: torch.Tensor,
     delta: torch.Tensor,
     base: torch.Tensor,
-    block_size: int,
+    block_size: torch.Tensor,
     group_size: int,
 ) -> torch.Tensor:
     return torch.ops.vllm.dflash2_grouped_conv(x, delta, base, block_size, group_size)
@@ -146,14 +169,20 @@ def _grouped_conv(
     hidden_states: torch.Tensor,
     delta: torch.Tensor,
     base: torch.Tensor,
-    block_size: int,
+    block_size: int | torch.Tensor,
     num_groups: int,
     group_size: int,
     taps: int,
 ) -> torch.Tensor:
     if hidden_states.is_cuda:
+        if isinstance(block_size, int):
+            block_size = torch.tensor(
+                [block_size], dtype=torch.int32, device=hidden_states.device
+            )
         return dflash2_grouped_conv(hidden_states, delta, base, block_size, group_size)
 
+    if isinstance(block_size, torch.Tensor):
+        block_size = int(block_size.item())
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
     coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
     output = coefficients[:, 0] * blocks
@@ -166,6 +195,16 @@ def _grouped_conv(
         shifted = F.pad(blocks[:-tap], (0, 0, 0, 0, tap, 0))
         output += coefficients[:, tap] * shifted * (position >= tap).view(-1, 1, 1)
     return output.flatten(-2)
+
+
+class DraftBlockWidth(nn.Module):
+    """One captured width tensor shared by all convolutions in a draft."""
+
+    def __init__(self, block_size: int) -> None:
+        super().__init__()
+        self.register_buffer(
+            "value", torch.tensor([block_size], dtype=torch.int32), persistent=False
+        )
 
 
 class DFlashGroupedConv(nn.Module):
@@ -184,7 +223,7 @@ class DFlashGroupedConv(nn.Module):
             raise ValueError(
                 f"conv_group_size={group_size} must divide hidden_size={hidden_size}."
             )
-        self.block_size = block_size
+        self.block_width = DraftBlockWidth(block_size)
         self.taps = taps
         self.group_size = group_size
         self.num_groups = hidden_size // group_size
@@ -209,7 +248,7 @@ class DFlashGroupedConv(nn.Module):
             hidden_states,
             delta,
             self.base_kernel[side],
-            self.block_size,
+            self.block_width.value,
             self.num_groups,
             self.group_size,
             self.taps,
@@ -270,12 +309,69 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             **conv_args, prefix=maybe_prefix(prefix, "mlp_conv")
         )
 
+    def _use_rdna_fast_conv_norm(self, hidden_states: torch.Tensor) -> bool:
+        if (
+            not envs.VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FAST_CONV_NORM
+            or not hidden_states.is_cuda
+            or hidden_states.dtype != torch.bfloat16
+            or self.hidden_size % 8 != 0
+            or not self.input_layernorm.has_weight
+            or not self.post_attention_layernorm.has_weight
+        ):
+            return False
+        from vllm.models.muse_glimmer.amd.dflash2_conv_norm_flydsl import (
+            is_rdna_flydsl_supported,
+        )
+
+        return is_rdna_flydsl_supported()
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._use_rdna_fast_conv_norm(hidden_states):
+            from vllm.models.muse_glimmer.amd.dflash2_conv_norm_flydsl import (
+                fast_drafter_rms_norm_op,
+                fused_conv_residual_norm,
+            )
+
+            if residual is None:
+                residual = hidden_states
+                hidden_states, _ = fast_drafter_rms_norm_op(
+                    hidden_states,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                    None,
+                )
+            else:
+                hidden_states, residual = fast_drafter_rms_norm_op(
+                    hidden_states,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                    residual,
+                )
+
+            hidden_states, coefficients = self.attention_conv.prepare(hidden_states)
+            hidden_states = self.self_attn(
+                positions=positions, hidden_states=hidden_states
+            )
+            hidden_states, residual = fused_conv_residual_norm(
+                hidden_states,
+                coefficients,
+                self.attention_conv.base_kernel[1],
+                residual,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+                self.attention_conv.block_width.value,
+                self.attention_conv.group_size,
+            )
+            hidden_states, coefficients = self.mlp_conv.prepare(hidden_states)
+            hidden_states = self.mlp(hidden_states)
+            hidden_states = self.mlp_conv.finish(hidden_states, coefficients)
+            return hidden_states, residual
+
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -293,7 +389,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         return hidden_states, residual
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["anchor_stride"])
 def _dflash2_score_edges_kernel(
     predecessor_ptr,
     successor_ptr,
@@ -512,8 +608,70 @@ class CandidateSelector(nn.Module):
         )
 
 
+logger = init_logger(__name__)
+
+
+def _glimmer_exact_or_aiter_topk(
+    logits: torch.Tensor, k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Exact 2-stage sharded FlyDSL top-16 for small rows (M=1..32) on MI355X
+    # preserves full 202,048 vocab and exact lower-index-wins tie-breaking.
+    if (
+        envs.VLLM_ROCM_GLIMMER_MI355X_EXACT_TOPK16
+        and k == 16
+        and logits.is_cuda
+        and logits.dtype == torch.bfloat16
+        and 1 <= logits.shape[0] <= 32
+        and logits.shape[1] == 202048
+    ):
+        from vllm.platforms.rocm import on_gfx950
+
+        if on_gfx950():
+            from vllm.models.muse_glimmer.amd.mi355x_exact_topk16_flydsl import (
+                mi355x_exact_topk16,
+            )
+
+            logger.info_once(
+                "Glimmer DFlash2 MI355X exact FlyDSL top-16 active on small batches"
+            )
+            return mi355x_exact_topk16(logits, k)
+    if envs.VLLM_ROCM_GLIMMER_DFLASH_AITER_TOPK:
+        from vllm._aiter_ops import is_aiter_found_and_supported
+
+        if is_aiter_found_and_supported():
+            return _aiter_glimmer_topk(logits, k)
+    return torch.topk(logits, k, dim=-1)
+
+
+def _aiter_glimmer_topk(
+    logits: torch.Tensor, k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Keep the narrow path's candidate ordering. AITER may choose different
+    # vocabulary indices among exactly tied BF16 values.
+    if (
+        k != 16
+        or not logits.is_cuda
+        or logits.dtype != torch.bfloat16
+        or logits.shape[0] < 64
+        or logits.shape[1] != 202048
+    ):
+        return torch.topk(logits, k, dim=-1)
+    from aiter.ops.topk_plain import topk_plain
+
+    logger.info_once("Glimmer DFlash2 AITER top-16 active on large batches")
+    values = logits.new_empty((logits.shape[0], k))
+    ids = logits.new_empty(values.shape, dtype=torch.int32)
+    topk_plain(logits, ids, values, k)
+    return values, ids
+
+
 class DFlash2Qwen3Model(DFlashQwen3Model):
+    supports_narrow_draft_selector = True
     decoder_layer_cls = DFlash2Qwen3DecoderLayer
+
+    def set_draft_block_size(self, block_size: int) -> None:
+        """Set the query tokens per request of the next forward."""
+        self.conv_block_width.value.fill_(block_size)
 
     def __init__(
         self,
@@ -531,6 +689,15 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
         self.input_embedding_scale = float(
             draft_config.get("input_embedding_scale", 1.0)
         )
+        speculative_config = vllm_config.speculative_config
+        assert speculative_config is not None
+        speculator_config = speculative_config.speculator_config
+        assert isinstance(speculator_config, DFlash2SpeculatorConfig)
+        self.conv_block_width = DraftBlockWidth(speculator_config.num_query_tokens)
+        for module in list(self.modules()):
+            if isinstance(module, DFlashGroupedConv):
+                # Sharing the owner module keeps one buffer after .to() as well.
+                module.block_width = self.conv_block_width
         # Without its own tag the selector shares the draft head's compile cache.
         with set_model_tag("dflash2_candidate_selector"):
             self.candidate_selector = CandidateSelector(
@@ -544,6 +711,122 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return super().embed_input_ids(input_ids) * self.input_embedding_scale
+
+    def _build_context_kv_buffers(
+        self, layers_attn: list[nn.Module], has_bias: bool
+    ) -> None:
+        super()._build_context_kv_buffers(layers_attn, has_bias)
+        if (
+            envs.VLLM_ROCM_GLIMMER_DFLASH_FUSED_KV_ONLY
+            and current_platform.is_rocm()
+            and self._fused_kv_weight is None
+        ):
+            from vllm.models.muse_glimmer.amd.nvfp4 import DFlashKVProjection
+
+            if isinstance(self._context_kv_proj, DFlashKVProjection):
+                self._context_kv_proj.refill(self._context_qkv_projs)
+            elif self._context_kv_proj is None:
+                self._context_kv_proj = DFlashKVProjection.create(
+                    self._context_qkv_projs, self._context_q_sizes
+                )
+
+    def _normalize_context_states(self, context_states: torch.Tensor) -> torch.Tensor:
+        if (
+            envs.VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FAST_CONV_NORM
+            and context_states.is_cuda
+            and context_states.dtype == torch.bfloat16
+            and context_states.shape[-1] % 8 == 0
+        ):
+            from vllm.models.muse_glimmer.amd.dflash2_conv_norm_flydsl import (
+                fast_drafter_rms_norm_op,
+                is_rdna_flydsl_supported,
+            )
+
+            if is_rdna_flydsl_supported():
+                out, _ = fast_drafter_rms_norm_op(
+                    context_states,
+                    self._hidden_norm_weight,
+                    self._rms_norm_eps,
+                    None,
+                )
+                return out
+        return super()._normalize_context_states(context_states)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        input_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if input_embeds is None:
+            input_embeds = self.embed_input_ids(input_ids)
+
+        hidden_states = input_embeds
+        if (
+            envs.VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FAST_CONV_NORM
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and self.config.hidden_size % 8 == 0
+            and len(self.layers) > 0
+            and self.norm.has_weight
+            and all(
+                type(layer) is DFlash2Qwen3DecoderLayer
+                and layer.input_layernorm.has_weight
+                and layer.post_attention_layernorm.has_weight
+                for layer in self.layers
+            )
+        ):
+            from vllm.models.muse_glimmer.amd.dflash2_conv_norm_flydsl import (
+                fast_drafter_rms_norm_op,
+                fused_conv_residual_norm,
+                is_rdna_flydsl_supported,
+            )
+
+            if is_rdna_flydsl_supported():
+                residual = hidden_states
+                first_norm = self.layers[0].input_layernorm
+                hidden_states, _ = fast_drafter_rms_norm_op(
+                    hidden_states,
+                    first_norm.weight,
+                    first_norm.variance_epsilon,
+                    None,
+                )
+                num_layers = len(self.layers)
+                for idx, layer in enumerate(self.layers):
+                    hidden_states, coeffs = layer.attention_conv.prepare(hidden_states)
+                    hidden_states = layer.self_attn(
+                        positions=positions, hidden_states=hidden_states
+                    )
+                    hidden_states, residual = fused_conv_residual_norm(
+                        hidden_states,
+                        coeffs,
+                        layer.attention_conv.base_kernel[1],
+                        residual,
+                        layer.post_attention_layernorm.weight,
+                        layer.post_attention_layernorm.variance_epsilon,
+                        layer.attention_conv.block_width.value,
+                        layer.attention_conv.group_size,
+                    )
+                    hidden_states, coeffs = layer.mlp_conv.prepare(hidden_states)
+                    hidden_states = layer.mlp(hidden_states)
+                    next_norm = (
+                        self.layers[idx + 1].input_layernorm
+                        if idx + 1 < num_layers
+                        else self.norm
+                    )
+                    hidden_states, residual = fused_conv_residual_norm(
+                        hidden_states,
+                        coeffs,
+                        layer.mlp_conv.base_kernel[1],
+                        residual,
+                        next_norm.weight,
+                        next_norm.variance_epsilon,
+                        layer.mlp_conv.block_width.value,
+                        layer.mlp_conv.group_size,
+                    )
+                return hidden_states
+
+        return super().forward(input_ids, positions, input_embeds)
 
 
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
@@ -567,6 +850,47 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        k = self.model.candidate_selector.top_k
+        if current_platform.is_rocm() and self.lm_head.tp_size == 1:
+            if envs.VLLM_ROCM_GLIMMER_MI355X_EXACT_TOPK16:
+                return self.candidate_logits_processor.get_top_k_tokens(
+                    self.lm_head,
+                    hidden_states,
+                    k,
+                    local_topk=_glimmer_exact_or_aiter_topk,
+                )
+            if envs.VLLM_ROCM_GLIMMER_DFLASH_AITER_TOPK:
+                from vllm._aiter_ops import is_aiter_found_and_supported
+
+                if is_aiter_found_and_supported():
+                    return self.candidate_logits_processor.get_top_k_tokens(
+                        self.lm_head, hidden_states, k, local_topk=_aiter_glimmer_topk
+                    )
         return self.candidate_logits_processor.get_top_k_tokens(
-            self.lm_head, hidden_states, self.model.candidate_selector.top_k
+            self.lm_head, hidden_states, k
         )
+
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        if (
+            envs.VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FAST_CONV_NORM
+            and len(self.model.layers) > 0
+            and isinstance(self.model.layers[0], DFlash2Qwen3DecoderLayer)
+            and self.model.config.hidden_size % 8 == 0
+        ):
+            from vllm.models.muse_glimmer.amd.dflash2_conv_norm_flydsl import (
+                is_rdna_flydsl_supported,
+                warm_up_drafter_conv_norm,
+            )
+
+            layer0 = self.model.layers[0]
+            if is_rdna_flydsl_supported() and layer0.input_layernorm.weight.is_cuda:
+                conv = layer0.attention_conv
+                warm_up_drafter_conv_norm(
+                    layer0.input_layernorm.weight.device,
+                    self.model.config.hidden_size,
+                    conv.taps,
+                    conv.group_size,
+                    layer0.input_layernorm.variance_epsilon,
+                    layer0.input_layernorm.weight.dtype,
+                )

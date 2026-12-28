@@ -8,6 +8,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.utils.torch_utils import direct_register_custom_op
 
 
 @triton.jit
@@ -35,7 +36,9 @@ def _apply_gate_kernel(
     tl.store(Out + idx, value * weight, mask)
 
 
-def apply_packed_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+def apply_packed_gate(
+    x: torch.Tensor, gate: torch.Tensor, *, inplace: bool = False
+) -> torch.Tensor:
     """Read the strided gate directly from the packed QKVG projection."""
     if (
         not x.is_contiguous()
@@ -43,9 +46,10 @@ def apply_packed_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         or x.dtype != torch.bfloat16
         or gate.dtype != x.dtype
     ):
-        return torch.sigmoid(gate) * x
+        weight = torch.sigmoid(gate)
+        return x.mul_(weight) if inplace else weight * x
     n, width = x.shape
-    out = torch.empty_like(x)
+    out = x if inplace else torch.empty_like(x)
     if n:
         block = 1024
         _apply_gate_kernel[(n, triton.cdiv(width, block))](
@@ -60,7 +64,7 @@ def apply_packed_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@triton.jit(do_not_specialize=["num_tokens"])
+@triton.jit(do_not_specialize=["num_tokens", "num_slots"])
 def _weightless_qk_norm_rope_kernel(
     qkv,
     positions,
@@ -76,6 +80,18 @@ def _weightless_qk_norm_rope_kernel(
     q_scale: tl.constexpr,
     BLOCK: tl.constexpr,
     launch_pdl: tl.constexpr,
+    key_cache=None,
+    value_cache=None,
+    slots=None,
+    num_slots=0,
+    PAGE: tl.constexpr = 0,
+    KS0: tl.constexpr = 0,
+    KS1: tl.constexpr = 0,
+    KS2: tl.constexpr = 0,
+    VS0: tl.constexpr = 0,
+    VS1: tl.constexpr = 0,
+    VS2: tl.constexpr = 0,
+    WRITE_K: tl.constexpr = True,
 ):
     # Each program handles the same head across a block of tokens.
     tokens = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -109,8 +125,25 @@ def _weightless_qk_norm_rope_kernel(
 
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
-    tl.store(dst, x, active[:, None])
-    tl.store(dst + 64, y, active[:, None])
+    if head < num_q_heads or WRITE_K:
+        tl.store(dst, x, active[:, None])
+        tl.store(dst + 64, y, active[:, None])
+    if slots is not None and head >= num_q_heads:
+        slot = tl.load(slots + rows, active & (tokens < num_slots), -1).to(tl.int64)
+        kv_head = head - num_q_heads
+        block = slot // PAGE
+        offset = slot % PAGE
+        cache_col = cols[None, :]
+        mask = (slot >= 0)[:, None]
+        k_at = (block * KS0 + offset * KS1 + kv_head * KS2)[:, None] + cache_col
+        v_at = (block * VS0 + offset * VS1 + kv_head * VS2)[:, None] + cache_col
+        v_src = src + num_kv_heads * 128
+        vx = tl.load(v_src, mask, 0)
+        vy = tl.load(v_src + 64, mask, 0)
+        tl.store(key_cache + k_at, x, mask)
+        tl.store(key_cache + k_at + 64, y, mask)
+        tl.store(value_cache + v_at, vx, mask)
+        tl.store(value_cache + v_at + 64, vy, mask)
 
 
 def fused_weightless_qk_norm_rope(
@@ -147,6 +180,130 @@ def fused_weightless_qk_norm_rope(
         launch_pdl=current_platform.is_arch_support_pdl(),
     )
     return q, k
+
+
+def weightless_qk_rope_cache(
+    qkv,
+    positions,
+    cos_sin_cache,
+    num_q_heads,
+    num_kv_heads,
+    eps,
+    q_scale,
+    key_cache,
+    value_cache,
+    slots,
+    *,
+    write_key=True,
+):
+    """Normalize packed Q/K and scatter the rounded K and unchanged V."""
+    n = qkv.shape[0]
+    q = qkv.new_empty((n, num_q_heads * 128))
+    k = qkv.new_empty((n, num_kv_heads * 128))
+    if n:
+        block = 8
+        _weightless_qk_norm_rope_kernel[
+            (triton.cdiv(n, block), num_q_heads + num_kv_heads)
+        ](
+            qkv,
+            positions,
+            cos_sin_cache,
+            q,
+            k,
+            n,
+            qkv.stride(0),
+            positions.stride(0),
+            num_q_heads,
+            num_kv_heads,
+            eps,
+            q_scale,
+            block,
+            False,
+            key_cache,
+            value_cache,
+            slots,
+            slots.numel(),
+            key_cache.shape[1],
+            *key_cache.stride()[:3],
+            *value_cache.stride()[:3],
+            write_key,
+        )
+    return q, k
+
+
+def _glimmer_qk_cache(
+    qkv: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor | None,
+    num_q_heads: int,
+    num_kv_heads: int,
+    eps: float,
+    q_scale: float,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.model_executor.layers.attention.attention import get_attention_context
+
+    _, layer, cache, slots = get_attention_context(layer_name)
+    args = (qkv, positions, cos_sin_cache, num_q_heads, num_kv_heads, eps, q_scale)
+    if slots is None:
+        return fused_weightless_qk_norm_rope(*args)
+    key, value = layer.impl._split_kv_cache(cache, use_typed=True)
+    return weightless_qk_rope_cache(*args, key, value, slots)
+
+
+def _glimmer_qk_cache_fake(
+    qkv: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor | None,
+    num_q_heads: int,
+    num_kv_heads: int,
+    eps: float,
+    q_scale: float,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        qkv.new_empty((qkv.shape[0], num_q_heads * 128)),
+        qkv.new_empty((qkv.shape[0], num_kv_heads * 128)),
+    )
+
+
+direct_register_custom_op(
+    op_name="glimmer_qk_cache",
+    op_func=_glimmer_qk_cache,
+    fake_impl=_glimmer_qk_cache_fake,
+)
+
+
+def _rdna_target_qk_cache(
+    qkv: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor | None,
+    num_q_heads: int,
+    num_kv_heads: int,
+    eps: float,
+    q_scale: float,
+    layer_name: str,
+) -> torch.Tensor:
+    from vllm.model_executor.layers.attention.attention import get_attention_context
+    from vllm.models.muse_glimmer.amd.target_qknorm_rope_kv_flydsl import insert
+
+    if num_q_heads != 16 * num_kv_heads:
+        raise ValueError("RDNA Glimmer target requires 16 queries per KV head")
+    _, _, kv, slots = get_attention_context(layer_name)
+    return insert(qkv, positions, cos_sin_cache, num_q_heads, eps, q_scale, slots, kv)
+
+
+def _rdna_target_qk_cache_fake(
+    qkv, positions, cos_sin_cache, num_q_heads, num_kv_heads, eps, q_scale, layer_name
+):
+    return qkv.new_empty(qkv.shape[0], num_q_heads * 128)
+
+
+direct_register_custom_op(
+    op_name="glimmer_rdna_target_qk_cache",
+    op_func=_rdna_target_qk_cache,
+    fake_impl=_rdna_target_qk_cache_fake,
+)
 
 
 @cache
@@ -268,3 +425,113 @@ def fused_sandwich_norm(
             launch_pdl=current_platform.is_arch_support_pdl(),
         )
     return y, out
+
+
+@triton.jit
+def _boundary_inv_rms(
+    x,
+    EPS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    THREADS: tl.constexpr,
+    WAVE: tl.constexpr,
+):
+    # ATen's contiguous float mean (Reduce.cuh) uses four accumulators
+    # per thread. Match its serial vector sums and then its shuffle order.
+    parts = (x * x,)
+    for i in tl.static_range(tl.constexpr((BLOCK // (4 * THREADS)).bit_length() - 1)):
+        halves = ()
+        for j in tl.static_range(len(parts)):
+            halves += tl.split(tl.trans(tl.reshape(parts[j], (2, BLOCK >> (i + 1)))))
+        parts = halves
+    acc = parts[0]  # ty: ignore[index-out-of-bounds]
+    for k in tl.static_range(1, tl.cdiv(WIDTH, 4 * THREADS)):
+        acc += parts[k]
+    ac, bd = tl.split(tl.reshape(acc, (THREADS, 2, 2)))
+    a, c = tl.split(ac)
+    b, d = tl.split(bd)
+    sums = a + b + c + d
+    for i in tl.static_range(tl.constexpr((THREADS // WAVE).bit_length() - 1)):
+        lo, hi = tl.split(tl.trans(tl.reshape(sums, (2, THREADS >> (i + 1)))))
+        sums = lo + hi
+    for i in tl.static_range(tl.constexpr(WAVE.bit_length() - 1)):
+        even, odd = tl.split(tl.reshape(sums, (WAVE >> (i + 1), 2)))
+        sums = even + odd
+    variance = tl.sum(sums, 0) * (1.0 / WIDTH)
+    # The native FP32 rsqrt instruction can differ from torch.rsqrt by one ULP.
+    return tl.rsqrt((variance + EPS).to(tl.float64)).to(tl.float32)
+
+
+@triton.jit
+def _boundary_norm_kernel(
+    X,
+    Weight,
+    Residual,
+    Final,
+    State,
+    Out,
+    x_stride,
+    residual_stride,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    EPS: tl.constexpr,
+    FINAL_EPS: tl.constexpr,
+    THREADS: tl.constexpr,
+    WAVE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, BLOCK)
+    mask = col < WIDTH
+    idx = row * WIDTH + col
+    x = tl.load(X + row * x_stride + col, mask, 0.0).to(tl.float32)
+    weight = tl.load(Weight + col, mask, 0.0).to(tl.float32) + 1.0
+    inv = _boundary_inv_rms(x, EPS, WIDTH, BLOCK, THREADS, WAVE)
+    y = (x * inv * weight).to(tl.bfloat16)
+    if Residual is not None:
+        # Both post-FFN norm and residual add round before the final RMSNorm.
+        r = tl.load(Residual + row * residual_stride + col, mask, 0.0)
+        state = (y.to(tl.float32) + r.to(tl.float32)).to(tl.bfloat16)
+        tl.store(State + idx, state, mask)
+        z = state.to(tl.float32)
+        scale = tl.load(Final + col, mask, 0.0).to(tl.float32)
+        inv = _boundary_inv_rms(z, FINAL_EPS, WIDTH, BLOCK, THREADS, WAVE)
+        y = (z * inv * scale).to(tl.bfloat16)
+    tl.store(Out + idx, y, mask)
+
+
+def boundary_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    residual: torch.Tensor | None = None,
+    final_weight: torch.Tensor | None = None,
+    final_eps: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the pre-norm draft tap and the normalized decoder input or output."""
+    rows, width = x.shape
+    out = x.new_empty((rows, width))
+    state = x if residual is None else torch.empty_like(out)
+    if rows:
+        # ATen assigns up to 512 threads per block, at least one wave per row.
+        wave = torch.cuda.get_device_properties(x.device).warp_size if x.is_cuda else 32
+        block = max(triton.next_power_of_2(width), 4 * wave)
+        threads = min(block // 4, max(wave, 512 >> (rows.bit_length() - 1)))
+        _boundary_norm_kernel[(rows,)](
+            x,
+            weight,
+            residual,
+            final_weight,
+            state,
+            out,
+            x.stride(0),
+            residual.stride(0) if residual is not None else 0,
+            width,
+            block,
+            eps,
+            final_eps,
+            threads,
+            wave,
+            num_warps=8,
+            enable_fp_fusion=False,
+        )
+    return state, out

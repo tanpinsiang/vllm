@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from vllm import ir
+from vllm import envs, ir
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.platforms import CpuArchEnum, current_platform
@@ -145,6 +145,20 @@ class SiluAndMul(CustomOp):
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         d = x.shape[-1] // 2
+        if (
+            envs.VLLM_ROCM_GLIMMER_BF16_AITER_SWIGLU
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and x.shape[0] >= 8192
+            and x.is_contiguous()
+            and torch.version.hip is not None
+        ):
+            from aiter.ops.activation import silu_and_mul as aiter_silu_and_mul
+
+            logger.info_once("Glimmer BF16 AITER SwiGLU active (M>=8192).")
+            out = torch.empty((x.shape[0], d), dtype=x.dtype, device=x.device)
+            aiter_silu_and_mul(out, x)
+            return out
         output_shape = x.shape[:-1] + (d,)
         out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
         self.op(out, x)

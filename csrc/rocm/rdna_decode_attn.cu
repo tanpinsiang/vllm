@@ -636,15 +636,15 @@ struct Decode {
 #endif
   }
 
-  template <typename OutT>
+  template <typename OutT, bool kTree>
   static __device__ __forceinline__ void wmma_body(
       const elem_t* __restrict__ q, const elem_t* __restrict__ kv,
       const int* __restrict__ blockTable, float* __restrict__ partialAcc,
       float* __restrict__ partialMax, float* __restrict__ partialSum,
       int* __restrict__ counters, OutT* __restrict__ out, const int seqLen,
       int pageIndices, int blockTableWidth, float scale, int cooperative,
-      char* __restrict__ lds, const int* __restrict__ mmRanges,
-      int mmCapacity) {
+      char* __restrict__ lds, const int* __restrict__ mmRanges, int mmCapacity,
+      int queryPadding, const int* __restrict__ treeRows) {
     const int thread = threadIdx.x;
     const int lane = thread & (kWaveSize - 1);
     const int wave = __builtin_amdgcn_readfirstlane(thread / kWaveSize);
@@ -661,9 +661,9 @@ struct Decode {
     __builtin_assume(seqLen > 0);
     const int numBlocks = (seqLen + kBlockKeys - 1) / kBlockKeys;
     // With a window, the first block with a visible key.
-    const int firstBlock =
-        kWindow ? max(0, seqLen - kMaxQueryLen - (kWindow - 1)) / kBlockKeys
-                : 0;
+    const int firstVisibleKey =
+        seqLen - kMaxQueryLen + queryPadding - (kWindow - 1);
+    const int firstBlock = kWindow ? max(0, firstVisibleKey) / kBlockKeys : 0;
     int numSegments;
     if constexpr (kBatched) {
       // The host's segment cap is in the upper bits of cooperative.
@@ -725,6 +725,8 @@ struct Decode {
     const elem_t* kvHeadBase = kv + (size_t)kvHead * (kPageSize * kKvRowElems);
     const int laneDim = dimPart * kPartDims + kLaneDims * laneRow;
     const int firstChunk = dimPart * kPartChunks;
+    const int treeContext =
+        kMaxQueryLen == 1 && treeRows ? seqLen - treeRows[0] - 1 : seqLen;
 
     // Load this wave's tile of `block` and the pages of the next block.
     auto issue = [&](Tile& tile, int block) {
@@ -732,21 +734,35 @@ struct Decode {
       if (block + numSegments < numBlocks)
         pageIndices =
             block_pages(blockTable, block + numSegments, lane, seqLen);
+      const int tileKey = block * kBlockKeys + keyTile * 16;
       const elem_t* src =
           kvHeadBase + (size_t)page * kPageElems +
-          (size_t)((block * kBlockKeys + keyTile * 16) % kPageSize) *
-              kKvRowElems +
+          (size_t)(tileKey % kPageSize) * kKvRowElems +
           (size_t)laneHalf * kKvRowElems + laneDim;
+      auto key_address = [&](int e) {
+        if constexpr (kMaxQueryLen == 1) {
+          // Preserve the serial key order, including the split and tile
+          // boundaries, while reading each ancestor's physical cache slot.
+          const int key = tileKey + 2 * e + laneHalf;
+          if (treeRows && key >= treeContext && key < seqLen) {
+            const int physical = treeContext + treeRows[1 + key - treeContext];
+            return kvHeadBase +
+                   (size_t)blockTable[physical / kPageSize] * kPageElems +
+                   (size_t)(physical % kPageSize) * kKvRowElems + laneDim;
+          }
+        }
+        return src + 2 * e * kKvRowElems;
+      };
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         tile.v[e] =
             (kAblate & 1)
                 ? vrow_t{}
-                : *(const vrow_t*)(src + 2 * e * kKvRowElems + kHeadDim);
+                : *(const vrow_t*)(key_address(e) + kHeadDim);
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         tile.k[e] = (kAblate & 4) ? vrow_t{}
-                                  : *(const vrow_t*)(src + 2 * e * kKvRowElems);
+                                  : *(const vrow_t*)key_address(e);
       // Keep the loads from sinking to their first use.
       asm volatile("" ::: "memory");
     };
@@ -876,17 +892,16 @@ struct Decode {
           if (tileKey + 2 * e + laneHalf >= seqLen) v[e] = vrow_t{};
       }
       if constexpr (kWindow) {
-        if (__builtin_expect(tileKey < context - (kWindow - 1), 0)) {
+        if (__builtin_expect(tileKey < firstVisibleKey, 0)) {
 #pragma unroll
           for (int e = 0; e < 8; ++e)
-            if (tileKey + 2 * e + laneHalf < context - (kWindow - 1))
-              v[e] = vrow_t{};
+            if (tileKey + 2 * e + laneHalf < firstVisibleKey) v[e] = vrow_t{};
         }
       }
 
       // Lane holds row laneRow, keys tileKey + 2e + laneHalf. Mask only edge
       // tiles; the scale is applied in the exponent.
-      const bool pastContext = tileKey + 16 > context + 1;
+      const bool pastContext = tileKey + 16 > context + (kTree ? 0 : 1);
       const bool belowWindow =
           kWindow && tileKey < context + kMaxQueryLen - kWindow;
 #pragma unroll
@@ -894,14 +909,25 @@ struct Decode {
         if (__builtin_expect(pastContext || belowWindow, 0)) {
           // The row's last key: its token's own, or its multimodal range's
           // end. Here, not before the loop: a register the loop would hold.
-          const int lastKey =
-              mm_last_key(mmRanges, mmCapacity, context + rowToken[rt], seqLen);
+          const int depth = kTree ? treeRows[2 * rowToken[rt] + 1] : rowToken[rt];
+          const unsigned ancestors = kTree ? treeRows[2 * rowToken[rt]] : 0;
+          const int lastKey = kTree
+                                  ? seqLen - 1
+                                  : mm_last_key(mmRanges, mmCapacity,
+                                                context + rowToken[rt], seqLen);
 #pragma unroll
           for (int e = 0; e < 8; ++e) {
             const int key = tileKey + 2 * e + laneHalf;
-            const bool causal = key <= lastKey;
+            bool causal = key <= lastKey;
+            if constexpr (kTree)
+              if (causal && key >= context) {
+                causal = (ancestors & (1u << (key - context))) != 0;
+                if constexpr (kWindow)
+                  if (causal && depth - treeRows[2 * (key - context) + 1] >= kWindow)
+                    causal = false;
+              }
             if constexpr (kWindow)
-              if (key < context + rowToken[rt] - (kWindow - 1))
+              if ((!kTree || key < context) && key < context + depth - (kWindow - 1))
                 scores[rt][e] = -INFINITY;
             if (!causal) scores[rt][e] = -INFINITY;
           }
@@ -1241,7 +1267,7 @@ struct DecodeBatch {
 
 // A is the GPU family the entry is built for: an entry in two families'
 // tables is two kernels, each in its family's code objects.
-template <DecodeConfig C, bool kBatched, typename OutT, Arch A>
+template <DecodeConfig C, bool kBatched, typename OutT, Arch A, bool kTree = false>
 __global__ __launch_bounds__((Decode<C, kBatched>::kThreads)) void decode_attn(
     const typename Decode<C, kBatched>::elem_t* __restrict__ q,
     const typename Decode<C, kBatched>::elem_t* __restrict__ kv,
@@ -1250,25 +1276,39 @@ __global__ __launch_bounds__((Decode<C, kBatched>::kThreads)) void decode_attn(
     int* __restrict__ counters, OutT* __restrict__ out,
     const int* __restrict__ seqLens, int blockTableWidth, float scale,
     int cooperative, DecodeBatch batch, const int* __restrict__ mmRanges,
-    int mmCapacity) {
+    int mmCapacity, int queryPadding, const int* __restrict__ treeRows = nullptr,
+    int verifyRows = 0, bool rowwiseBatch = false) {
   using K = Decode<C, kBatched>;
   __shared__ __attribute__((aligned(16))) char lds[K::kLds];
-  if constexpr (kBatched) {
+  const bool rowwise = !kBatched && K::kMaxQueryLen == 1 && verifyRows > 0;
+  if (kBatched || rowwise) {
     const int seq = blockIdx.y;
     constexpr int kSeqElems = K::kMaxQueryLen * K::kNumQHeads * K::kHeadDim;
     q += (size_t)seq * kSeqElems;
     out += (size_t)seq * kSeqElems;
-    blockTable += (size_t)seq * batch.blockTableStride;
+    const int request = rowwiseBatch ? seq / verifyRows : seq;
+    blockTable += (size_t)request * batch.blockTableStride;
     partialAcc += (size_t)seq * batch.accStride;
     partialMax += (size_t)seq * batch.statStride;
     partialSum += (size_t)seq * batch.statStride;
     counters += (size_t)seq * batch.counterStride;
-    seqLens += seq;
-    // mmStride is 0 without ranges.
-    mmRanges += (size_t)seq * batch.mmStride;
+    if constexpr (kBatched) {
+      seqLens += seq;
+      // mmStride is 0 without ranges.
+      mmRanges += (size_t)seq * batch.mmStride;
+    }
+    if (rowwiseBatch) seqLens += request;
   }
-  // Load S and the first pages together.
-  const int seqLen = __builtin_amdgcn_readfirstlane(*seqLens);
+  int seqLen = __builtin_amdgcn_readfirstlane(*seqLens);
+  if (rowwise) {
+    if (seqLen < verifyRows) return;
+    int depth = rowwiseBatch ? blockIdx.y % verifyRows : blockIdx.y;
+    if (treeRows) {
+      treeRows += 17 * blockIdx.y;
+      depth = treeRows[0];
+    }
+    seqLen += depth + 1 - verifyRows;
+  }
   if constexpr (K::kDotProduct) {
     const int pageIndices = K::dot_first_pages(blockTable, blockTableWidth);
     K::template dot_body<OutT>(q, kv, blockTable, partialAcc, partialMax,
@@ -1281,16 +1321,16 @@ __global__ __launch_bounds__((Decode<C, kBatched>::kThreads)) void decode_attn(
       // CUDA-graph padding.
       if (seqLen <= 0) return;
     }
-    K::template wmma_body<OutT>(q, kv, blockTable, partialAcc, partialMax,
+    K::template wmma_body<OutT, kTree>(q, kv, blockTable, partialAcc, partialMax,
                                 partialSum, counters, out, seqLen, pageIndices,
                                 blockTableWidth, scale, cooperative, lds,
-                                mmRanges, mmCapacity);
+                                mmRanges, mmCapacity, queryPadding, treeRows);
   }
 }
 
 // Arguments are checked by rdna_registry.cu.
-template <DecodeConfig C, bool kBatched, Arch A>
-void launch_decode(const LaunchArgs& a) {
+template <DecodeConfig C, bool kBatched, Arch A, bool kTree>
+void launch_decode_impl(const LaunchArgs& a) {
   using K = Decode<C, kBatched>;
   using elem_t = typename K::elem_t;
   static_assert(!kBatched || !K::kDotProduct,
@@ -1304,14 +1344,14 @@ void launch_decode(const LaunchArgs& a) {
     (void)hipDeviceGetAttribute(&numWgps, hipDeviceAttributeMultiprocessorCount,
                                 device);
     (void)hipOccupancyMaxActiveBlocksPerMultiprocessor(
-        &perWgp, decode_attn<C, kBatched, elem_t, A>, K::kThreads, 0);
+        &perWgp, decode_attn<C, kBatched, elem_t, A, kTree>, K::kThreads, 0);
     // The runtime assumes 64 KiB of LDS per WGP; every family has 128 KiB
     // (64 KiB at most per workgroup).  VGPRs are allocated in blocks of 24
     // with 1536 a SIMD lane, of 16 with 1024.
     hipFuncAttributes attrs;
     if (hipFuncGetAttributes(
             &attrs, reinterpret_cast<const void*>(
-                        decode_attn<C, kBatched, elem_t, A>)) == hipSuccess) {
+                        decode_attn<C, kBatched, elem_t, A, kTree>)) == hipSuccess) {
       constexpr int vgprs = lane_vgprs(A), block = vgprs == 1536 ? 24 : 16;
       const int wavesPerSimd =
           std::min(16, vgprs / ((attrs.numRegs + block - 1) / block * block));
@@ -1339,13 +1379,27 @@ void launch_decode(const LaunchArgs& a) {
     cooperative |=
         std::max(1, (batchTarget + a.nseq * groups - 1) / (a.nseq * groups))
         << 1;
-    batch = {a.bt_stride, a.acc_stride, a.ml_stride, a.cnt_stride, a.mm_stride};
   }
-  hipLaunchKernelGGL((decode_attn<C, kBatched, elem_t, A>), grid, threads, 0,
+  if (kBatched || a.verify_rows)
+    batch = {a.bt_stride, a.acc_stride, a.ml_stride, a.cnt_stride, a.mm_stride};
+  hipLaunchKernelGGL((decode_attn<C, kBatched, elem_t, A, kTree>), grid, threads, 0,
                      a.stream, static_cast<const elem_t*>(a.q),
                      static_cast<const elem_t*>(a.kv), a.bt, a.acc, a.m, a.l,
                      a.cnt, static_cast<elem_t*>(a.out), a.seq_lens, a.bt_width,
-                     a.scale, cooperative, batch, a.mm_ranges, a.mm_capacity);
+                     a.scale, cooperative, batch, a.mm_ranges, a.mm_capacity,
+                     a.query_padding, a.tree_rows, a.verify_rows,
+                     a.rowwise_batch);
+}
+
+template <DecodeConfig C, bool kBatched, Arch A>
+void launch_decode(const LaunchArgs& a) {
+  if constexpr (!kBatched && !C.dot_product && C.max_query_len == 16) {
+    if (a.tree_rows) {
+      launch_decode_impl<C, kBatched, A, true>(a);
+      return;
+    }
+  }
+  launch_decode_impl<C, kBatched, A, false>(a);
 }
 
 }  // namespace rdna

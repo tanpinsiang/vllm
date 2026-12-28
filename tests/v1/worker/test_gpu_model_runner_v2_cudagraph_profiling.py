@@ -147,8 +147,23 @@ def test_profile_cudagraph_memory_no_graphs_tears_down(monkeypatch):
     assert runner.cudagraph_manager.pool == GLOBAL_POOL
 
 
-def test_profile_cudagraph_memory_samples_and_extrapolates(monkeypatch):
+@pytest.mark.parametrize(
+    ("hip", "events"),
+    [
+        (None, ["init", "capture", "teardown"]),
+        ("7.0", ["init", "warmup", "capture", "teardown"]),
+    ],
+)
+def test_profile_cudagraph_memory_samples_and_extrapolates(monkeypatch, hip, events):
+    from vllm.models.muse_glimmer.amd import warmup_dispatch
+
     _patch_module(monkeypatch)
+    monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setattr(
+        warmup_dispatch,
+        "warmup_glimmer_graph_kernels",
+        lambda r: r.events.append("warmup"),
+    )
     gib = 1 << 30
     # Measured delta 1000 MiB includes the sampled FULL graphs (100 + 20 MiB).
     # Extrapolated FULL cost for 3 graphs: 100 + 2 * 20 = 140 MiB.
@@ -162,8 +177,7 @@ def test_profile_cudagraph_memory_samples_and_extrapolates(monkeypatch):
     result = cgu.profile_cudagraph_memory(runner)
 
     assert result == (1000 - (100 + 20) + (100 + 2 * 20)) * gib
-    # Bootstrap, capture, and teardown run in order.
-    assert runner.events == ["init", "capture", "teardown"]
+    assert runner.events == events
     # Capture must use a throwaway pool, not the persistent global pool.
     assert runner.cudagraph_manager.pool == THROWAWAY_POOL
     # FULL capture must be limited to the largest few graphs.

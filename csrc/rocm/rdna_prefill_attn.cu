@@ -61,6 +61,8 @@ struct Prefill {
   static constexpr int kNumKvHeads = C.num_kv_heads;
   static constexpr int kWindow = C.window;
   static constexpr bool kBf16 = C.dtype == Dtype::kBf16;
+  static constexpr bool kCorrectProbs =
+      !kGfx12Family && kBf16 && kHeadDim == 128 && kNumQHeads == 32;
   static constexpr int kPageSize = C.page_size;
   static constexpr int kWaves = C.waves;
   static constexpr int kKeyTile = C.key_tile;
@@ -753,7 +755,7 @@ struct Prefill {
       if (__builtin_amdgcn_ballot_w32(rescale != 1.f))
 #pragma unroll
         for (int j = 0; j < kLaneDims; ++j) accum[j] *= rescale;
-      op_t pOperand[kWaveSubTiles];
+      op_t pOperand[kWaveSubTiles], pResidual[kWaveSubTiles];
       float tileSum = 0.f;
 #pragma unroll
       for (int ls = 0; ls < kWaveSubTiles; ++ls) {
@@ -765,6 +767,14 @@ struct Prefill {
           tileSum += probs[e];
         }
         pOperand[ls] = p_frag(probs);
+        if constexpr (kCorrectProbs) {
+          // The denominator uses FP32 probabilities. Restore the discarded
+          // bits in the numerator with a second BF16 product.
+#pragma unroll
+          for (int e = 0; e < 8; ++e)
+            probs[e] -= static_cast<float>(to_elem(probs[e]));
+          pResidual[ls] = p_frag(probs);
+        }
       }
       runSum = runSum * rescale + tileSum + xhalf(tileSum);
 
@@ -802,7 +812,11 @@ struct Prefill {
           } else {
             vOperand = v_frag(v, j);
           }
-          if (live[ls]) accum[j] = wmma(vOperand, pOperand[ls], accum[j]);
+          if (live[ls]) {
+            accum[j] = wmma(vOperand, pOperand[ls], accum[j]);
+            if constexpr (kCorrectProbs)
+              accum[j] = wmma(vOperand, pResidual[ls], accum[j]);
+          }
         }
       }
     };

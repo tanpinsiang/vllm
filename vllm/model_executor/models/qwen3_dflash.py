@@ -11,6 +11,7 @@ from torch import nn
 from transformers import Qwen3Config
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
@@ -30,6 +31,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.fractional_q4 import FractionalQ4Config
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -45,6 +47,7 @@ from vllm.models.common.ops.draft_context_kv import (
     ContextKVWriter,
     shared_slot_mapping,
 )
+from vllm.models.muse_glimmer.amd import supports_rdna_qk_cache_page_size
 from vllm.multimodal.inputs import NestedTensors
 from vllm.platforms import current_platform
 from vllm.transformers_utils.config import set_default_rope_theta
@@ -77,21 +80,24 @@ logger = init_logger(__name__)
 _SLIDING_ATTENTION = "sliding_attention"
 
 
-def _is_mxfp8_linear(layer: nn.Module) -> bool:
+def _is_stackable_linear(layer: nn.Module) -> bool:
+    """Whether the layer's quantized tensors are per output row, so that rows of
+    several layers can form one projection."""
     return isinstance(
-        getattr(layer, "quant_config", None), ModelOptMxFp8Config
+        getattr(layer, "quant_config", None), (ModelOptMxFp8Config, FractionalQ4Config)
     ) and not isinstance(layer.quant_method, UnquantizedLinearMethod)
 
 
 _QKV_PARAM = re.compile(
-    r"^layers\.(\d+)\.self_attn\.qkv_proj\.(weight|weight_scale|bias)$"
+    r"^layers\.(\d+)\.self_attn\.qkv_proj\."
+    r"(weight|weight_scale|weight_packed|weight_offset|bias)$"
 )
 
 
 def _load_context_kv_rows(
     param: torch.Tensor, loaded_weight: torch.Tensor, row_offset: int
 ) -> None:
-    """Weight loader of the MXFP8 context K/V projection: one layer's K or V
+    """Weight loader of the quantized context K/V projection: one layer's K or V
     rows, at their offset in the stacked projection."""
     copy_weight_(
         param.data.narrow(0, row_offset, loaded_weight.shape[0]), loaded_weight
@@ -158,13 +164,18 @@ def dflash_context_fc(
 ) -> LinearBase:
     """The context projection `fc` (concatenated target aux states -> draft
     hidden). Every TP rank holds the same rows, so on ROCm with TP > 1 an
-    unquantized fc is column-parallel: each rank loads and computes its slice of
-    the output features, which are all-gathered. A quantized fc stays
-    replicated, as its weight blocks need not align with the TP slices."""
+    column-parallel fc computes a slice of the output features per rank and
+    all-gathers the result. The opted-in fractional Q4 route uses the same
+    split along N, keeping each input quantization group intact."""
     tp_size = get_tensor_model_parallel_world_size()
+    q4_tp = (
+        envs.VLLM_ROCM_GLIMMER_INT4_TP
+        and isinstance(quant_config, FractionalQ4Config)
+        and output_size % (32 * tp_size) == 0
+    )
     if (
         current_platform.is_rocm()
-        and quant_config is None
+        and (quant_config is None or q4_tp)
         and tp_size > 1
         and output_size % tp_size == 0
     ):
@@ -253,7 +264,7 @@ def dflash_qknorm_rope_kv_insert(
     layer_name: LayerNameType,
 ) -> torch.Tensor:
     """Returns q after per-head QK RMSNorm and NeoX RoPE of `qkv`, also storing
-    k/v into the layer's FlashInfer cache, in one `fused_qknorm_rope_cache`.
+    k/v into the layer's FlashInfer or ROCm cache in the same launch.
 
     A custom op so the slot mapping is read when it runs: read in the compiled
     forward, it is fixed at trace time, when the draft layers have none.
@@ -262,6 +273,22 @@ def dflash_qknorm_rope_kv_insert(
         _resolve_layer_name(layer_name)
     )
     head_dim, cache_dtype = layer.head_size, layer.kv_cache_dtype
+    if current_platform.is_rocm():
+        from vllm.models.muse_glimmer.amd import (
+            dflash_qknorm_rope_kv_flydsl,
+        )
+
+        return dflash_qknorm_rope_kv_flydsl.insert(
+            qkv,
+            q_norm_weight,
+            k_norm_weight,
+            cos_sin_cache,
+            positions,
+            slot_mapping,
+            kv_cache,
+            q_size // head_dim,
+            eps,
+        )
     if slot_mapping is None or kv_cache.numel() == 0:  # no cache to write yet
         slot_mapping, cache_dtype = positions[:0], "auto"
         kv_cache = qkv.new_empty(1, layer.num_kv_heads, 1, 2 * head_dim)
@@ -421,15 +448,58 @@ class DFlashQwen3Attention(nn.Module):
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         # Set after loading (`DFlashQwen3Model._build_fused_kv_buffers`).
         self.fuse_qknorm_rope_kv_insert = False
+        self.cache_block_size = cache_config.block_size if cache_config else None
+
+    def _can_fuse_rocm(self) -> bool:
+        if not (
+            self.attn.kv_cache_dtype in ("auto", "bfloat16")
+            and self.attn.attn_type == AttentionType.DECODER
+            and (self.num_heads, self.num_kv_heads) in ((32, 8), (16, 4))
+            and self.head_dim == self.rotary_emb.rotary_dim == 128
+            and type(self.rotary_emb).forward_hip is RotaryEmbedding.forward_hip
+            and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
+            and not envs.VLLM_BATCH_INVARIANT
+            and all(
+                t.dtype == torch.bfloat16
+                and t.is_contiguous()
+                and t.device == self.q_norm.weight.device
+                for t in (
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self.rotary_emb.cos_sin_cache,
+                )
+            )
+        ):
+            return False
+        backend = self.attn.attn_backend.get_name()
+        if backend == "TRITON_ATTN":
+            from vllm.platforms.rocm import on_gfx950
+
+            return (
+                envs.VLLM_ROCM_GLIMMER_CDNA_DRAFTER_FUSED_QKNORM_ROPE_KV
+                and on_gfx950()
+                and self.cache_block_size in (16, 32, 64)
+            )
+        from vllm.platforms.rocm import on_gfx1100, on_gfx1151, on_gfx1201
+
+        return (
+            backend == "ROCM_RDNA_ATTN"
+            and envs.VLLM_ROCM_GLIMMER_RDNA_DRAFTER_FUSED_QKNORM_ROPE_KV
+            and (on_gfx1100() or on_gfx1151() or on_gfx1201())
+            and supports_rdna_qk_cache_page_size(self.attn.kv_cache)
+        )
 
     def can_fuse_qknorm_rope_kv_insert(self) -> bool:
         """Whether `dflash_qknorm_rope_kv_insert` implements this layer's QK norm,
-        RoPE and KV cache write (the stock ops on a FlashInfer cache)."""
+        RoPE and KV cache write."""
         attn, rope = self.attn, self.rotary_emb
+        flashinfer = (
+            current_platform.is_cuda() and attn.attn_backend.get_name() == "FLASHINFER"
+        )
+        if not flashinfer and not current_platform.is_rocm():
+            return False
         return (
-            current_platform.is_cuda()
-            and attn.attn_backend.get_name() == "FLASHINFER"
-            and attn.kv_sharing_target_layer_name is None
+            attn.kv_sharing_target_layer_name is None
             and attn.impl.dcp_world_size == 1
             and attn.kv_cache_dtype in ("auto", "bfloat16", "fp8", "fp8_e4m3")
             and self.v_scale is None
@@ -442,6 +512,7 @@ class DFlashQwen3Attention(nn.Module):
             and rope.is_neox_style
             and rope.rotary_dim % 8 == 0
             and self.head_dim in (64, 128, 192, 256)
+            and (flashinfer or self._can_fuse_rocm())
         )
 
     def forward(
@@ -454,7 +525,10 @@ class DFlashQwen3Attention(nn.Module):
         computes attention for the query tokens only.
         See also: precompute_and_store_context_kv"""
         qkv, _ = self.qkv_proj(hidden_states)
-        if self.fuse_qknorm_rope_kv_insert:
+        if self.fuse_qknorm_rope_kv_insert and (
+            self.attn.attn_backend.get_name() != "ROCM_RDNA_ATTN"
+            or supports_rdna_qk_cache_page_size(self.attn.kv_cache)
+        ):
             q = torch.ops.vllm.dflash_qknorm_rope_kv_insert(
                 qkv,
                 self.q_norm.weight,
@@ -693,9 +767,9 @@ class DFlashQwen3Model(nn.Module):
             eps=self.config.rms_norm_eps,
         )
         layers_attn = [getattr(layer, "self_attn", None) for layer in self.layers]
-        self._context_kv_proj: ReplicatedLinear | None = None
-        if all(_is_mxfp8_linear(getattr(a, "qkv_proj", None)) for a in layers_attn):
-            self._context_kv_proj = self._make_mxfp8_context_kv_proj(layers_attn)
+        self._context_kv_proj: nn.Module | None = None
+        if all(_is_stackable_linear(getattr(a, "qkv_proj", None)) for a in layers_attn):
+            self._context_kv_proj = self._make_context_kv_proj(layers_attn)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         # A shared target embedding may be wider (Ergo embeds in fp32).
@@ -717,7 +791,7 @@ class DFlashQwen3Model(nn.Module):
 
         # Quantized linear weights may use packed storage that cannot be
         # consumed by F.linear; then each projection runs through its quant
-        # method (or the MXFP8 context projection, when there is one) and the
+        # method (or the stacked context projection, when there is one) and the
         # fused buffers stay None.
         kv_weight = kv_bias = None
         if _reads_raw_weights(self._context_qkv_projs):
@@ -735,12 +809,10 @@ class DFlashQwen3Model(nn.Module):
         k_norm = torch.stack([a.k_norm.weight.data for a in layers_attn], dim=0)
         refill_derived(self, "_k_norm_weights", k_norm.contiguous())
 
-    def _make_mxfp8_context_kv_proj(
-        self, layers_attn: list[nn.Module]
-    ) -> ReplicatedLinear:
-        """One MXFP8 GEMM over the K/V rows of every layer's QKV projection.
+    def _make_context_kv_proj(self, layers_attn: list[nn.Module]) -> ReplicatedLinear:
+        """One quantized GEMM over the K/V rows of every layer's QKV projection.
 
-        MXFP8 block scales are per output row, so it holds the K/V rows of the
+        The block scales are per output row, so it holds the K/V rows of the
         checkpoint's weights and scales as-is. They are loaded from the
         checkpoint's K/V tensors (`load_weights`), so the projection goes
         through post-load processing and weight reloads like any other layer.
@@ -768,7 +840,7 @@ class DFlashQwen3Model(nn.Module):
         self, layer_idx: int, shard_id: str, param_name: str, weight: torch.Tensor
     ) -> None:
         """Load this rank's rows of a layer's K or V checkpoint tensor into the
-        MXFP8 context projection, sharded as the layer's QKV projection does."""
+        context projection, sharded as the layer's QKV projection does."""
         assert self._context_kv_proj is not None
         attn = self.layers[layer_idx].self_attn
         qkv = attn.qkv_proj
@@ -829,9 +901,29 @@ class DFlashQwen3Model(nn.Module):
         for attn in layers_attn:
             if isinstance(attn, DFlashQwen3Attention):
                 attn.fuse_qknorm_rope_kv_insert = attn.can_fuse_qknorm_rope_kv_insert()
+                if attn.fuse_qknorm_rope_kv_insert and current_platform.is_rocm():
+                    from vllm.models.muse_glimmer.amd import (
+                        dflash_qknorm_rope_kv_flydsl,
+                    )
+
+                    dflash_qknorm_rope_kv_flydsl.warmup(
+                        attn.q_norm.weight,
+                        attn.k_norm.weight,
+                        attn.rotary_emb.cos_sin_cache,
+                        attn.num_heads,
+                        self._rms_norm_eps,
+                    )
+                    logger.info_once(
+                        "ROCm DFlash query QK norm, NeoX RoPE and KV write warmed "
+                        "for %d Q and %d KV heads",
+                        attn.num_heads,
+                        attn.num_kv_heads,
+                    )
         cls, base = type(self), DFlashQwen3Model
         fuse_context = (
-            cls._project_context_kv is base._project_context_kv
+            # ContextKVWriter is CUDA-only. ROCm fuses query slots only.
+            current_platform.is_cuda()
+            and cls._project_context_kv is base._project_context_kv
             and cls._normalize_context_k is base._normalize_context_k
             and cls._apply_context_rope is base._apply_context_rope
             and all(
@@ -1049,11 +1141,11 @@ class DFlashQwen3Model(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         proj = self._context_kv_proj
-        if proj is not None:
+        if isinstance(proj, ReplicatedLinear):
             weights = self._tee_context_kv(weights)
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
-        if proj is not None:
+        if isinstance(proj, ReplicatedLinear):
             loaded |= {
                 f"_context_kv_proj.{name}" for name, _ in proj.named_parameters()
             }

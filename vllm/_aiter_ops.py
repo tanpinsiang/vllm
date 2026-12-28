@@ -1036,6 +1036,127 @@ def _rocm_aiter_mxfp4_gemm_dynamic_quant_impl(
     if rocm_use_aiter_fp4_asm_gemm:
         from aiter import gemm_a4w4, per_1x32_f4_quant_hip
 
+        if (
+            envs.VLLM_ROCM_GLIMMER_MI355X_DOWN_M16_V2
+            and x.ndim == 2
+            and 1 <= M <= 32
+            and out_dtype == torch.bfloat16
+            and 0 < N <= 10240
+            and N % 32 == 0
+            and K > 0
+            and K % 128 == 0
+        ):
+            from vllm.platforms.rocm import on_gfx950
+
+            if on_gfx950():
+                from vllm.models.muse_glimmer.amd.mxfp4_down_m16_v2_flydsl import (
+                    mxfp4_down_m16_v2_flydsl,
+                    pick_down_m16_v2_config,
+                )
+
+                logical_k = 2 * K  # Two FP4 values per packed weight byte.
+                if x_scales is None:
+                    x_q, x_s = per_1x32_f4_quant_hip(x, shuffle=True, **quant_kwargs)
+                    a_scale_shuffled = True
+                else:
+                    x_q = x
+                    x_s = x_scales
+                    use_presh_triton = (
+                        not envs.VLLM_BATCH_INVARIANT
+                        and rocm_aiter_ops.is_triton_gemm_afp4wfp4_presh_ws_tuned(N, K)
+                    )
+                    a_scale_shuffled = (not use_presh_triton) or (M >= 32)
+                dn_cfg = pick_down_m16_v2_config(
+                    M, N, logical_k, a_scale_shuffled=a_scale_shuffled
+                )
+                if dn_cfg is not None:
+                    return mxfp4_down_m16_v2_flydsl(
+                        x_q,
+                        weight,
+                        x_s,
+                        weight_scale,
+                        a_scale_shuffled=a_scale_shuffled,
+                        config=dn_cfg,
+                    )
+
+        if (
+            envs.VLLM_ROCM_GLIMMER_MI355X_FLYDSL_MXFP4_M16
+            and x.ndim == 2
+            and 1 <= M <= 32
+            and out_dtype == torch.bfloat16
+            and N > 0
+            and N % 32 == 0
+            and K > 0
+            and K % 128 == 0
+        ):
+            from vllm.platforms.rocm import on_gfx950
+
+            if on_gfx950():
+                from vllm.models.muse_glimmer.amd.mxfp4_m16_flydsl import (
+                    SERVING_MXFP4_M16_TILES,
+                    mxfp4_gemm_m16_flydsl,
+                )
+
+                logical_k = 2 * K  # Two FP4 values per packed weight byte.
+                if (M, N, logical_k) in SERVING_MXFP4_M16_TILES:
+                    if x_scales is None:
+                        x_q, x_s = per_1x32_f4_quant_hip(x, shuffle=True, **quant_kwargs)
+                        a_scale_shuffled = True
+                    else:
+                        x_q = x
+                        x_s = x_scales
+                        use_presh_triton = (
+                            not envs.VLLM_BATCH_INVARIANT
+                            and rocm_aiter_ops.is_triton_gemm_afp4wfp4_presh_ws_tuned(N, K)
+                        )
+                        a_scale_shuffled = (not use_presh_triton) or (M >= 32)
+                    return mxfp4_gemm_m16_flydsl(
+                        x_q,
+                        weight,
+                        x_s,
+                        weight_scale,
+                        a_scale_shuffled=a_scale_shuffled,
+                    )
+
+        if (
+            envs.VLLM_ROCM_GLIMMER_MI355X_FLYDSL_MXFP4_LARGEM
+            and x.ndim == 2
+            and M >= 33
+            and out_dtype == torch.bfloat16
+            and N > 0
+            and N % 32 == 0
+            and K >= 256
+            and K % 128 == 0
+        ):
+            from vllm.platforms.rocm import on_gfx950
+
+            if on_gfx950():
+                from vllm.models.muse_glimmer.amd.mxfp4_largem_flydsl import (
+                    mxfp4_gemm_largem_flydsl,
+                    resolve_largem_policy,
+                )
+
+                logical_k = 2 * K  # weight.shape[1] stores packed 2xFP4 bytes.
+                cfg = resolve_largem_policy(
+                    M, N, logical_k, a_scale_shuffled=True
+                )
+                if cfg is not None:
+                    if x_scales is None:
+                        x_q, x_s = per_1x32_f4_quant_hip(
+                            x, shuffle=True, **quant_kwargs
+                        )
+                    else:
+                        x_q = x
+                        x_s = x_scales
+                    return mxfp4_gemm_largem_flydsl(
+                        x_q,
+                        weight,
+                        x_s,
+                        weight_scale,
+                        a_scale_shuffled=True,
+                        config=cfg,
+                    )
+
         # The preshuffle kernel's tuned configs split K in some M buckets.
         if (
             M <= 64

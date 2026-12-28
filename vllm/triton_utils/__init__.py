@@ -15,6 +15,7 @@ if TYPE_CHECKING or HAS_TRITON:
     import triton.language.extra.libdevice as tldevice
     from triton.experimental import gluon
     from triton.experimental.gluon import language as gl
+    from triton.experimental.gluon.language.extra import libdevice as gldevice
     from triton.language.core import _aggregate as aggregate  # noqa: E501
 else:
     triton = TritonPlaceholder()
@@ -22,6 +23,7 @@ else:
     tldevice = TritonLanguagePlaceholder()
     gluon = TritonLanguagePlaceholder()
     gl = TritonLanguagePlaceholder()
+    gldevice = TritonLanguagePlaceholder()
     aggregate = TritonLanguagePlaceholder()
 
 from vllm.triton_utils.tensor_descriptor import (
@@ -52,6 +54,7 @@ __all__ = [
     "LOGE2",
     "gluon",
     "gl",
+    "gldevice",
     "aggregate",
     "tensor_descriptor_compatible",
     "use_tensor_descriptor",

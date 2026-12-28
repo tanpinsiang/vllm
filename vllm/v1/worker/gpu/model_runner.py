@@ -29,6 +29,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
@@ -49,6 +50,7 @@ from vllm.distributed.aux_output_connector.worker import (
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
+    get_tp_group,
     single_pp_stage,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -84,6 +86,7 @@ from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
@@ -137,6 +140,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     ModelCudaGraphManager,
     has_compiled_submodule,
     make_cudagraph_stats,
+    rdna_native_verify_min_seq,
 )
 from vllm.v1.worker.gpu.cudagraph_utils import (
     profile_cudagraph_memory as _profile_cudagraph_memory,
@@ -192,6 +196,40 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.spec_decode.dflash2.tree import (
+    build_device_tree,
+    parse_trust_table,
+)
+from vllm.v1.worker.gpu.spec_decode.dflash2.tree_dynamic import (
+    DynamicAllocationResult,
+    DynamicBatchedTreeBuffers,
+    PendingDynamicAllocation,
+    batched_dynamic_graph_paths,
+    parse_dynamic_tree_budget,
+    stage_varlen_linear_paths,
+)
+from vllm.v1.worker.gpu.spec_decode.dflash2.tree_kernels import (
+    BatchedTreeBuffers,
+    TreeBuffers,
+)
+from vllm.v1.worker.gpu.spec_decode.dflash2.tree_runtime import (
+    BATCHED_TREE_MAX_TOTAL_ROWS,
+    BATCHED_TREE_SUPPORTED_ROWS,
+    TreeRound,
+    TreeTensorParallel,
+    active_tree_round,
+    batched_rowwise_graph_paths,
+    gfx950_tree_graph,
+    parse_batched_tree_max_reqs,
+    plain_greedy,
+    rowwise_graph_paths,
+    sampled_tree_supported,
+    supports_batched_graph_cache,
+    supports_cache,
+    supports_dynamic_graph_cache,
+    supports_graph_cache,
+    triton_graph_rows,
+)
 from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
@@ -233,6 +271,133 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.lora_config = vllm_config.lora_config
         self.load_config = vllm_config.load_config
         self.parallel_config = vllm_config.parallel_config
+        spec_config = vllm_config.speculative_config
+        self._glimmer_sampled_tree_enabled = bool(envs.VLLM_GLIMMER_SAMPLED_TREE)
+        self._sampled_tree_trust_table = (
+            parse_trust_table(envs.VLLM_GLIMMER_SAMPLED_TREE_TRUST_SCALE)
+            if self._glimmer_sampled_tree_enabled
+            else None
+        )
+        self._sampled_tree_rng_couple = bool(
+            self._glimmer_sampled_tree_enabled
+            and envs.VLLM_GLIMMER_SAMPLED_TREE_RNG_COUPLE
+        )
+        if self._sampled_tree_rng_couple:
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_kernels import (
+                parse_rng_tree_config,
+            )
+
+            (
+                self._sampled_tree_rng_mode,
+                self._sampled_tree_rng_scale,
+                self._sampled_tree_rng_max_depth,
+                self._sampled_tree_ze_beta,
+            ) = parse_rng_tree_config(
+                mode_spec=envs.VLLM_GLIMMER_SAMPLED_TREE_RNG_MODE,
+                scale_spec=envs.VLLM_GLIMMER_SAMPLED_TREE_RNG_SCALE,
+                max_depth_spec=envs.VLLM_GLIMMER_SAMPLED_TREE_RNG_MAX_DEPTH,
+                ze_beta_spec=envs.VLLM_GLIMMER_SAMPLED_TREE_ZE_BETA,
+            )
+        else:
+            self._sampled_tree_rng_mode = "f5"
+            self._sampled_tree_rng_scale = 0.0
+            self._sampled_tree_rng_max_depth = 0
+            self._sampled_tree_ze_beta = 0.0
+        if self._glimmer_sampled_tree_enabled and not envs.VLLM_GLIMMER_TREE_DRAFT:
+            logger.warning_once(
+                "VLLM_GLIMMER_SAMPLED_TREE=1 requires VLLM_GLIMMER_TREE_DRAFT=1; "
+                "tree verification remains disabled."
+            )
+        self._glimmer_tree_force_rejection = (
+            spec_config is not None
+            and spec_config.rejection_sample_method == "synthetic"
+            and spec_config.synthetic_acceptance_rates is not None
+            and not any(spec_config.synthetic_acceptance_rates)
+        )
+        self._glimmer_tree_enabled = (
+            envs.VLLM_GLIMMER_TREE_DRAFT
+            and vllm_config.model_config.hf_config.model_type == "muse_glimmer"
+            and not vllm_config.scheduler_config.async_scheduling
+            and spec_config is not None
+            and (
+                spec_config.rejection_sample_method == "standard"
+                or (
+                    self._glimmer_sampled_tree_enabled
+                    and spec_config.rejection_sample_method == "block"
+                )
+                or self._glimmer_tree_force_rejection
+            )
+        )
+        _tp2_tree_eligible = bool(
+            self._glimmer_tree_enabled
+            and envs.VLLM_GLIMMER_TREE_DRAFT_TP
+            and envs.VLLM_ROCM_GLIMMER_INT4_TP
+            and envs.VLLM_ROCM_GLIMMER_ROWWISE_VERIFY
+            and self.parallel_config.tensor_parallel_size == 2
+            and self.lora_config is None
+            and not self.model_config.enforce_eager
+            and current_platform.is_rocm()
+            and current_platform.use_all_gather()
+        )
+        self._glimmer_batched_tree_enabled = bool(
+            self._glimmer_tree_enabled
+            and envs.VLLM_GLIMMER_BATCHED_TREE
+            and (
+                self.parallel_config.tensor_parallel_size == 1 or _tp2_tree_eligible
+            )
+        )
+        self._glimmer_batched_tree_dynamic = bool(
+            self._glimmer_batched_tree_enabled
+            and envs.VLLM_GLIMMER_BATCHED_TREE_DYNAMIC_BUDGET
+        )
+        self._glimmer_batched_tree_budget = (
+            parse_dynamic_tree_budget(envs.VLLM_GLIMMER_BATCHED_TREE_BUDGET)
+            if self._glimmer_batched_tree_dynamic
+            else 0
+        )
+        self._glimmer_batched_tree_max_reqs = (
+            parse_batched_tree_max_reqs(
+                envs.VLLM_GLIMMER_BATCHED_TREE_MAX_REQS,
+                dynamic=self._glimmer_batched_tree_dynamic,
+            )
+            if self._glimmer_batched_tree_enabled
+            else 1
+        )
+        self._glimmer_tree_singleton = (
+            self._glimmer_tree_enabled
+            and envs.VLLM_GLIMMER_TREE_DRAFT_SINGLETON
+            and envs.VLLM_ROCM_GLIMMER_ROWWISE_VERIFY
+            and self.parallel_config.tensor_parallel_size == 1
+            and vllm_config.scheduler_config.max_num_seqs > 1
+            and gfx950_tree_graph()
+        )
+        self._tree_req_ids: set[str] = set()
+        self._tree_req_sampled: dict[str, float] = {}
+        self._pending_tree: (
+            tuple[str, torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
+        self._pending_batched_tree: (
+            tuple[tuple[str, ...], int, torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
+        self._pending_dynamic_tree: (
+            tuple[
+                tuple[str, ...],
+                DynamicAllocationResult | PendingDynamicAllocation,
+                bool,
+            ]
+            | None
+        ) = None
+        self._logged_dynamic_tree_shapes: set[tuple[int, int, bool]] = set()
+        self._tree_buffers: TreeBuffers | None = None
+        self._batched_tree_buffers: BatchedTreeBuffers | None = None
+        self._dynamic_tree_buffers: DynamicBatchedTreeBuffers | None = None
+        self._tree_graph_caches: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+        self._tree_parallel = None
+        if _tp2_tree_eligible and (
+            vllm_config.scheduler_config.max_num_seqs == 1
+            or self._glimmer_batched_tree_enabled
+        ):
+            self._tree_parallel = TreeTensorParallel(get_tp_group(), device)
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
         self._draft_workspace_lane = int(
@@ -242,6 +407,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.jit_warmup_registry = JitWarmupRegistry(vllm_config)
 
         self.device = device
+        if (
+            self._glimmer_tree_enabled
+            and envs.VLLM_ROCM_GLIMMER_ROWWISE_VERIFY
+            and not self.model_config.enforce_eager
+        ):
+            rowwise_graph_paths(device)
+            if self._glimmer_batched_tree_enabled:
+                for _r in BATCHED_TREE_SUPPORTED_ROWS:
+                    batched_rowwise_graph_paths(device, _r)
+                if self._glimmer_batched_tree_dynamic:
+                    batched_dynamic_graph_paths(device)
+            if gfx950_tree_graph():
+                triton_graph_rows(device)
         self.dtype = self.model_config.dtype
         self.kv_cache_dtype = self.dtype
         if self.cache_config.cache_dtype != "auto":
@@ -350,6 +528,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
+        self._prompt_lookup = None
+        if (
+            envs.VLLM_ROCM_GLIMMER_PROMPT_LOOKUP
+            and vllm_config.model_config.hf_config.model_type == "muse_glimmer"
+            and self.num_speculative_steps > 0
+            and self.is_last_pp_rank
+        ):
+            from vllm.v1.worker.gpu.spec_decode.dflash2.prompt_lookup import (
+                PromptLookupCascade,
+                parse_prompt_lookup_config,
+                resolve_boundary_token_ids,
+            )
+
+            min_len, max_reqs = parse_prompt_lookup_config(
+                min_len_env=envs.VLLM_ROCM_GLIMMER_PROMPT_LOOKUP_MIN_LEN,
+                max_reqs_env=envs.VLLM_ROCM_GLIMMER_PROMPT_LOOKUP_MAX_REQS,
+            )
+            self._prompt_lookup = PromptLookupCascade(
+                self.num_speculative_steps,
+                min_len=min_len,
+                max_reqs=max_reqs,
+                boundary_token_ids=resolve_boundary_token_ids(self.model_config),
+            )
 
         # Built before memory profiling; block tables are attached at KV init.
         self.pcp_manager = pcp.maybe_build_pcp_manager(
@@ -845,6 +1046,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,
         )
+        self._tree_buffers = None
+        self._batched_tree_buffers = None
+        self._dynamic_tree_buffers = None
+        if (
+            self._glimmer_tree_enabled
+            and envs.VLLM_ROCM_GLIMMER_ROWWISE_VERIFY
+            and not self.model_config.enforce_eager
+            and self.lora_config is None
+            and (
+                self.scheduler_config.max_num_seqs == 1
+                or self._glimmer_batched_tree_enabled
+            )
+        ):
+            self._tree_buffers = TreeBuffers(self.device)
+            self._tree_buffers.warmup()
+            if self._glimmer_batched_tree_enabled:
+                self._batched_tree_buffers = BatchedTreeBuffers(
+                    self.device,
+                    max_reqs=min(self._glimmer_batched_tree_max_reqs, 4),
+                )
+                self._batched_tree_buffers.warmup()
+                if self._glimmer_batched_tree_dynamic:
+                    self._dynamic_tree_buffers = DynamicBatchedTreeBuffers(
+                        self.device,
+                        max_reqs=self._glimmer_batched_tree_max_reqs,
+                        fixed_budget=self._glimmer_batched_tree_budget,
+                    )
+                    self._dynamic_tree_buffers.warmup()
         if self.pcp_manager is not None:
             self.pcp_manager.set_block_tables(self.block_tables)
         self.ubatch_runner = maybe_build_ubatch_runner(
@@ -864,7 +1093,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             is_breakable_cudagraph_enabled(self.vllm_config.compilation_config)
             or has_compiled_submodule(self.model)
         )
-        if self.adaptive_verification is not None:
+        if self.adaptive_verification is not None or (
+            self._glimmer_batched_tree_dynamic
+            and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+        ):
             self.compilation_config.cudagraph_mode = resolve_adaptive_cudagraph_mode(
                 self.compilation_config.cudagraph_mode,
                 piecewise_capture_available=piecewise_capture_available,
@@ -886,7 +1118,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.decode_query_len
             ),
             lora_capture_cases=self.lora_capture_cases,
-            varlen_decode=self.adaptive_verification is not None,
+            varlen_decode=(
+                self.adaptive_verification is not None
+                or self._glimmer_batched_tree_dynamic
+            ),
             ubatch_runner=self.ubatch_runner,
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
@@ -1351,6 +1586,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.adaptive_verification.set_initial_cost_curves(timings)
 
     def _remove_request(self, req_id: str) -> bool:
+        self._tree_req_ids.discard(req_id)
+        self._tree_req_sampled.pop(req_id, None)
+        if self._pending_tree is not None and self._pending_tree[0] == req_id:
+            self._pending_tree = None
+        if (
+            self._pending_batched_tree is not None
+            and req_id in self._pending_batched_tree[0]
+        ):
+            self._pending_batched_tree = None
+        if (
+            self._pending_dynamic_tree is not None
+            and req_id in self._pending_dynamic_tree[0]
+        ):
+            self._pending_dynamic_tree = None
+        if self._prompt_lookup is not None:
+            self._prompt_lookup.remove_request(req_id)
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
         self.model_state.remove_request(req_id)
@@ -1409,6 +1660,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             prompt_len = new_req_data.prompt_len
             sampling_params = new_req_data.sampling_params
+            if (
+                self._glimmer_tree_enabled
+                and not new_req_data.mm_features
+                and new_req_data.prompt_embeds is None
+                and not self.model_config.logits_processors
+            ):
+                if plain_greedy(sampling_params):
+                    self._tree_req_ids.add(req_id)
+                elif (
+                    self._glimmer_sampled_tree_enabled
+                    and self.sampler is not None
+                    and not self.sampler.compute_nans
+                    and not self.sampler.return_sampling_mask
+                    and self.sampler.trace_replay_state is None
+                    and len(self.sampler.logits_processors) <= 3
+                    and (
+                        self.rejection_sampler is None
+                        or self.rejection_sampler.watermark_key is None
+                    )
+                    and sampled_tree_supported(sampling_params)
+                ):
+                    self._tree_req_ids.add(req_id)
+                    assert sampling_params is not None
+                    self._tree_req_sampled[req_id] = float(sampling_params.temperature)
             self.req_states.add_request(
                 req_id=req_id,
                 prompt_len=prompt_len,
@@ -1416,6 +1691,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
+            if self._prompt_lookup is not None:
+                self._prompt_lookup.add_request(req_id, new_req_data.prefill_token_ids)
             req_index = self.req_states.req_id_to_index[req_id]
             if self.adaptive_verification is not None:
                 self.adaptive_verification.add_request(req_index)
@@ -1855,6 +2132,32 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sample_hidden_states = self.model_state.select_sample_hidden_states(
                 hidden_states, input_batch
             )
+            if (
+                envs.VLLM_ROCM_GLIMMER_TP2_LOCAL_TOPK_LOGITS
+                and self.parallel_config.tensor_parallel_size == 2
+                and self.model_config.hf_config.model_type == "muse_glimmer"
+                and self.masked_token_ids is None
+                and grammar_output is None
+                and input_batch.num_reqs > 0
+            ):
+                from vllm.v1.worker.gpu.spec_decode.dflash2.tp2_local_lm_head import (
+                    tp2_local_sample,
+                )
+
+                local_out = tp2_local_sample(
+                    self.model,
+                    sample_hidden_states,
+                    self.sampler,
+                    input_batch,
+                    self.rejection_sampler,
+                    num_drafts=(
+                        self.draft_early_exit.num_drafted_per_req
+                        if self.draft_early_exit is not None
+                        else None
+                    ),
+                )
+                if local_out is not None:
+                    return local_out, local_out.num_sampled, local_out.num_rejected
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
@@ -1884,11 +2187,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
+            draft_logits = self.speculator.draft_logits
+            if self._prompt_lookup is not None and draft_logits is not None:
+                all_lookup, any_lookup = self._prompt_lookup.classify_drafted_batch(
+                    input_batch.req_ids, input_batch.num_draft_tokens_per_req
+                )
+                if all_lookup:
+                    draft_logits = None
+                elif any_lookup:
+                    self._prompt_lookup.write_onehot_draft_logits(
+                        draft_logits, input_batch, self.req_states.draft_tokens
+                    )
             sampler_output = self.rejection_sampler(
                 logits,
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
-                self.speculator.draft_logits,
+                draft_logits,
                 num_drafts=(
                     self.draft_early_exit.num_drafted_per_req
                     if self.draft_early_exit is not None
@@ -1959,6 +2273,454 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
+    def _tree_candidate(self, batch, metadata, slots, cg_mode) -> TreeRound | None:
+        pending, self._pending_tree = self._pending_tree, None
+        pending_batched, self._pending_batched_tree = self._pending_batched_tree, None
+        pending_dynamic, self._pending_dynamic_tree = self._pending_dynamic_tree, None
+        if pending is None and pending_dynamic is not None:
+            return self._dynamic_tree_candidate(
+                pending_dynamic, batch, metadata, slots, cg_mode
+            )
+        if pending is None and pending_batched is not None:
+            return self._batched_tree_candidate(
+                pending_batched, batch, metadata, slots, cg_mode
+            )
+        if (
+            pending is None
+            or (self._tree_parallel is not None and cg_mode != CUDAGraphMode.FULL)
+            or (
+                cg_mode != CUDAGraphMode.NONE
+                and not (
+                    cg_mode == CUDAGraphMode.FULL
+                    and envs.VLLM_ROCM_GLIMMER_ROWWISE_VERIFY
+                )
+            )
+            or batch.has_prefill
+            or batch.num_reqs != 1
+            or (cg_mode == CUDAGraphMode.FULL and batch.num_reqs_after_padding != 1)
+            or batch.num_tokens != 16
+            or batch.num_tokens_after_padding != 16
+            or batch.positions.ndim != 1
+            or batch.num_draft_tokens != 15
+            or batch.req_ids[0] != pending[0]
+            or not isinstance(metadata, dict)
+            or not slots
+            or self.masked_token_ids is not None
+        ):
+            return None
+        assert self.speculator is not None
+        draft_layers = self.speculator.draft_attn_layer_names
+        target_slots = {
+            name: mapping for name, mapping in slots.items() if name not in draft_layers
+        }
+        if not target_slots:
+            return None
+        layers = self.compilation_config.static_forward_context
+        full_graph = cg_mode == CUDAGraphMode.FULL
+        fast_graph = full_graph and self.lora_config is None
+        _, ids, scores, anchor = pending
+        sampled_temp = self._tree_req_sampled.get(batch.req_ids[0])
+        is_sampled = sampled_temp is not None
+        select_kwargs: dict[str, Any] = {}
+        if is_sampled:
+            select_kwargs = {
+                "temperature": sampled_temp,
+                "trust_table": self._sampled_tree_trust_table,
+            }
+            rng_param = (
+                self._sampled_tree_ze_beta
+                if self._sampled_tree_rng_mode == "ze"
+                else self._sampled_tree_rng_scale
+            )
+            if (
+                self._sampled_tree_rng_couple
+                and rng_param > 0.0
+                and self._sampled_tree_rng_max_depth > 0
+                and self.sampler is not None
+            ):
+                select_kwargs.update(
+                    seeds=self.sampler.sampling_states.seeds.gpu,
+                    idx_mapping=batch.idx_mapping,
+                    base_pos=batch.positions,
+                    use_fp64=self.sampler.use_fp64_gumbel,
+                    rng_scale=self._sampled_tree_rng_scale,
+                    rng_max_depth=self._sampled_tree_rng_max_depth,
+                    rng_mode=self._sampled_tree_rng_mode,
+                    ze_beta=self._sampled_tree_ze_beta,
+                )
+        if fast_graph and self._tree_graph_caches is not None:
+            # The slot mappings and KV views persist across this graph's replays.
+            if any(
+                name not in metadata
+                or metadata[name].causal is not True
+                or metadata[name].rswa_prefix_lens is not None
+                for name in target_slots
+            ):
+                return None
+            buffers = self._tree_buffers
+            assert buffers is not None
+            tree = buffers.select(ids, scores, anchor, batch.input_ids, **select_kwargs)
+            if self._tree_parallel is not None:
+                self._tree_parallel.sync_tree(tree)
+            if is_sampled:
+                logger.info_once(
+                    "Glimmer sampled tree verification is active "
+                    "(16 rows, %d target layers, trust=%s).",
+                    len(target_slots),
+                    self._sampled_tree_trust_table,
+                )
+            return TreeRound(
+                tree,
+                self._tree_graph_caches,
+                buffers,
+                self._tree_parallel,
+                sampled=is_sampled,
+            )
+        backends = set()
+        supported = True
+        for name in target_slots:
+            layer = layers.get(name)
+            if (
+                layer is None
+                or name not in metadata
+                or not hasattr(layer, "attn_backend")
+                or not supports_cache(layer)
+                or (full_graph and not supports_graph_cache(layer, metadata[name]))
+                or (
+                    self._tree_parallel is not None
+                    and (
+                        layer.attn_backend.get_name() != "ROCM_RDNA_ATTN"
+                        or layer.kv_cache.stride(-1) != 1
+                    )
+                )
+            ):
+                supported = False
+                break
+            backends.add(layer.attn_backend.get_name())
+        if supported and (
+            len(backends) != 1 or (not full_graph and "FLASH_ATTN" in backends)
+        ):
+            supported = False
+        if self._tree_parallel is not None:
+            supported = self._tree_parallel.qualify_cache(
+                supported
+                and fast_graph
+                and backends == {"ROCM_RDNA_ATTN"}
+                and self._tree_buffers is not None
+            )
+        if not supported:
+            return None
+        caches = (
+            [
+                (layers[name].kv_cache.transpose(1, 2), layer_slots)
+                for name, layer_slots in target_slots.items()
+            ]
+            if full_graph
+            else []
+        )
+        if is_sampled:
+            logger.info_once(
+                "Glimmer sampled tree verification is active "
+                "(16 rows, %d target layers, trust=%s).",
+                len(target_slots),
+                self._sampled_tree_trust_table,
+            )
+        else:
+            logger.info_once(
+                "Glimmer greedy tree verification is active "
+                "(16 rows, %d target layers).",
+                len(target_slots),
+            )
+        buffers = self._tree_buffers
+        if (
+            full_graph
+            and backends == {"ROCM_RDNA_ATTN"}
+            and buffers is not None
+            and all(t.stride(-1) == 1 for t, _ in caches)
+        ):
+            if fast_graph:
+                self._tree_graph_caches = caches
+            tree = buffers.select(ids, scores, anchor, batch.input_ids, **select_kwargs)
+            if self._tree_parallel is not None:
+                self._tree_parallel.sync_tree(tree)
+            return TreeRound(
+                tree, caches, buffers, self._tree_parallel, sampled=is_sampled
+            )
+        if self._tree_parallel is not None:
+            return None
+        return TreeRound(
+            build_device_tree(ids, scores, anchor, batch.input_ids, **select_kwargs),
+            caches,
+            triton_mask="TRITON_ATTN" in backends,
+            sampled=is_sampled,
+        )
+
+    def _batched_tree_candidate(
+        self, pending_batched, batch, metadata, slots, cg_mode
+    ) -> TreeRound | None:
+        req_ids, rows_per_req, ids, scores, anchors = pending_batched
+        num_reqs = len(req_ids)
+        total_rows = num_reqs * rows_per_req
+        if (
+            not self._glimmer_batched_tree_enabled
+            or (self._tree_parallel is not None and cg_mode != CUDAGraphMode.FULL)
+            or num_reqs < 1
+            or num_reqs > self._glimmer_batched_tree_max_reqs
+            or rows_per_req not in BATCHED_TREE_SUPPORTED_ROWS
+            or total_rows > BATCHED_TREE_MAX_TOTAL_ROWS
+            or (
+                cg_mode != CUDAGraphMode.NONE
+                and not (
+                    cg_mode == CUDAGraphMode.FULL
+                    and envs.VLLM_ROCM_GLIMMER_ROWWISE_VERIFY
+                )
+            )
+            or batch.has_prefill
+            or batch.num_reqs != num_reqs
+            or (
+                cg_mode == CUDAGraphMode.FULL
+                and batch.num_reqs_after_padding != num_reqs
+            )
+            or batch.num_tokens != total_rows
+            or batch.num_tokens_after_padding != total_rows
+            or batch.positions.ndim != 1
+            or batch.num_draft_tokens != num_reqs * (rows_per_req - 1)
+            or tuple(batch.req_ids) != req_ids
+            or not isinstance(metadata, dict)
+            or not slots
+            or self.masked_token_ids is not None
+        ):
+            return None
+        assert self.speculator is not None
+        draft_layers = self.speculator.draft_attn_layer_names
+        target_slots = {
+            name: mapping for name, mapping in slots.items() if name not in draft_layers
+        }
+        if not target_slots:
+            return None
+        layers = self.compilation_config.static_forward_context
+        full_graph = cg_mode == CUDAGraphMode.FULL
+        backends = set()
+        for name in target_slots:
+            layer = layers.get(name)
+            if (
+                layer is None
+                or name not in metadata
+                or not hasattr(layer, "attn_backend")
+                or not supports_cache(layer)
+                or (
+                    full_graph
+                    and not supports_batched_graph_cache(
+                        layer, metadata[name], num_reqs, rows_per_req
+                    )
+                )
+            ):
+                return None
+            backends.add(layer.attn_backend.get_name())
+        if self._tree_parallel is not None:
+            supported = self._tree_parallel.qualify_cache(
+                len(backends) == 1
+                and backends == {"ROCM_RDNA_ATTN"}
+                and full_graph
+            )
+            if not supported:
+                return None
+        elif len(backends) != 1 or (not full_graph and "FLASH_ATTN" in backends):
+            return None
+
+        temps_list = [float(self._tree_req_sampled.get(rid, 0.0)) for rid in req_ids]
+        any_sampled = any(t > 0.0 for t in temps_list)
+        temps_tensor = torch.tensor(
+            temps_list, dtype=torch.float32, device=batch.input_ids.device
+        )
+        select_kwargs: dict[str, Any] = {
+            "num_reqs": num_reqs,
+            "rows_per_req": rows_per_req,
+        }
+        if any_sampled:
+            select_kwargs["temperatures"] = temps_tensor
+            select_kwargs["trust_table"] = self._sampled_tree_trust_table
+            rng_param = (
+                self._sampled_tree_ze_beta
+                if self._sampled_tree_rng_mode == "ze"
+                else self._sampled_tree_rng_scale
+            )
+            if (
+                self._sampled_tree_rng_couple
+                and rng_param > 0.0
+                and self._sampled_tree_rng_max_depth > 0
+                and self.sampler is not None
+            ):
+                select_kwargs.update(
+                    seeds=self.sampler.sampling_states.seeds.gpu,
+                    idx_mapping=batch.idx_mapping,
+                    base_pos=batch.positions[:total_rows:rows_per_req],
+                    use_fp64=self.sampler.use_fp64_gumbel,
+                    rng_scale=self._sampled_tree_rng_scale,
+                    rng_max_depth=self._sampled_tree_rng_max_depth,
+                    rng_mode=self._sampled_tree_rng_mode,
+                    ze_beta=self._sampled_tree_ze_beta,
+                )
+
+        buffers = self._batched_tree_buffers
+        if buffers is None:
+            buffers = BatchedTreeBuffers(
+                batch.input_ids.device, max_reqs=self._glimmer_batched_tree_max_reqs
+            )
+            self._batched_tree_buffers = buffers
+        caches = (
+            [
+                (layers[name].kv_cache.transpose(1, 2), layer_slots)
+                for name, layer_slots in target_slots.items()
+            ]
+            if full_graph
+            else []
+        )
+        tree = buffers.select(ids, scores, anchors, batch.input_ids, **select_kwargs)
+        if self._tree_parallel is not None:
+            self._tree_parallel.sync_batched_tree(tree)
+        logger.info_once(
+            "Glimmer segmented batched tree verification is active "
+            "(reqs=%d, rows_per_req=%d, total_rows=%d, %d target layers, sampled=%s).",
+            num_reqs,
+            rows_per_req,
+            total_rows,
+            len(target_slots),
+            any_sampled,
+        )
+        return TreeRound(
+            tree,
+            caches,
+            buffers if full_graph else None,
+            self._tree_parallel,
+            sampled=any_sampled,
+            num_reqs=num_reqs,
+            rows_per_req=rows_per_req,
+        )
+
+    def _dynamic_tree_candidate(
+        self, pending_dynamic, batch, metadata, slots, cg_mode
+    ) -> TreeRound | None:
+        req_ids, alloc_or_pending, any_sampled = pending_dynamic
+        if isinstance(alloc_or_pending, PendingDynamicAllocation):
+            req_ids, alloc = alloc_or_pending.resolve()
+        else:
+            alloc = alloc_or_pending
+        num_reqs = len(req_ids)
+        total_rows = alloc.total_rows
+        max_r = alloc.tree.rows_per_req
+        buffers = self._dynamic_tree_buffers
+        if (
+            not self._glimmer_batched_tree_dynamic
+            or (self._tree_parallel is not None and cg_mode != CUDAGraphMode.FULL)
+            or buffers is None
+            or num_reqs < 1
+            or num_reqs > self._glimmer_batched_tree_max_reqs
+            or total_rows > BATCHED_TREE_MAX_TOTAL_ROWS
+            or (
+                cg_mode != CUDAGraphMode.NONE
+                and not (
+                    cg_mode == CUDAGraphMode.FULL
+                    and envs.VLLM_ROCM_GLIMMER_ROWWISE_VERIFY
+                )
+            )
+            or batch.has_prefill
+            or batch.num_reqs != num_reqs
+            or batch.num_tokens != total_rows
+            or batch.num_tokens_after_padding > BATCHED_TREE_MAX_TOTAL_ROWS
+            or batch.positions.ndim != 1
+            or not isinstance(metadata, dict)
+            or not slots
+            or self.masked_token_ids is not None
+        ):
+            return None
+        batch_offsets = tuple(int(x) for x in batch.query_start_loc_np[: num_reqs + 1])
+        perm: list[int] | None = None
+        if tuple(batch.req_ids) == req_ids:
+            if batch_offsets != alloc.row_offsets_cpu:
+                return None
+        else:
+            if set(batch.req_ids) != set(req_ids):
+                return None
+            pos_by_id = {rid: idx for idx, rid in enumerate(req_ids)}
+            perm = [pos_by_id[rid] for rid in batch.req_ids]
+            expected_offsets = [0]
+            for src_idx in perm:
+                expected_offsets.append(
+                    expected_offsets[-1] + alloc.row_counts_cpu[src_idx]
+                )
+            if batch_offsets != tuple(expected_offsets):
+                return None
+        assert self.speculator is not None
+        draft_layers = self.speculator.draft_attn_layer_names
+        target_slots = {
+            name: mapping for name, mapping in slots.items() if name not in draft_layers
+        }
+        if not target_slots:
+            return None
+        layers = self.compilation_config.static_forward_context
+        full_graph = cg_mode == CUDAGraphMode.FULL
+        backends = set()
+        for name in target_slots:
+            layer = layers.get(name)
+            if (
+                layer is None
+                or name not in metadata
+                or not hasattr(layer, "attn_backend")
+                or not supports_cache(layer)
+                or (
+                    full_graph
+                    and not supports_dynamic_graph_cache(
+                        layer, metadata[name], num_reqs, total_rows, max_r
+                    )
+                )
+            ):
+                return None
+            backends.add(layer.attn_backend.get_name())
+        if self._tree_parallel is not None:
+            supported = self._tree_parallel.qualify_cache(
+                len(backends) == 1
+                and backends == {"ROCM_RDNA_ATTN"}
+                and full_graph
+            )
+            if not supported:
+                return None
+        elif len(backends) != 1 or (not full_graph and "FLASH_ATTN" in backends):
+            return None
+
+        if perm is not None:
+            alloc = buffers.reorder(alloc, perm)
+        caches = (
+            [
+                (layers[name].kv_cache.transpose(1, 2), layer_slots)
+                for name, layer_slots in target_slots.items()
+            ]
+            if full_graph
+            else []
+        )
+        shape_key = (num_reqs, total_rows, len(set(alloc.row_counts_cpu)) > 1)
+        if shape_key not in self._logged_dynamic_tree_shapes:
+            self._logged_dynamic_tree_shapes.add(shape_key)
+            logger.info(
+                "Glimmer dynamic confidence-weighted batched tree verification is "
+                "active (reqs=%d, counts=%s, total_rows=%d, %d target layers, "
+                "sampled=%s).",
+                num_reqs,
+                alloc.row_counts_cpu,
+                total_rows,
+                len(target_slots),
+                any_sampled,
+            )
+        return TreeRound(
+            alloc.tree,
+            caches,
+            buffers if full_graph else None,
+            self._tree_parallel,
+            sampled=any_sampled,
+            num_reqs=num_reqs,
+            rows_per_req=max_r,
+        )
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -1983,6 +2745,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.free_states(scheduler_output)
             self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)
+            if (
+                self._glimmer_tree_singleton
+                and not self._glimmer_batched_tree_enabled
+                and len(self.req_states.req_id_to_index) > 1
+            ):
+                # A request that shares the worker stays on Chain even if its
+                # peers finish before it does. Discard an in-flight lattice.
+                self._pending_tree = None
+                self._tree_req_ids.clear()
+                self._tree_req_sampled.clear()
             if self.encoder_cache is not None:
                 # add_requests initializes RoPE positions from CPU metadata first.
                 for req_id, updates in scheduler_output.encoder_input_updates.items():
@@ -2229,6 +3001,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
 
+        tree_round = None
+        if not dummy_run and (
+            self._pending_tree is not None
+            or self._pending_batched_tree is not None
+            or self._pending_dynamic_tree is not None
+        ):
+            if scheduler_output.has_structured_output_requests:
+                self._pending_tree = None
+                self._pending_batched_tree = None
+                self._pending_dynamic_tree = None
+            else:
+                tree_round = self._tree_candidate(
+                    input_batch,
+                    attn_metadata,
+                    slot_mappings_by_layer,
+                    batch_desc.cg_mode,
+                )
         input_ids = input_batch.input_ids
         inputs_embeds = None
         ec_connector_output = None
@@ -2256,9 +3045,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 with self.ec_connector.maybe_get_output(
                     scheduler_output
                 ) as ec_connector_output:
-                    inputs_embeds = self.model_state.prepare_inputs_embeds(
-                        scheduled_encoder_inputs, input_batch, self.req_states
-                    )
+                    if (
+                        envs.VLLM_ROCM_GLIMMER_BATCHED_COMPACT
+                        and tree_round is not None
+                        and batch_desc.cg_mode == CUDAGraphMode.FULL
+                        and not scheduled_encoder_inputs
+                        and getattr(self.model_state, "prompt_embeds_state", None)
+                        is None
+                        and getattr(self.model_state, "mm_pruner", None) is None
+                    ):
+                        # FULL-graph tree replay immediately overwrites all 16 rows
+                        # of the static inputs_embeds buffer with tree tokens.
+                        inputs_embeds = self.model_state.dummy_inputs_embeds(
+                            input_batch.num_tokens_after_padding
+                        )
+                    else:
+                        inputs_embeds = self.model_state.prepare_inputs_embeds(
+                            scheduled_encoder_inputs, input_batch, self.req_states
+                        )
             if inputs_embeds is not None and not requires_raw_input_tokens(self.model):
                 input_ids = None
 
@@ -2271,6 +3075,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # values above.
             **self.model_state.prepare_inputs(input_batch, self.req_states),
         }
+        if tree_round is not None and batch_desc.cg_mode != CUDAGraphMode.FULL:
+            # The paged slots stay in physical order while RoPE uses depth.
+            model_inputs["input_ids"] = tree_round.tree.tokens
+            model_inputs["inputs_embeds"] = None
+            if tree_round.is_dynamic:
+                assert tree_round.tree.row_offsets is not None
+                anchor_pos = input_batch.positions.index_select(
+                    0, tree_round.tree.row_offsets[:-1].long()
+                )
+            elif tree_round.is_batched:
+                total = tree_round.num_reqs * tree_round.rows_per_req
+                anchor_pos = input_batch.positions[: total : tree_round.rows_per_req]
+            else:
+                anchor_pos = input_batch.positions[0]
+            model_inputs["positions"] = tree_round.tree.positions(
+                anchor_pos, input_batch.positions.device
+            )
         if not self.is_first_pp_rank:
             # Update for non-first PP ranks.
             if not requires_raw_input_tokens(self.model):
@@ -2313,7 +3134,203 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            native_verify = False
+            if (
+                batch_desc in self.cudagraph_manager.native_verify_graphs
+                and not (
+                    tree_round is not None
+                    and (tree_round.is_batched or tree_round.is_dynamic)
+                )
+            ):
+                from vllm.platforms.rocm import (
+                    on_gfx1100,
+                    on_gfx1151,
+                    on_gfx1201,
+                )
+
+                threshold = rdna_native_verify_min_seq(
+                    is_gfx1100=on_gfx1100(),
+                    is_gfx1151=on_gfx1151(),
+                    is_gfx1201=on_gfx1201(),
+                )
+                assert batch_req_state is not None or dummy_run
+                if batch_req_state is not None:
+                    upper_bound = (
+                        self.req_states.num_computed_tokens_np[
+                            batch_req_state.idx_mapping_np
+                        ]
+                        + batch_req_state.num_scheduled_tokens
+                    )
+                    native_verify = bool(upper_bound.max() < threshold)
+                    if tree_round is not None:
+                        if native_verify:
+                            logger.info_once(
+                                "RDNA native short-context Tree FULL graph replay."
+                            )
+                        else:
+                            logger.info_once(
+                                "RDNA shared-KV long-context Tree FULL graph replay."
+                            )
+            _use_dedicated_stream = (
+                envs.VLLM_ROCM_GLIMMER_RDNA_TREE_DEDICATED_STREAM
+                and self.cudagraph_manager.capture_stream is not None
+            )
+            if tree_round is None:
+                if (
+                    self._glimmer_batched_tree_dynamic
+                    and input_batch.num_tokens_after_padding
+                    <= BATCHED_TREE_MAX_TOTAL_ROWS
+                ):
+                    stage_varlen_linear_paths(
+                        input_batch.query_start_loc,
+                        batched_dynamic_graph_paths(input_batch.positions.device),
+                        input_batch.num_reqs,
+                    )
+                if _use_dedicated_stream:
+                    cap_stream = self.cudagraph_manager.capture_stream
+                    assert cap_stream is not None
+                    main_stream = torch.cuda.current_stream(self.device)
+                    cap_stream.wait_stream(main_stream)
+                    with torch.cuda.stream(cap_stream):
+                        model_output = self.cudagraph_manager.run_fullgraph(
+                            batch_desc, native_verify=native_verify
+                        )
+                    main_stream.wait_stream(cap_stream)
+                else:
+                    model_output = self.cudagraph_manager.run_fullgraph(
+                        batch_desc, native_verify=native_verify
+                    )
+            elif tree_round.buffers is not None:
+                if tree_round.is_dynamic:
+                    paths = batched_dynamic_graph_paths(input_batch.positions.device)
+                elif tree_round.is_batched:
+                    b_paths, _ = batched_rowwise_graph_paths(
+                        input_batch.positions.device, tree_round.rows_per_req
+                    )
+                    paths = b_paths[: tree_round.num_reqs * tree_round.rows_per_req]
+                else:
+                    paths, _ = rowwise_graph_paths(input_batch.positions.device)
+                positions = model_inputs["positions"]
+                graph_ids = input_batch.input_ids
+                embeds = model_inputs["inputs_embeds"]
+                if embeds is not None:
+                    tree_embeds = self.model.embed_input_ids(tree_round.tree.tokens)
+                    embeds[: tree_embeds.shape[0]].copy_(tree_embeds)
+                buffers = tree_round.buffers
+                if _use_dedicated_stream:
+                    cap_stream = self.cudagraph_manager.capture_stream
+                    assert cap_stream is not None
+                    main_stream = torch.cuda.current_stream(self.device)
+                    cap_stream.wait_stream(main_stream)
+                    with torch.cuda.stream(cap_stream):
+                        buffers.stage(
+                            positions, graph_ids, paths, stage_ids=embeds is None
+                        )
+                        try:
+                            model_output = self.cudagraph_manager.run_fullgraph(
+                                batch_desc, native_verify=native_verify
+                            )
+                        finally:
+                            buffers.stage(
+                                positions,
+                                graph_ids,
+                                paths,
+                                restore=True,
+                                stage_ids=embeds is None,
+                            )
+                    main_stream.wait_stream(cap_stream)
+                else:
+                    buffers.stage(positions, graph_ids, paths, stage_ids=embeds is None)
+                    try:
+                        model_output = self.cudagraph_manager.run_fullgraph(
+                            batch_desc, native_verify=native_verify
+                        )
+                    finally:
+                        buffers.stage(
+                            positions,
+                            graph_ids,
+                            paths,
+                            restore=True,
+                            stage_ids=embeds is None,
+                        )
+                logger.info_once("Glimmer tree verification replayed a FULL graph.")
+            else:
+                positions = model_inputs["positions"]
+                graph_inputs = model_inputs["inputs_embeds"]
+                staged_flydsl = False
+                if (
+                    envs.VLLM_ROCM_GLIMMER_BATCHED_COMPACT
+                    and not tree_round.triton_mask
+                    and gfx950_tree_graph()
+                ):
+                    from vllm.v1.worker.gpu.spec_decode.dflash2.tree_compact_flydsl import (  # noqa: E501
+                        stage_tree_graph_inputs,
+                    )
+
+                    paths, _ = rowwise_graph_paths(positions.device)
+                    graph_ids = input_batch.input_ids
+                    if graph_inputs is not None:
+                        graph_inputs.copy_(
+                            self.model.embed_input_ids(tree_round.tree.tokens)
+                        )
+                    staged_flydsl = stage_tree_graph_inputs(
+                        tree_round.tree,
+                        positions,
+                        graph_ids,
+                        paths,
+                        restore=False,
+                        stage_ids=graph_inputs is None,
+                    )
+                if staged_flydsl:
+                    try:
+                        model_output = self.cudagraph_manager.run_fullgraph(
+                            batch_desc, native_verify=native_verify
+                        )
+                    finally:
+                        stage_tree_graph_inputs(
+                            tree_round.tree,
+                            positions,
+                            graph_ids,
+                            paths,
+                            restore=True,
+                            stage_ids=graph_inputs is None,
+                        )
+                else:
+                    if tree_round.triton_mask:
+                        paths, linear_paths = triton_graph_rows(positions.device)
+                        tree_paths = torch.stack(
+                            (tree_round.tree.ancestors, tree_round.tree.depths), dim=1
+                        )
+                    else:
+                        paths, linear_paths = rowwise_graph_paths(positions.device)
+                        tree_paths = tree_round.tree.rowwise_paths()
+                    original_positions = positions.clone()
+                    original_ids = None
+                    if graph_inputs is None:
+                        graph_inputs = input_batch.input_ids
+                        original_ids = graph_inputs.clone()
+                        graph_inputs.copy_(tree_round.tree.tokens)
+                    else:
+                        graph_inputs.copy_(
+                            self.model.embed_input_ids(tree_round.tree.tokens)
+                        )
+                    positions.copy_(
+                        tree_round.tree.positions(
+                            original_positions[0],
+                            positions.device,
+                        )
+                    )
+                    paths.copy_(tree_paths)
+                    try:
+                        model_output = self.cudagraph_manager.run_fullgraph(
+                            batch_desc, native_verify=native_verify
+                        )
+                    finally:
+                        paths.copy_(linear_paths)
+                        positions.copy_(original_positions)
+                        if original_ids is not None:
+                            graph_inputs.copy_(original_ids)
+                logger.info_once("Glimmer tree verification replayed a FULL graph.")
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
@@ -2321,25 +3338,41 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_active_loras=batch_desc.num_active_loras,
             )
 
-            with set_forward_context(
-                attn_metadata,
-                self.vllm_config,
-                num_tokens=input_batch.num_tokens_after_padding,
-                cudagraph_runtime_mode=batch_desc.cg_mode,
-                num_tokens_across_dp=dp_sync_state
-                and dp_sync_state.num_tokens_across_dp,
-                batch_descriptor=batch_descriptor,
-                ubatch_slices=ubatch_slices,
-                slot_mapping=slot_mappings_by_layer,
-                skip_compiled=skip_compiled,
-                is_padding=input_batch.is_padding,
-                query_start_loc_cpu=torch.from_numpy(
-                    input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
+            with (
+                _use_tree_round(tree_round),
+                set_forward_context(
+                    attn_metadata,
+                    self.vllm_config,
+                    num_tokens=input_batch.num_tokens_after_padding,
+                    cudagraph_runtime_mode=batch_desc.cg_mode,
+                    num_tokens_across_dp=dp_sync_state
+                    and dp_sync_state.num_tokens_across_dp,
+                    batch_descriptor=batch_descriptor,
+                    ubatch_slices=ubatch_slices,
+                    slot_mapping=slot_mappings_by_layer,
+                    skip_compiled=skip_compiled or tree_round is not None,
+                    is_padding=input_batch.is_padding,
+                    query_start_loc_cpu=torch.from_numpy(
+                        input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
+                    ),
                 ),
             ):
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata
                 )
+                if (
+                    tree_round is None
+                    and not dummy_run
+                    and self._glimmer_batched_tree_dynamic
+                    and input_batch.num_tokens_after_padding
+                    <= BATCHED_TREE_MAX_TOTAL_ROWS
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    stage_varlen_linear_paths(
+                        input_batch.query_start_loc,
+                        batched_dynamic_graph_paths(input_batch.positions.device),
+                        input_batch.num_reqs,
+                    )
                 if ubatch_state is not None:
                     assert self.ubatch_runner is not None
                     model_output = self.ubatch_runner.run(
@@ -2355,6 +3388,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 else:
                     # Eager (NONE): call the raw model directly.
+                    if (
+                        (
+                            envs.VLLM_ROCM_GLIMMER_LAST_LAYER_MLP_LOGITS_ONLY
+                            or envs.VLLM_ROCM_GLIMMER_MI355X_INT4_D12_LAST_LAYER
+                        )
+                        and current_platform.is_rocm()
+                        and not dummy_run
+                        and tree_round is None
+                        and self.model_config.hf_config.model_type == "muse_glimmer"
+                    ):
+                        if (
+                            envs.VLLM_ROCM_GLIMMER_MI355X_INT4_D12_LAST_LAYER
+                            and input_batch.num_tokens >= 512
+                        ):
+                            from vllm.models.muse_glimmer.amd.last_layer_d12 import (
+                                prepare_last_layer_d12,
+                            )
+
+                            prepare_last_layer_d12(self, input_batch)
+                        if (
+                            envs.VLLM_ROCM_GLIMMER_LAST_LAYER_MLP_LOGITS_ONLY
+                            and input_batch.num_tokens > 64
+                        ):
+                            from vllm.models.muse_glimmer.amd.last_layer import (
+                                prepare_last_layer_mlp,
+                            )
+
+                            prepare_last_layer_mlp(self, input_batch)
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
@@ -2398,6 +3459,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_spec_tokens_to_schedule=(
                 0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
             ),
+            tree_round=tree_round,
         )
 
         if not self.is_last_pp_rank:
@@ -2434,6 +3496,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ec_connector_output = self.execute_model_state.ec_connector_output
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+        tree_round = self.execute_model_state.tree_round
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -2469,9 +3532,59 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
-        sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
-        )
+        if tree_round is None:
+            sampler_output, num_sampled, num_rejected = self.sample(
+                hidden_states, input_batch, grammar_output
+            )
+        else:
+            assert grammar_output is None
+            sample_hidden = self.model_state.select_sample_hidden_states(
+                hidden_states, input_batch
+            )
+            local_winners = None
+            if (
+                (
+                    envs.VLLM_ROCM_GLIMMER_TP2_LOCAL_LM_HEAD
+                    or envs.VLLM_ROCM_GLIMMER_TP2_LOCAL_TOPK_LOGITS
+                )
+                and self.parallel_config.tensor_parallel_size == 2
+                and self.model_config.hf_config.model_type == "muse_glimmer"
+            ):
+                from vllm.v1.worker.gpu.spec_decode.dflash2.tp2_local_lm_head import (
+                    tp2_local_tree_winners,
+                )
+
+                local_winners = tp2_local_tree_winners(
+                    self.model,
+                    sample_hidden,
+                    tree_round,
+                    self.sampler if tree_round.sampled else None,
+                    input_batch,
+                )
+            if local_winners is not None:
+                ids, num_sampled = tree_round.commit(
+                    None,
+                    hidden_states,
+                    aux_hidden_states,
+                    force_rejection=self._glimmer_tree_force_rejection,
+                    winners=local_winners,
+                )
+            else:
+                logits = self.model_state.compute_sample_logits(sample_hidden)
+                ids, num_sampled = tree_round.commit(
+                    logits,
+                    hidden_states,
+                    aux_hidden_states,
+                    force_rejection=self._glimmer_tree_force_rejection,
+                    sampler=self.sampler if tree_round.sampled else None,
+                    input_batch=input_batch if tree_round.sampled else None,
+                )
+            if tree_round.is_dynamic:
+                assert tree_round.tree.row_counts is not None
+                num_rejected = tree_round.tree.row_counts - num_sampled
+            else:
+                num_rejected = tree_round.rows_per_req - num_sampled
+            sampler_output = SamplerOutput(ids, None, None, num_sampled, num_rejected)
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2507,6 +3620,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
             cudagraph_stats=cudagraph_stats,
+            tree_verified=tree_round is not None,
         )
         pending_aux_output = None
         if self.aux_output_connector is not None:
@@ -2568,7 +3682,39 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
-        if self.speculator is not None:
+        tp_size = self.parallel_config.tensor_parallel_size
+        skip_single_token_context = (
+            envs.VLLM_ROCM_GLIMMER_SKIP_SINGLE_TOKEN_DRAFT_KV
+            and num_spec_tokens == 0
+            and getattr(self.speculator, "_speculator_name", None) == "DFlash2"
+            and self.speculative_config is not None
+            and not self.speculative_config.prefill_context_kv_only
+            and not self.vllm_config.cache_config.enable_prefix_caching
+            and self.kv_connector is NO_OP_KV_CONNECTOR
+            and self.pp_handler is None
+            and self.pcp_manager is None
+            and self.dp_size == 1
+            and (
+                tp_size == 1
+                or envs.VLLM_ROCM_GLIMMER_SKIP_SINGLE_TOKEN_DRAFT_KV_TP
+            )
+            and (
+                self.req_states.max_seq_len[input_batch.idx_mapping_np]
+                == self.req_states.prompt_len.np[input_batch.idx_mapping_np] + 1
+            ).all()
+        )
+        # These requests can never verify a draft or reuse the drafter's cache.
+        if skip_single_token_context:
+            if tp_size > 1:
+                logger.info_once(
+                    "Glimmer skipped draft KV for one-token requests (tp=%d).",
+                    tp_size,
+                )
+            else:
+                logger.info_once("Glimmer skipped draft KV for one-token requests.")
+        dynamic_draft_widths: list[int] | None = None
+        pending_dynamic_widths: PendingDynamicAllocation | None = None
+        if self.speculator is not None and not skip_single_token_context:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
                 self.speculator.prepare_propose(
@@ -2577,6 +3723,106 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
+            capture_tree = (
+                self._glimmer_tree_enabled
+                and not self._glimmer_batched_tree_dynamic
+                and getattr(self.speculator, "_speculator_name", None) == "DFlash2"
+                and input_batch.num_reqs == 1
+                and input_batch.req_ids[0] in self._tree_req_ids
+                and (
+                    len(self.req_states.req_id_to_index) == 1
+                    or self._glimmer_batched_tree_enabled
+                )
+                # A graph worker that admits batches keeps using the chain
+                # when a prior batched step leaves just one live request,
+                # unless segmented batched trees are enabled.
+                and (
+                    self.model_config.enforce_eager
+                    or (
+                        envs.VLLM_ROCM_GLIMMER_ROWWISE_VERIFY
+                        and (
+                            self.scheduler_config.max_num_seqs == 1
+                            or self._glimmer_tree_singleton
+                            or self._glimmer_batched_tree_enabled
+                        )
+                    )
+                )
+                and self.kv_connector is NO_OP_KV_CONNECTOR
+                and self.pp_handler is None
+                and self.pcp_manager is None
+                and self.dp_size == 1
+                and (
+                    self.parallel_config.tensor_parallel_size == 1
+                    or self._tree_parallel is not None
+                )
+                and self.adaptive_verification is None
+                and num_spec_tokens == 15
+                and grammar_output is None
+            )
+            capture_batched_tree = (
+                self._glimmer_batched_tree_enabled
+                and not capture_tree
+                and getattr(self.speculator, "_speculator_name", None) == "DFlash2"
+                and 1 <= input_batch.num_reqs <= self._glimmer_batched_tree_max_reqs
+                and (
+                    self._glimmer_batched_tree_dynamic
+                    or input_batch.num_reqs > 1
+                    or num_spec_tokens in (7, 11)
+                )
+                and num_spec_tokens in (7, 11, 15)
+                and (
+                    self._glimmer_batched_tree_dynamic
+                    or input_batch.num_reqs * (num_spec_tokens + 1)
+                    <= BATCHED_TREE_MAX_TOTAL_ROWS
+                )
+                and all(rid in self._tree_req_ids for rid in input_batch.req_ids)
+                and (
+                    self.model_config.enforce_eager
+                    or envs.VLLM_ROCM_GLIMMER_ROWWISE_VERIFY
+                )
+                and self.kv_connector is NO_OP_KV_CONNECTOR
+                and self.pp_handler is None
+                and self.pcp_manager is None
+                and self.dp_size == 1
+                and (
+                    self.parallel_config.tensor_parallel_size == 1
+                    or self._tree_parallel is not None
+                )
+                and self.adaptive_verification is None
+                and grammar_output is None
+            )
+            lookup_drafts: torch.Tensor | None = None
+            if self._prompt_lookup is not None:
+                lookup_eligible = (
+                    getattr(self.speculator, "_speculator_name", None) == "DFlash2"
+                    and self.kv_connector is NO_OP_KV_CONNECTOR
+                    and self.pp_handler is None
+                    and self.pcp_manager is None
+                    and self.dp_size == 1
+                    and self.adaptive_verification is None
+                    and grammar_output is None
+                    and num_spec_tokens > 0
+                )
+                lookup_drafts = self._prompt_lookup.step_and_try_propose(
+                    input_batch=input_batch,
+                    async_output=async_output,
+                    num_spec_tokens=num_spec_tokens,
+                    eligible=lookup_eligible,
+                    device=self.device,
+                )
+            if lookup_drafts is not None:
+                capture_tree = False
+                capture_batched_tree = False
+                self._pending_tree = None
+                self._pending_batched_tree = None
+                self._pending_dynamic_tree = None
+            if self._glimmer_tree_enabled and hasattr(
+                self.speculator, "capture_lattice"
+            ):
+                self.speculator.capture_lattice = capture_tree or capture_batched_tree
+                self.speculator.captured_lattice = None
+                if hasattr(self.speculator, "captured_batched_lattice"):
+                    self.speculator.captured_batched_lattice = None
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
                     input_batch,
@@ -2590,10 +3836,145 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.req_states.next_prefill_tokens,
                     self.sampler.sampling_states.draft_temperature.gpu,
                     self.sampler.sampling_states.seeds.gpu,
-                    num_speculative_tokens=num_spec_tokens,
+                    num_speculative_tokens=(
+                        0 if lookup_drafts is not None else num_spec_tokens
+                    ),
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
+            if lookup_drafts is not None:
+                draft_tokens = lookup_drafts
+            if capture_tree:
+                lattice = self.speculator.captured_lattice
+                if lattice is None:
+                    lattice = self.speculator.graph_lattice
+                self.speculator.capture_lattice = False
+                self.speculator.captured_lattice = None
+                if lattice is not None:
+                    ids, scores, anchor = lattice
+                    self._pending_tree = (input_batch.req_ids[0], ids, scores, anchor)
+            elif capture_batched_tree:
+                b_lattice = getattr(self.speculator, "captured_batched_lattice", None)
+                if b_lattice is None:
+                    b_lattice = getattr(self.speculator, "batched_graph_lattice", None)
+                self.speculator.capture_lattice = False
+                if hasattr(self.speculator, "captured_batched_lattice"):
+                    self.speculator.captured_batched_lattice = None
+                if b_lattice is not None:
+                    b_ids, b_scores, b_anchors = b_lattice
+                    nr = input_batch.num_reqs
+                    if self._glimmer_batched_tree_dynamic:
+                        dyn_buf = self._dynamic_tree_buffers
+                        if dyn_buf is None:
+                            dyn_buf = DynamicBatchedTreeBuffers(
+                                self.device,
+                                max_reqs=self._glimmer_batched_tree_max_reqs,
+                                fixed_budget=self._glimmer_batched_tree_budget,
+                            )
+                            self._dynamic_tree_buffers = dyn_buf
+                        req_ids_t = tuple(input_batch.req_ids)
+                        temps_list = [
+                            float(self._tree_req_sampled.get(rid, 0.0))
+                            for rid in req_ids_t
+                        ]
+                        any_sampled = any(t > 0.0 for t in temps_list)
+                        alloc_kwargs: dict[str, Any] = {
+                            "num_reqs": nr,
+                            "max_rows_per_req": num_spec_tokens + 1,
+                        }
+                        if any_sampled:
+                            alloc_kwargs["temperatures"] = temps_list
+                            alloc_kwargs["trust_table"] = self._sampled_tree_trust_table
+                            rng_param = (
+                                self._sampled_tree_ze_beta
+                                if self._sampled_tree_rng_mode == "ze"
+                                else self._sampled_tree_rng_scale
+                            )
+                            if (
+                                self._sampled_tree_rng_couple
+                                and rng_param > 0.0
+                                and self._sampled_tree_rng_max_depth > 0
+                                and self.sampler is not None
+                            ):
+                                next_anchor_pos = (
+                                    self.req_states.num_computed_tokens.gpu.index_select(
+                                        0, input_batch.idx_mapping
+                                    ).to(torch.int64)
+                                )
+                                alloc_kwargs.update(
+                                    seeds=self.sampler.sampling_states.seeds.gpu,
+                                    idx_mapping=input_batch.idx_mapping,
+                                    base_pos=next_anchor_pos,
+                                    use_fp64=self.sampler.use_fp64_gumbel,
+                                    rng_scale=self._sampled_tree_rng_scale,
+                                    rng_max_depth=self._sampled_tree_rng_max_depth,
+                                    rng_mode=self._sampled_tree_rng_mode,
+                                    ze_beta=self._sampled_tree_ze_beta,
+                                )
+                        if (
+                            self._tree_parallel is None
+                            and self.device.type == "cuda"
+                            and HAS_TRITON
+                        ):
+                            pending_alloc = dyn_buf.allocate_async(
+                                b_ids[:nr, :num_spec_tokens],
+                                b_scores[:nr, :num_spec_tokens],
+                                b_anchors[:nr],
+                                orig_req_ids=req_ids_t,
+                                decode_query_len=self.decode_query_len,
+                                copy_stream=self.draft_tokens_handler.copy_stream,
+                                **alloc_kwargs,
+                            )
+                            pending_dynamic_widths = pending_alloc
+                            self._pending_dynamic_tree = (
+                                req_ids_t,
+                                pending_alloc,
+                                any_sampled,
+                            )
+                        else:
+                            alloc = dyn_buf.allocate(
+                                b_ids[:nr, :num_spec_tokens],
+                                b_scores[:nr, :num_spec_tokens],
+                                b_anchors[:nr],
+                                **alloc_kwargs,
+                            )
+                            if self._tree_parallel is not None:
+                                alloc = self._tree_parallel.sync_dynamic_allocation(
+                                    dyn_buf, alloc
+                                )
+                            dynamic_draft_widths = [c - 1 for c in alloc.row_counts_cpu]
+                            expected_req_order = tuple(
+                                sort_batch_req_ids(
+                                    dict(zip(req_ids_t, alloc.row_counts_cpu)),
+                                    {
+                                        rid: ([-1] * w) if w > 0 else []
+                                        for rid, w in zip(
+                                            req_ids_t, dynamic_draft_widths
+                                        )
+                                    },
+                                    self.decode_query_len,
+                                )
+                            )
+                            if expected_req_order != req_ids_t:
+                                pos_by_id = {
+                                    rid: idx for idx, rid in enumerate(req_ids_t)
+                                }
+                                perm = [pos_by_id[rid] for rid in expected_req_order]
+                                alloc = dyn_buf.reorder(alloc, perm)
+                                req_ids_t = expected_req_order
+                            self._pending_dynamic_tree = (
+                                req_ids_t,
+                                alloc,
+                                any_sampled,
+                            )
+                    else:
+                        self._pending_batched_tree = (
+                            tuple(input_batch.req_ids),
+                            num_spec_tokens + 1,
+                            b_ids[:nr, :num_spec_tokens],
+                            b_scores[:nr, :num_spec_tokens],
+                            b_anchors[:nr],
+                        )
             if self.pcp_manager is not None:
                 self.pcp_manager.sync_drafts(
                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
@@ -2615,7 +3996,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # not have a speculator (i.e. self.speculator is None)
             draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
             self.draft_tokens_handler.set_draft_tokens(
-                input_batch, draft_tokens[:, :num_spec_tokens]
+                input_batch,
+                draft_tokens[:, :num_spec_tokens],
+                num_draft_tokens_per_req=(
+                    dynamic_draft_widths
+                    if self.speculator is not None and not skip_single_token_context
+                    else None
+                ),
+                pending_dynamic_widths=(
+                    pending_dynamic_widths
+                    if self.speculator is not None and not skip_single_token_context
+                    else None
+                ),
             )
             # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
             if self.pp_handler is not None and num_spec_tokens > 0:
@@ -2809,6 +4201,19 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     num_spec_tokens_to_schedule: int
+    tree_round: TreeRound | None = None
+
+
+@contextmanager
+def _use_tree_round(tree: TreeRound | None):
+    if tree is None:
+        yield
+        return
+    token = active_tree_round.set(tree)
+    try:
+        yield
+    finally:
+        active_tree_round.reset(token)
 
 
 class BatchReqState(NamedTuple):

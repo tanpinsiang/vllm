@@ -30,6 +30,12 @@ struct LaunchArgs {
   // Batched builds: sequences, and per-sequence strides.
   int nseq;
   int bt_stride, acc_stride, ml_stride, cnt_stride, mm_stride;
+  int query_padding = 0;  // Leading dummy rows per sequence.
+  // [16, 2] ancestor bits and depths for WMMA tree verification, or
+  // [verify_rows, 17] depths and physical ancestry in single-row verification.
+  const int* tree_rows = nullptr;
+  int verify_rows = 0;
+  bool rowwise_batch = false;
 };
 
 using LaunchFn = void (*)(const LaunchArgs&);

@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
@@ -626,12 +627,13 @@ class CudaGraphManager:
             num_ubatches=num_ubatches,
         )
 
-    def run_fullgraph(self, desc: BatchExecutionDescriptor):
+    def run_fullgraph(self, desc: BatchExecutionDescriptor, *, graphs=None):
         """Replay a captured FULL cudagraph."""
         assert desc.cg_mode == CUDAGraphMode.FULL, (
             f"Expected FULL mode, got {desc.cg_mode}"
         )
-        assert desc in self.graphs, f"No cudagraph for {desc}"
+        graphs = self.graphs if graphs is None else graphs
+        assert desc in graphs, f"No cudagraph for {desc}"
         # Sync offloader before replay - needed when transitioning from
         # eager/piecewise to full cudagraph (e.g., prefill → decode).
         # The previous eager iteration's start_prefetch may have queued
@@ -639,7 +641,7 @@ class CudaGraphManager:
         # cannot see. Without this, replay could overwrite static buffers
         # while those copies are still in flight.
         get_offloader().sync_prev_onload()
-        self.graphs[desc].replay()
+        graphs[desc].replay()
 
     def init_breakable_cg_runner(
         self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None
@@ -658,6 +660,106 @@ class CudaGraphManager:
             return model(**model_inputs)
         assert self.breakable_cg_runner is not None
         return self.breakable_cg_runner(**model_inputs)
+
+
+def should_capture_rdna_native_verify(
+    *,
+    max_num_reqs: int,
+    dp_size: int,
+    tp_size: int,
+    is_first_pp_rank: bool,
+    is_last_pp_rank: bool,
+    has_full_graph: bool,
+    is_gfx1100: bool,
+    is_gfx1151: bool,
+    is_gfx1201: bool,
+) -> bool:
+    """Whether to capture a companion short-context native HIP FULL graph."""
+    if not (is_first_pp_rank and is_last_pp_rank and has_full_graph):
+        return False
+    if max_num_reqs != 1 or dp_size != 1:
+        return False
+    v2_dual = bool(
+        envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2
+        and envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2_MIN_SEQ > 0
+        and tp_size in (1, 2)
+    )
+    v1_dual = bool(
+        envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_ATTN
+        and envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_MIN_SEQ > 0
+        and tp_size == 1
+    )
+    xtx_dual = bool(
+        envs.VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2
+        and envs.VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2_MIN_SEQ > 0
+        and tp_size in (1, 2)
+    )
+    strix_dual = bool(
+        (
+            (
+                envs.VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2
+                and envs.VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2_MIN_SEQ > 0
+            )
+            or (
+                envs.VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2
+                and envs.VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2_FULL_MIN_SEQ > 0
+            )
+        )
+        and tp_size == 1
+    )
+    return bool(
+        (is_gfx1201 and (v2_dual or v1_dual))
+        or (is_gfx1151 and (v2_dual or v1_dual or strix_dual))
+        or (is_gfx1100 and (v2_dual or xtx_dual))
+    )
+
+
+def rdna_native_verify_min_seq(
+    *,
+    is_gfx1100: bool,
+    is_gfx1151: bool,
+    is_gfx1201: bool,
+) -> int:
+    """Minimum sequence length below which short-context native FULL graph replays."""
+    thresholds: list[int] = []
+    if (
+        is_gfx1100
+        and envs.VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2
+        and envs.VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2_MIN_SEQ > 0
+    ):
+        thresholds.append(envs.VLLM_ROCM_GLIMMER_XTX_LONG_DECODE_ATTN_V2_MIN_SEQ)
+    if is_gfx1151:
+        if (
+            envs.VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2
+            and envs.VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2_MIN_SEQ > 0
+        ):
+            thresholds.append(envs.VLLM_ROCM_GLIMMER_STRIX_LONG_DECODE_ATTN_V2_MIN_SEQ)
+        if (
+            envs.VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2
+            and envs.VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2_FULL_MIN_SEQ > 0
+        ):
+            thresholds.append(
+                envs.VLLM_ROCM_GLIMMER_STRIX_SWA_DECODE_V2_FULL_MIN_SEQ
+            )
+    if (
+        (is_gfx1100 or is_gfx1151 or is_gfx1201)
+        and envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2
+        and envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2_MIN_SEQ > 0
+    ):
+        thresholds.append(envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2_MIN_SEQ)
+    elif (
+        (is_gfx1151 or is_gfx1201)
+        and envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_ATTN
+        and envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_MIN_SEQ > 0
+    ):
+        thresholds.append(envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_MIN_SEQ)
+    if thresholds:
+        return min(thresholds)
+    return (
+        envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2_MIN_SEQ
+        if envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_V2
+        else envs.VLLM_ROCM_GLIMMER_RDNA_SHARED_KV_MIN_SEQ
+    )
 
 
 class ModelCudaGraphManager(CudaGraphManager):
@@ -689,6 +791,8 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.graph_outputs: dict[
             BatchExecutionDescriptor, tuple[torch.Tensor, list[torch.Tensor]]
         ] = {}
+        self.native_verify_graphs = {}
+        self.native_verify_outputs = {}
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
         # Rows of each non-last-stage output per captured graph; a
@@ -916,13 +1020,80 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        dual_native_verify = False
+        is_rdna_dual_arch = False
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx1100, on_gfx1151, on_gfx1201
+
+            is_gfx1100 = on_gfx1100()
+            is_gfx1151 = on_gfx1151()
+            is_gfx1201 = on_gfx1201()
+            is_rdna_dual_arch = is_gfx1100 or is_gfx1151 or is_gfx1201
+            dual_native_verify = should_capture_rdna_native_verify(
+                max_num_reqs=self.max_num_reqs,
+                dp_size=self.dp_size,
+                tp_size=self.tp_size,
+                is_first_pp_rank=self.is_first_pp_rank,
+                is_last_pp_rank=self.is_last_pp_rank,
+                has_full_graph=CUDAGraphMode.FULL in self._capture_descs,
+                is_gfx1100=is_gfx1100,
+                is_gfx1151=is_gfx1151,
+                is_gfx1201=is_gfx1201,
+            )
+
+        if is_rdna_dual_arch and not dual_native_verify:
+            from vllm.v1.attention.backends.rocm_rdna_attn import (
+                allow_long_decode_v2_capture,
+            )
+
+            cap_token = allow_long_decode_v2_capture.set(False)
+            try:
+                super().capture(create_forward_fn, progress_bar_desc)
+            finally:
+                allow_long_decode_v2_capture.reset(cap_token)
+        else:
+            super().capture(create_forward_fn, progress_bar_desc)
+
+        if dual_native_verify:
+            self._capture_native_verify(create_forward_fn)
+
+    def _capture_native_verify(self, create_forward_fn: CreateForwardFn) -> None:
+        from vllm.v1.attention.backends.rocm_rdna_attn import capture_native_verify
+
+        graph_state = self.graphs, self.graph_outputs, self.pool, self._capture_descs
+        self.native_verify_graphs.clear()
+        self.native_verify_outputs.clear()
+        self.graphs = self.native_verify_graphs
+        self.graph_outputs = self.native_verify_outputs
+        self.pool = torch.cuda.graph_pool_handle()
+        self._capture_descs = {
+            CUDAGraphMode.FULL: self._capture_descs[CUDAGraphMode.FULL]
+        }
+        token = capture_native_verify.set(True)
+        try:
+            super().capture(create_forward_fn, "Capturing native short-context graphs")
+        finally:
+            capture_native_verify.reset(token)
+            (
+                self.graphs,
+                self.graph_outputs,
+                self.pool,
+                self._capture_descs,
+            ) = graph_state
+
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        self.native_verify_graphs.clear()
+        self.native_verify_outputs.clear()
+
 
     def run_fullgraph(
-        self, desc: BatchExecutionDescriptor
+        self, desc: BatchExecutionDescriptor, *, native_verify: bool = False
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         """Replay a captured FULL cudagraph and return hidden states."""
-        super().run_fullgraph(desc)
+        graphs = self.native_verify_graphs if native_verify else self.graphs
+        outputs = self.native_verify_outputs if native_verify else self.graph_outputs
+        super().run_fullgraph(desc, graphs=graphs)
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
             rows = self.intermediate_tensor_rows[desc]
@@ -930,8 +1101,8 @@ class ModelCudaGraphManager(CudaGraphManager):
                 {k: v[: rows[k]] for k, v in self.intermediate_tensors.tensors.items()}
             )
 
-        if desc in self.graph_outputs:
-            hidden_states, aux_hidden_states = self.graph_outputs[desc]
+        if desc in outputs:
+            hidden_states, aux_hidden_states = outputs[desc]
             hidden_states = hidden_states[: desc.num_tokens]
             if not self.use_aux_hidden_state_outputs:
                 return hidden_states
@@ -1124,6 +1295,12 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         try:
             if not runner.needs_cudagraph_capture():
                 return 0
+            if torch.version.hip is not None:
+                from vllm.models.muse_glimmer.amd.warmup_dispatch import (
+                    warmup_glimmer_graph_kernels,
+                )
+
+                warmup_glimmer_graph_kernels(runner)
             manager.pool = throwaway_pool
             if manager.use_breakable_cg:
                 # Create the breakable runner before the wrapper pool swap so

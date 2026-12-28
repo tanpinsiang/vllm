@@ -356,6 +356,9 @@ class ModelRunnerOutput:
     # req_ids order.
     num_verified_tokens_per_req: list[int] | None = None
 
+    # A Glimmer lattice round has exactly one request.
+    tree_verified: bool = False
+
     aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
     aux_dropped_objects: list[str] | None = None
 

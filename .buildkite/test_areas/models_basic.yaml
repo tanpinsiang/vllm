@@ -846,6 +846,23 @@ steps:
   - tests/models/test_cohere2_moe_parallel_block.py
   - tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
   - tests/models/deepseek_v41/test_quant_config.py
+  - tests/models/muse_glimmer/test_last_layer_mlp_logits_only.py
+  - tests/models/muse_glimmer/test_mi355x_w4_topk_v4_d12.py
+  - tests/models/muse_glimmer/test_r9700_splitwave_gu_v2_unit.py
+  - vllm/models/muse_glimmer/common/model.py
+  - vllm/models/muse_glimmer/amd/last_layer.py
+  - vllm/models/muse_glimmer/amd/last_layer_d12.py
+  - vllm/models/muse_glimmer/amd/int4_r9700_splitwave_gu_v2_flydsl.py
+  - vllm/models/muse_glimmer/amd/mi355x_exact_topk16_flydsl.py
+  - vllm/models/muse_glimmer/amd/warmup_dispatch.py
+  - tests/models/muse_glimmer/test_train3_presets_and_warmup.py
+  - tests/models/muse_glimmer/test_xtx_decode_attn_v3.py
+  - tests/models/muse_glimmer/test_xtx_attn_v2_rocjitsu.py
+  - vllm/distributed/device_communicators/rdna_ar.py
+  - vllm/models/muse_glimmer/amd/warmup_rdna_common.py
+  - vllm/v1/attention/ops/xtx_decode_attn_v3_flydsl.py
+  - vllm/v1/attention/ops/strix_long_decode_attn_v2_flydsl.py
+  - vllm/v1/worker/gpu/spec_decode/dflash2/tree_runtime.py
   device: cpu-small
   working_dir: "/vllm-workspace/"
   commands:
@@ -879,6 +896,16 @@ steps:
       tests/models/test_cohere2_moe_parallel_block.py
       tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
       tests/models/deepseek_v41/test_quant_config.py
+      tests/models/muse_glimmer/test_last_layer_mlp_logits_only.py
+      tests/models/muse_glimmer/test_mi355x_w4_topk_v4_d12.py
+      tests/models/muse_glimmer/test_r9700_splitwave_gu_v2_unit.py
+      tests/models/muse_glimmer/test_train3_presets_and_warmup.py::TestGlimmerPresets::test_all_presets_apply_and_only_use_registered_vllm_keys
+      tests/models/muse_glimmer/test_train3_presets_and_warmup.py::TestGlimmerPresets::test_envs_auto_apply_subprocess_no_circular_import
+      tests/models/muse_glimmer/test_train3_presets_and_warmup.py::TestGlimmerPresets::test_fp4_tuning_is_scoped_to_mi355x_fp4
+      tests/models/muse_glimmer/test_train3_presets_and_warmup.py::test_rdna_p2p_ring_warms_only_for_tree
+      tests/models/muse_glimmer/test_train3_presets_and_warmup.py::test_rdna_tree_sync_initializes_ring_without_warmup
+      tests/models/muse_glimmer/test_train3_presets_and_warmup.py::test_rdna_p2p_unsupported_init_is_attempted_once
+      tests/models/muse_glimmer/test_xtx_decode_attn_v3.py
 
 - label: ":nvidia: (4xB200) DeepSeek-V4.1 NVIDIA Kernels"
   key: dsv41-nvidia-kernels-4xb200

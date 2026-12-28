@@ -160,6 +160,8 @@ class MuseReasoningParser(ReasoningParser):
         self._emitted_content: str = ""
         self._tool_handoff_done: bool = False
         self._marker_ids: tuple[int | None, set[int]] | None = None
+        self._start_token_id_loaded: bool = False
+        self._start_token_id: int | None = None
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -174,6 +176,44 @@ class MuseReasoningParser(ReasoningParser):
         request.skip_special_tokens = False
         return request
 
+    def _get_start_token_id(self) -> int | None:
+        if not self._start_token_id_loaded:
+            self._start_token_id_loaded = True
+            try:
+                self._start_token_id = self.vocab.get("<|start|>")
+            except Exception:
+                self._start_token_id = None
+        return self._start_token_id
+
+    def _decode_current_turn_tail(self, input_ids: Sequence[int]) -> str:
+        """Decode only the current-turn tail when `<|start|>` is a single token.
+
+        For long prompts (e.g. 128K chat resume), `_tool_channel_remainder`
+        discards everything before the last `<|start|>assistant` (when
+        `_glimmer_compat=True`) or before the last non-assistant `<|start|>`
+        role marker (when `_glimmer_compat=False`). Scanning backwards for the
+        matching `<|start|>` token ID avoids decoding >100K prefix tokens while
+        remaining 100% equivalent to full decoding.
+        """
+        n = len(input_ids)
+        if n > 256:
+            start_id = self._get_start_token_id()
+            if start_id is not None:
+                glimmer_compat = self._glimmer_compat
+                for i in range(n - 1, -1, -1):
+                    if input_ids[i] != start_id:
+                        continue
+                    win_end = min(i + 16, n)
+                    header = self.model_tokenizer.decode(list(input_ids[i:win_end]))
+                    if glimmer_compat:
+                        if header.startswith(_ASSISTANT_TURN_OPEN):
+                            return self.model_tokenizer.decode(list(input_ids[i:]))
+                    elif _MUSE_OTHER_ROLE_RE.match(header) is not None:
+                        return self.model_tokenizer.decode(list(input_ids[i:]))
+        return self.model_tokenizer.decode(
+            input_ids if isinstance(input_ids, list) else list(input_ids)
+        )
+
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         """Whether the model has left reasoning and opened a TOOL channel.
         A `to=user` answer is NOT a reason to leave the reasoning phase -- this
@@ -184,7 +224,7 @@ class MuseReasoningParser(ReasoningParser):
         never flips the phase.
         """
         try:
-            text = self.model_tokenizer.decode(input_ids)
+            text = self._decode_current_turn_tail(input_ids)
         except Exception:
             return False
         remainder = self._tool_channel_remainder(text)
@@ -193,7 +233,7 @@ class MuseReasoningParser(ReasoningParser):
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
     ) -> bool:
-        return self.is_reasoning_end(list(input_ids))
+        return self.is_reasoning_end(input_ids)
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         # Content-id slicing is unreliable for multi-token markers; the serving

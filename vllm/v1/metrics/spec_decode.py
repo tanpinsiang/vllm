@@ -32,6 +32,7 @@ class SpecDecodingStats:
     num_accepted_tokens_per_pos: list[int] = field(default_factory=list)
     num_draft_tokens_per_pos: list[int] = field(default_factory=list)
     num_verified_tokens_per_pos: list[int] = field(default_factory=list)
+    num_tree_rounds: int = 0
 
     @classmethod
     def new(cls, num_spec_tokens: int) -> "SpecDecodingStats":
@@ -298,6 +299,16 @@ class SpecDecodingProm:
         self.counter_spec_decode_num_verified_tokens = (
             None if is_diffusion else counters[3]
         )
+        self.counter_spec_decode_num_tree_rounds = None
+        if not is_diffusion:
+            self.counter_spec_decode_num_tree_rounds = create_metric_per_engine(
+                self._counter_cls(
+                    name="vllm:spec_decode_num_tree_rounds",
+                    documentation="Number of speculative rounds verified as a tree.",
+                    labelnames=labelnames,
+                ),
+                per_engine_labelvalues,
+            )
 
         self.counter_spec_decode_num_accepted_tokens_per_pos: dict[
             int, list[prometheus_client.Counter]
@@ -358,6 +369,13 @@ class SpecDecodingProm:
         if self.counter_spec_decode_num_verified_tokens is not None:
             self.counter_spec_decode_num_verified_tokens[engine_idx].inc(
                 spec_decoding_stats.num_verified_tokens
+            )
+        if (
+            spec_decoding_stats.num_tree_rounds
+            and self.counter_spec_decode_num_tree_rounds is not None
+        ):
+            self.counter_spec_decode_num_tree_rounds[engine_idx].inc(
+                spec_decoding_stats.num_tree_rounds
             )
         for pos, counter in enumerate(
             self.counter_spec_decode_num_verified_tokens_per_pos.get(engine_idx, [])

@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm import PoolingParams, SamplingParams
+from vllm import PoolingParams, SamplingParams, envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
@@ -490,6 +490,8 @@ def run_context_prefill_warmup(
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
     num_context_tokens: int,
+    *,
+    query_len: int | None = None,
 ) -> bool:
     """Run a prefill step over about `num_context_tokens` of cached context.
 
@@ -497,7 +499,8 @@ def run_context_prefill_warmup(
     that no step starting from an empty prefix reaches. The queries are kept
     short: the full-budget step already measured theirs.
     """
-    query_len = model_runner.decode_query_len + 1
+    if query_len is None:
+        query_len = model_runner.decode_query_len + 1
     # Leave room for a sampled token after the prompt; and no request needs
     # more context than the step does.
     context_len = min(model_runner.max_model_len - query_len - 1, num_context_tokens)
@@ -657,6 +660,14 @@ def run_kv_cache_sizing_warmup(
             )
 
 
+def warmup_glimmer_aiter_unified_verify(model_runner: GPUModelRunner) -> None:
+    from vllm.models.muse_glimmer.amd.warmup_dispatch import (
+        warmup_glimmer_aiter_unified_verify as _dispatch_aiter_verify,
+    )
+
+    _dispatch_aiter_verify(model_runner)
+
+
 @torch.inference_mode()
 def warmup_kernels(
     model_runner: GPUModelRunner,
@@ -668,6 +679,9 @@ def warmup_kernels(
     We must call the provided worker's execute_model for pipeline parallel
     coordination.
     """
+    from vllm.models.muse_glimmer.amd.warmup_dispatch import warmup_glimmer_kernels
+
+    warmup_glimmer_kernels(model_runner)
     with _fixed_draft_counts(model_runner):
         _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
         # All PP ranks must run the same forwards to match sends and receives.
@@ -677,6 +691,14 @@ def warmup_kernels(
             _warmup_kernels(
                 model_runner, worker_execute_model, worker_sample_tokens, greedy=True
             )
+            from vllm.v1.worker.gpu.spec_decode.dflash2.prompt_lookup import (
+                warmup_prompt_lookup_rejection_kernels,
+            )
+
+            warmup_prompt_lookup_rejection_kernels(model_runner)
+    warmup_narrow_tiers = getattr(model_runner.speculator, "warmup_narrow_tiers", None)
+    if callable(warmup_narrow_tiers):
+        warmup_narrow_tiers()
     adaptive_verification = model_runner.adaptive_verification
     if adaptive_verification is not None:
         adaptive_verification.warmup_budget_kernel()
@@ -774,6 +796,13 @@ def _warmup_kernels(
             if greedy
             else SamplingParams.for_sampler_warmup()
         )
+        if (
+            not greedy
+            and envs.VLLM_GLIMMER_WARMUP_THINKING_BUDGET
+            and model_runner.vllm_config.reasoning_config is not None
+        ):
+            # Exercise the logits processor before readiness for budgeted requests.
+            sampling_params.thinking_token_budget = 0
         pooling_params = None
 
     # Step 1: Prefill all requests with 1 + decode_query_len prompt tokens each.
@@ -806,7 +835,17 @@ def _warmup_kernels(
         # Warm up sampler and perform a decode step for non-pooling models.
 
         grammar_output = None
-        if model_runner.is_last_pp_rank:
+        # The ordinary warmup covers grammar masking. The tree warmup needs
+        # unconstrained prefill to prepare a lattice for its first verify step.
+        from vllm.models.muse_glimmer.amd.warmup_dispatch import (
+            should_keep_rdna_grammar_warmup,
+        )
+
+        if model_runner.is_last_pp_rank and not (
+            greedy
+            and model_runner._glimmer_tree_enabled
+            and not should_keep_rdna_grammar_warmup()
+        ):
             # Build a GrammarOutput to exercise the structured output bitmask
             # kernel during the prefill step.
             vocab_size = model_runner.model_config.get_vocab_size()

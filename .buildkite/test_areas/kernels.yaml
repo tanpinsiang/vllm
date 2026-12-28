@@ -519,8 +519,23 @@ steps:
       - csrc/
       - vllm/
       - tests/kernels/
+      - tests/models/muse_glimmer/bench_dflash_fused_kv_only_gpu.py
       - tests/models/muse_glimmer/test_amd_nvfp4.py
+      - tests/models/muse_glimmer/bench_rdna_dflash_qkv.py
+      - tests/models/muse_glimmer/test_rdna_dflash_qkv.py
+      - tests/models/muse_glimmer/bench_rdna_target_qknorm_rope_kv.py
+      - tests/models/muse_glimmer/test_rdna_target_qknorm_rope_kv.py
+      - tests/models/muse_glimmer/test_dflash_fused_kv_only_unit.py
       - tests/models/muse_glimmer/test_decoder_kernels.py
+      - tests/models/muse_glimmer/test_dflash_triton_3d_attn_unit.py
+      - tests/models/muse_glimmer/test_r9700_bw_midm_v1_unit.py
+      - tests/models/muse_glimmer/test_r9700_largem_v6b_unit.py
+      - tests/models/muse_glimmer/test_r9700_splitwave_gu_unit.py
+      - tests/models/muse_glimmer/test_rdna_tp2_large_ar_overlap_unit.py
+      - tests/models/muse_glimmer/test_strix_midm_bridge_v1.py
+      - tests/models/muse_glimmer/test_strix_prefill_w4a8_v1_unit.py
+      - tests/models/muse_glimmer/bench_xtx_dp2_m32m64_v2.py
+      - tests/models/muse_glimmer/test_xtx_dp2_m32m64_v2.py
       - tests/single_rank_group.py
       - vllm/platforms/rocm.py
       # Keep the ROCm exclusions from #50519: incompatible FlyDSL TurboQuant
@@ -557,8 +572,21 @@ steps:
           tests/kernels/ultraquant
           tests/models/muse_glimmer/test_amd_nvfp4.py
           tests/models/muse_glimmer/test_decoder_kernels.py
+          tests/models/muse_glimmer/test_rdna_dflash_qkv.py
+          tests/models/muse_glimmer/test_dflash_fused_kv_only_unit.py
+          tests/models/muse_glimmer/test_dflash_triton_3d_attn_unit.py
           --deselect=tests/kernels/test_bf16_skinny_gemm.py::test_every_dsv3_routed_shape_is_instantiated
       - pytest -v -s tests/kernels/test_fused_muse_spark_qknorm_rope_kv_insert.py -k rocm
+      - >-
+          pytest --noconftest -v -s
+          tests/models/muse_glimmer/test_r9700_bw_midm_v1_unit.py
+          tests/models/muse_glimmer/test_r9700_largem_v6b_unit.py
+          tests/models/muse_glimmer/test_r9700_splitwave_gu_unit.py
+          tests/models/muse_glimmer/test_rdna_target_qknorm_rope_kv.py
+          tests/models/muse_glimmer/test_rdna_tp2_large_ar_overlap_unit.py
+          tests/models/muse_glimmer/test_strix_midm_bridge_v1.py
+          tests/models/muse_glimmer/test_strix_prefill_w4a8_v1_unit.py
+          tests/models/muse_glimmer/test_xtx_dp2_m32m64_v2.py
 
 - label: ":nvidia: (L4) Attention Kernels"
   key: kernels-attention-test

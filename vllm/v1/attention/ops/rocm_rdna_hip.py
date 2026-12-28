@@ -1,22 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Lookup of the RDNA attention kernels registered in `torch.ops._rocm_C`.
+"""Lookup of the built-in and standalone RDNA attention kernels.
 
 Each entry of `csrc/rocm/rdna_{decode,prefill}_configs.h` is one
 build, with its shape and launch knobs as compile-time constants; those of
 `rdna_decode_batch_configs.h` serve a batch. Each header has a table per GPU
 family: gfx1151's (1536 VGPRs a SIMD lane), gfx1150's (1024), which gfx1152
 and gfx1153 also use, and RDNA4's gfx1201's, which gfx1200 also uses.
-`_rocm_C` lists the builds of the current device's tables.
+The gfx1100 table covers Muse Glimmer's shapes.
+`_rocm_C` lists the builds of the current device's tables. glimmer_build ones are
+served with VLLM_ROCM_RDNA_ATTN_GLIMMER=1 only.
 """
 
 import contextlib
 import enum
 import functools
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
+
+import vllm.envs as envs
 
 
 class KVLayout(enum.IntEnum):
@@ -122,6 +127,47 @@ def config_fields(variant: KernelVariant) -> list[int]:
     ]
 
 
+# Glimmer's sliding window, in no build served by default.
+GLIMMER_WINDOW = 2048
+
+
+def glimmer_build(v: "KernelVariant | PrefillVariant") -> bool:
+    """A build for Muse Glimmer: the 2,048-key window, more than MAX_M query
+    tokens on the decode kernel, or anything on gfx1100."""
+    from vllm.platforms.rocm import on_gfx1100
+
+    return (
+        v.window == GLIMMER_WINDOW
+        or (isinstance(v, KernelVariant) and v.max_query_len > MAX_M)
+        or (
+            isinstance(v, KernelVariant)
+            and (v.head_size, v.num_q_heads, v.num_kv_heads, v.page_size)
+            == (128, 32, 2, 64)
+        )
+        or on_gfx1100()
+    )
+
+
+def _enabled(v: "KernelVariant | PrefillVariant") -> bool:
+    if (v.head_size, v.num_q_heads, v.num_kv_heads) in ((128, 16, 1), (128, 16, 4)):
+        return envs.VLLM_ROCM_RDNA_ATTN_GLIMMER and envs.VLLM_ROCM_GLIMMER_INT4_TP
+    from vllm.platforms.rocm import on_gfx1151
+
+    if (
+        on_gfx1151()
+        and (v.head_size, v.num_q_heads, v.num_kv_heads, v.page_size)
+        == (128, 32, 2, 64)
+        and (isinstance(v, PrefillVariant) or v.batched)
+    ):
+        return envs.VLLM_ROCM_GLIMMER_STRIX_PAGE64
+    return envs.VLLM_ROCM_RDNA_ATTN_GLIMMER or not glimmer_build(v)
+
+
+def max_decode_tokens() -> int:
+    """Most query tokens a sequence may have on the decode kernel."""
+    return MAX_M_GLIMMER if envs.VLLM_ROCM_RDNA_ATTN_GLIMMER else MAX_M
+
+
 def _lookup_key(v: KernelVariant) -> tuple:
     return (
         v.num_q_heads,
@@ -135,18 +181,63 @@ def _lookup_key(v: KernelVariant) -> tuple:
     )
 
 
-def _built_fields(op_name: str, fields: tuple[str, ...]) -> list[dict[str, int]]:
-    """The entries of a table in _rocm_C as fields, by index."""
+@functools.cache
+def _rdna_ops():
+    """Load the standalone library once if configured or installed."""
     with contextlib.suppress(ImportError):
         import vllm._C  # noqa: F401
+    if envs.VLLM_ROCM_RDNA_ATTN_GLIMMER:
+        path = envs.VLLM_ROCM_RDNA_ATTN_EXT
+        default = Path(__file__).with_name("rocm_rdna_1100.so")
+        if path or default.is_file():
+            torch.ops.load_library(path or str(default))
+            return torch.ops._gl15_rdna_attn
+    return torch.ops._rocm_C
+
+
+def _built_fields(op_name: str, fields: tuple[str, ...]) -> list[dict[str, int]]:
+    """The entries of a registered table as fields, by index."""
+    ops = _rdna_ops()
     try:
-        flat = getattr(torch.ops._rocm_C, op_name)()
+        flat = getattr(ops, op_name)()
     except (AttributeError, RuntimeError):
         return []
     n = len(fields)
     return [
         dict(zip(fields, flat[i : i + n], strict=True)) for i in range(0, len(flat), n)
     ]
+
+
+@functools.cache
+def supports_padded_decode() -> bool:
+    op = getattr(_rdna_ops(), "rdna_decode_attn", None)
+    return op is not None and any(
+        arg.name == "query_padding" for arg in op.default._schema.arguments
+    )
+
+
+@functools.cache
+def supports_tree_decode() -> bool:
+    op = getattr(_rdna_ops(), "rdna_decode_attn", None)
+    return op is not None and any(
+        arg.name == "tree_rows" for arg in op.default._schema.arguments
+    )
+
+
+@functools.cache
+def supports_rowwise_decode() -> bool:
+    op = getattr(_rdna_ops(), "rdna_decode_attn", None)
+    return op is not None and any(
+        arg.name == "verify_rows" for arg in op.default._schema.arguments
+    )
+
+
+@functools.cache
+def supports_rowwise_batch() -> bool:
+    op = getattr(_rdna_ops(), "rdna_decode_attn", None)
+    return op is not None and any(
+        arg.name == "rowwise_batch" for arg in op.default._schema.arguments
+    )
 
 
 def _built_configs(op_name: str, fields: tuple[str, ...]) -> list[dict]:
@@ -173,8 +264,8 @@ def _by_key() -> dict[tuple, KernelVariant]:
 
 
 def variants() -> list[KernelVariant]:
-    """Every decode build in _rocm_C."""
-    return _builds(0) + _builds(1)
+    """Every decode build in _rocm_C that may be served."""
+    return [v for v in _builds(0) + _builds(1) if _enabled(v)]
 
 
 def variant_for(
@@ -212,8 +303,8 @@ class _Builtin:
         self.index = index
         self.batched = bool(batched)
 
-    def decode_attn(self, q, kv_cache, block_table, out, *scratch_and_args):
-        torch.ops._rocm_C.rdna_decode_attn(
+    def decode_attn(self, q, kv_cache, block_table, out, *scratch_and_args, **kwargs):
+        _rdna_ops().rdna_decode_attn(
             self.index,
             q,
             kv_cache,
@@ -221,6 +312,7 @@ class _Builtin:
             out,
             *scratch_and_args,
             batched=self.batched,
+            **kwargs,
         )
 
 
@@ -272,6 +364,8 @@ def expected_kv_cache_strides(variant: KernelVariant) -> tuple[int, int, int]:
 
 # Most query tokens the decode kernel serves.
 MAX_M = 8
+# With VLLM_ROCM_RDNA_ATTN_GLIMMER: a DFlash2 verification or draft block.
+MAX_M_GLIMMER = 16
 
 # Head dims the decode kernel supports.
 SUPPORTED_HEAD_SIZES = (64, 96, 128, 256, 512)
@@ -370,6 +464,8 @@ def _prefill_table() -> dict[tuple, list[PrefillVariant]]:
     """The builds by M per (Hq, Hkv, D, page, window, dtype)."""
     table: dict[tuple, list[PrefillVariant]] = {}
     for v in _prefill_builds():
+        if not _enabled(v):
+            continue
         key = (
             v.num_q_heads,
             v.num_kv_heads,
@@ -648,7 +744,7 @@ class _BuiltinPrefill:
         query_start_loc=None,
         head_group=0,
     ):
-        torch.ops._rocm_C.rdna_prefill_attn(
+        _rdna_ops().rdna_prefill_attn(
             self.index,
             q,
             kv_cache,

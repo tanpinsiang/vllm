@@ -159,7 +159,10 @@ from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
 from .gpu.warmup import (
     preserve_serving_state,
+    run_context_prefill_warmup,
     run_kv_cache_sizing_warmup,
+    run_mixed_prefill_decode_warmup,
+    warmup_glimmer_aiter_unified_verify,
     warmup_kernels,
 )
 from .utils import request_memory
@@ -1170,6 +1173,10 @@ class Worker(WorkerBase):
     def extend_kv_cache(self, num_blocks: int) -> None:
         """Commit the final size of an extensible KV cache."""
         extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
+        if self.vllm_config.kernel_config.enable_jit_warmup:
+            # Cache resizing rebinds the final strided views and can change the
+            # Gluon kernel's buffer-addressing specialization.
+            warmup_glimmer_aiter_unified_verify(self.model_runner)
         self.cache_config.num_gpu_blocks = num_blocks
         if getattr(self.model_runner, "adaptive_verification", None) is not None:
             # Capture profiled step costs with only a block or two committed,
@@ -1244,6 +1251,36 @@ class Worker(WorkerBase):
         ):
             # A workspace resize after capture frees what the graphs point at.
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+        if (
+            (
+                envs.VLLM_ROCM_GLIMMER_WARMUP_MIXED
+                or getattr(self.model_config.hf_config, "model_type", None)
+                == "muse_glimmer"
+            )
+            and current_platform.is_rocm()
+            and self.vllm_config.kernel_config.enable_jit_warmup
+        ):
+            runner = self.model_runner
+            context_len = min(4096, runner.max_model_len - runner.decode_query_len - 2)
+            query_len = min(
+                runner.max_model_len - context_len - 1,
+                runner.max_num_tokens - self.vllm_config.num_lookahead_tokens,
+            )
+            if context_len > 0 and query_len > runner.decode_query_len:
+                run_context_prefill_warmup(
+                    runner,
+                    self.execute_model,
+                    self.sample_tokens,
+                    context_len,
+                    query_len=query_len,
+                )
+            if runner.max_num_reqs >= 2:
+                run_mixed_prefill_decode_warmup(
+                    runner,
+                    self.execute_model,
+                    self.sample_tokens,
+                    min(512, runner.max_num_tokens),
+                )
         if self.cache_config.enable_extensible_kv_cache:
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None
@@ -1369,6 +1406,25 @@ class Worker(WorkerBase):
                 self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
             del sample_hidden_states
 
+        _skip_rdna_post_capture_tree_warmup = False
+        if (
+            envs.VLLM_ROCM_GLIMMER_RDNA_TREE_GRAPH_FIX
+            and current_platform.is_rocm()
+        ):
+            from vllm.platforms.rocm import _ON_GFX950
+
+            _skip_rdna_post_capture_tree_warmup = not _ON_GFX950
+
+        if (
+            (envs.VLLM_ROCM_GLIMMER_WARMUP_MIXED or current_platform.is_rocm())
+            and self.model_runner._glimmer_tree_enabled
+            and self.vllm_config.kernel_config.enable_jit_warmup
+            and not _skip_rdna_post_capture_tree_warmup
+        ):
+            # Graph replay must exist before real scheduler steps can select
+            # the captured tree attention and compile its staging kernels.
+            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(
@@ -1396,6 +1452,12 @@ class Worker(WorkerBase):
         if self.model_share_engine is not None:
             self.model_share_engine.push_warmup_caches()
             self.model_share_engine.share(self.model_runner.get_model())
+
+        if (
+            self.vllm_config.kernel_config.enable_jit_warmup
+            and not self.cache_config.enable_extensible_kv_cache
+        ):
+            warmup_glimmer_aiter_unified_verify(self.model_runner)
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.

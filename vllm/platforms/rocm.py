@@ -58,6 +58,7 @@ except ImportError as e:
 # import custom ops, trigger op registration
 try:
     import vllm._C  # noqa: F401
+    import vllm._C_stable_libtorch  # noqa: F401
 except ImportError as e:
     logger.warning("Failed to import from vllm._C with %r", e)
 
@@ -529,7 +530,7 @@ def _get_backend_priorities(
             ]
 
     backends = []
-    if on_gfx115x():
+    if on_gfx115x() or (on_gfx1100() and envs.VLLM_ROCM_RDNA_ATTN_GLIMMER):
         backends.append(AttentionBackendEnum.ROCM_RDNA_ATTN)
     # Keep ROCM_ATTN disabled for KV connectors until connector transfer
     # semantics are validated for its asymmetric native K/V cache views.
@@ -661,6 +662,7 @@ class RocmPlatform(Platform):
         "compressed-tensors",
         "experts_int8",
         "fbgemm_fp8",
+        "fractional_q4",
         "inc",
         "quark",
         "mxfp4",
@@ -1275,8 +1277,13 @@ class RocmPlatform(Platform):
 
     @classmethod
     def use_custom_allreduce(cls) -> bool:
-        # We only enable custom allreduce for MI300 series
-        return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
+        # Enable custom allreduce for MI300 series, and opt-in two-card RDNA
+        # allreduce on gfx1201 (RDNA4) and gfx1100 (RDNA3) where PCIe peer
+        # access is optional.
+        return (
+            (on_gfx1201() or on_gfx1100())
+            and envs.VLLM_ROCM_RDNA_ALLREDUCE not in ("", "off")
+        ) or any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
 
     @classmethod
     def opaque_attention_op(cls) -> bool:
@@ -1522,6 +1529,13 @@ class RocmPlatform(Platform):
         for idx, handle in enumerate(handles):
             out[idx] = amdsmi_get_gpu_device_bdf(handle)
         return out
+
+    @classmethod
+    def is_uva_available(cls) -> bool:
+        # Some ROCm images ship extensions built before the UVA operator.
+        return super().is_uva_available() and hasattr(
+            torch.ops._C, "get_cuda_view_from_cpu_tensor"
+        )
 
     @classmethod
     def get_accelerator_view_from_cpu_tensor(
