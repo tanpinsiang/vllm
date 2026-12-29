@@ -653,7 +653,6 @@ def _fp8_paged_mqa_logits_decode_kernel(
     HEAD_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,  # paged-cache page size
     BLOCK_KV: tl.constexpr,  # positions per tile; must divide BLOCK_SIZE
-    N_SPLITS: tl.constexpr,  # KV-tile parallelism factor (grid dim 1)
     NEXT_N: tl.constexpr,  # query positions per batch (1 = decode; >1 = MTP verify)
     CTX_PER_ROW: tl.constexpr,  # ctx_lens is already per-(b, n)
 ):
@@ -681,7 +680,10 @@ def _fp8_paged_mqa_logits_decode_kernel(
     w = tl.load(weights_ptr + row * stride_w_row + h).to(tl.float32)  # [H]
 
     kv_col = tl.arange(0, BLOCK_KV)
-    for kv_start in tl.range(split * BLOCK_KV, seq_len, N_SPLITS * BLOCK_KV):
+    # The split count varies with the batch. Read the grid size at runtime
+    # so a change in row count doesn't compile another kernel.
+    stride = tl.num_programs(1) * BLOCK_KV
+    for kv_start in tl.range(split * BLOCK_KV, seq_len, stride):
         pos = kv_start + kv_col
         # Tiles are page-aligned (BLOCK_KV | BLOCK_SIZE), so a tile is one page.
         logical_blk = kv_start // BLOCK_SIZE
@@ -772,7 +774,6 @@ def rocm_fp8_paged_mqa_logits_triton(
         HEAD_SIZE=head_size,
         BLOCK_SIZE=block_size,
         BLOCK_KV=BLOCK_KV,
-        N_SPLITS=N_SPLITS,
         NEXT_N=next_n,
         CTX_PER_ROW=ctx_per_row,
         num_warps=4,
