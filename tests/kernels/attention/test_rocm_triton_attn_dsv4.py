@@ -2687,8 +2687,18 @@ def test_get_cached_wo_a_bf16_fp8_blockscale_caches() -> None:
 
 
 @requires_split_decode_arch
+@pytest.mark.parametrize(
+    "num_heads, max_model_len, seq_lens",
+    [
+        (4, 256, [180, 64]),
+        # More KV tiles than CUs on gfx942 and gfx950 exercises the loop stride.
+        (32, 32768, [20481, 1025]),
+    ],
+)
 @torch.inference_mode()
-def test_fp8_paged_mqa_logits_triton_matches_torch_ref() -> None:
+def test_fp8_paged_mqa_logits_triton_matches_torch_ref(
+    num_heads: int, max_model_len: int, seq_lens: list[int]
+) -> None:
     """Block-flat Triton decode logits vs the eager torch reference.
 
     Compare only valid key positions: the kernel skips the -inf pad that
@@ -2704,11 +2714,8 @@ def test_fp8_paged_mqa_logits_triton_matches_torch_ref() -> None:
     fp8_dtype = current_platform.fp8_dtype()
     batch_size = 2
     next_n = 1
-    num_heads = 4
     head_size = 128
     block_size = 64
-    max_model_len = 256
-    seq_lens = [180, 64]
     num_pages = [(seq_len + block_size - 1) // block_size for seq_len in seq_lens]
     num_blocks = sum(num_pages)
 
