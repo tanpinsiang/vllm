@@ -314,26 +314,6 @@ def test_render_chat_image_pil_matches_image_url(
     assert pil_prompt["mm_placeholders"] == url_prompt["mm_placeholders"]
 
 
-@pytest.mark.parametrize("add_special_tokens", [False, True])
-@pytest.mark.parametrize("limit", [None, 7])
-def test_tekken_completion_matches_mistral_common(add_special_tokens, limit):
-    tokenizer = MistralTokenizer.from_pretrained("mistralai/Magistral-Small-2509")
-    renderer = MistralRenderer(
-        MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
-        tokenizer=tokenizer,
-    )
-    text = "[INST] Café é 你好 👩‍💻 1234567\r\n[/INST] " * 512
-    params = TokenizeParams(
-        max_total_tokens=None,
-        truncate_prompt_tokens=limit,
-        add_special_tokens=add_special_tokens,
-    )
-    prompts = renderer.render_prompts([parse_model_prompt(renderer.model_config, text)])
-    (result,) = renderer.tokenize_prompts(prompts, params)
-    expected = tokenizer.transformers_tokenizer(text, **params.get_encode_kwargs())
-    assert result.get("prompt_token_ids") == expected["input_ids"]
-
-
 @pytest.mark.parametrize("truncation_side", ["left", "right"])
 def test_explicit_truncation_side_keeps_bos(truncation_side):
     """Truncating from an explicit side must keep BOS, as the tokenizer's own

@@ -357,20 +357,6 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
     def __len__(self) -> int:
         return self.vocab_size
 
-    def _encode_tekken(self, text: str | list[str]) -> list[int] | None:
-        tokenizer = self.tokenizer
-        if not isinstance(text, str) or not text or type(tokenizer) is not Tekkenizer:
-            return None
-
-        # Tekken handles special tokens outside tiktoken. With an empty
-        # special set, ordinary BPE gives the same IDs. Read the regular
-        # token offset once per input instead of once per ID.
-        model = tokenizer._model
-        if model.special_tokens_set:
-            return None
-        offset = tokenizer.num_special_tokens
-        return [token + offset for token in model.encode_ordinary(text)]
-
     def __call__(
         self,
         text: str | list[str],
@@ -385,10 +371,8 @@ class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
                 "`text_pair` is not supported by `MistralTokenizer.__call__`."
             )
 
-        # The backend treats an empty ID list as a batch. Keep the original
-        # text in that case and let the backend handle BOS and truncation.
         return self.transformers_tokenizer(
-            text=self._encode_tekken(text) or text,
+            text=text,
             text_pair=text_pair,
             add_special_tokens=add_special_tokens,
             truncation=truncation,
